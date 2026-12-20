@@ -120,24 +120,72 @@ impl SettingsFile {
     /// A missing file means off. A file that cannot be read or understood is
     /// an error; the caller should treat it as off and say so.
     pub fn load(&self) -> Result<ModelSettings, ModelFailure> {
+        self.load_with_last().map(|(settings, _)| settings)
+    }
+
+    /// [`load`](Self::load), and the provider that was switched off last, if
+    /// the file remembers one. An older Howl ignores the extra field and reads
+    /// the file as off; it never crashes or touches another file.
+    pub fn load_with_last(&self) -> Result<(ModelSettings, Option<ModelSettings>), ModelFailure> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(ModelSettings::Off);
+                return Ok((ModelSettings::Off, None));
             }
             Err(_) => return Err(ModelFailure::InvalidSettings),
         };
-        let settings: ModelSettings =
+        let mut file: serde_json::Value =
             serde_json::from_str(&text).map_err(|_| ModelFailure::InvalidSettings)?;
+        // "last" is read here and taken out before the choice is parsed, so
+        // the choice's own strict format is unchanged.
+        let last = file
+            .as_object_mut()
+            .and_then(|fields| fields.remove("last"));
+        let settings: ModelSettings =
+            serde_json::from_value(file).map_err(|_| ModelFailure::InvalidSettings)?;
         settings.validate()?;
-        Ok(settings)
+        let last = match last {
+            Some(last) => {
+                let last: ModelSettings =
+                    serde_json::from_value(last).map_err(|_| ModelFailure::InvalidSettings)?;
+                last.validate()?;
+                Some(last)
+            }
+            None => None,
+        };
+        Ok((settings, last))
     }
 
     /// Replaces the saved choice in one rename, so a crash never leaves half a file.
     pub fn save(&self, settings: &ModelSettings) -> Result<(), ModelFailure> {
+        self.save_with_last(settings, None)
+    }
+
+    /// [`save`](Self::save), and the provider switched off last, kept so its
+    /// fields can come back. A file without one is written exactly as before.
+    pub fn save_with_last(
+        &self,
+        settings: &ModelSettings,
+        last: Option<&ModelSettings>,
+    ) -> Result<(), ModelFailure> {
         settings.validate()?;
-        let text =
-            serde_json::to_string_pretty(settings).map_err(|_| ModelFailure::InvalidSettings)?;
+        if let Some(last) = last {
+            last.validate()?;
+        }
+        let text = match last {
+            // Exactly as before, so today's files round-trip byte for byte.
+            None => serde_json::to_string_pretty(settings),
+            Some(last) => {
+                let mut file =
+                    serde_json::to_value(settings).map_err(|_| ModelFailure::InvalidSettings)?;
+                let last = serde_json::to_value(last).map_err(|_| ModelFailure::InvalidSettings)?;
+                file.as_object_mut()
+                    .ok_or(ModelFailure::InvalidSettings)?
+                    .insert("last".to_owned(), last);
+                serde_json::to_string_pretty(&file)
+            }
+        }
+        .map_err(|_| ModelFailure::InvalidSettings)?;
         let write = || -> io::Result<()> {
             if let Some(parent) = self.path.parent() {
                 fs::create_dir_all(parent)?;

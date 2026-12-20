@@ -439,6 +439,35 @@ fn app(name: &str, places: &impl Places) -> Result<Opening, DesktopError> {
     }
 }
 
+/// Whether `name` is a known app: a window already open, or a Start menu entry. A
+/// program found only through App Paths or `PATH`, a known folder, or a path is not
+/// one, so a control in the window named `name` still wins over it.
+pub fn known_app(name: &str, places: &impl Places) -> bool {
+    let windows = places.windows().unwrap_or_default();
+    if !matches!(running(name, &windows), Err(DesktopError::NoMatch)) {
+        return true;
+    }
+    let installed = |name: &str| {
+        let wanted = key(name);
+        !wanted.is_empty()
+            && places
+                .installed()
+                .iter()
+                .any(|app| key(&app.name) == wanted)
+    };
+    installed(name) || without_the(name).is_some_and(installed)
+}
+
+/// Whether "open `name`" takes the app path before the window's grammar, which
+/// clicks a control named `name`: unless `controls` has one named exactly `name`
+/// and `name` is no known app (see [`known_app`]).
+pub fn opens_app_first(name: &str, controls: &[String], places: &impl Places) -> bool {
+    !controls
+        .iter()
+        .any(|control| control.trim().eq_ignore_ascii_case(name.trim()))
+        || known_app(name, places)
+}
+
 fn installed_or_program(name: &str, places: &impl Places) -> Result<Opening, DesktopError> {
     let wanted = key(name);
     let mut found: Vec<InstalledApp> = Vec::new();

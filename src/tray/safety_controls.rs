@@ -7,7 +7,7 @@ use crate::{
     jobs::Jobs,
     shell::{Presenter, Preview},
 };
-use howlpc::core::contract::{Proceed, Report};
+use howlpc::core::contract::{Planned, Proceed, Report};
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
@@ -41,6 +41,9 @@ pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the outline and label stay up before an action runs, and again after
 /// Continue.
 pub const PREVIEW_DWELL: Duration = Duration::from_millis(1_000);
+/// What the pill says before an action takes the user's screen, because nothing could
+/// carry it in the background.
+pub const NEEDS_SCREEN: &str = "Howl needs your screen for this";
 /// Input this soon after a command starts acting is the end of the user's own request,
 /// such as letting go of the talk button, not a reach for the controls.
 pub const TOUCH_GRACE_MS: u32 = 400;
@@ -595,6 +598,34 @@ impl Presenter for GuardedPresenter<'_> {
         self.controls
             .log
             .record(Entry::step_after(clause, report, typed));
+    }
+
+    fn needs_screen(
+        &mut self,
+        planned: &Planned<'_>,
+        window: Option<&str>,
+        typed: &Typed,
+    ) -> Proceed {
+        let shown = || {
+            (self.show)(Preview {
+                text: NEEDS_SCREEN.into(),
+                bounds: planned.bounds,
+                approved: false,
+            })
+        };
+        let go = show_then_wait(
+            &shown,
+            self.stopped,
+            &self.controls.pause,
+            self.dwell,
+            self.poll,
+        );
+        if go {
+            self.controls
+                .log
+                .record(Entry::screen_needed(Some(planned.operation), window, typed));
+        }
+        go.into()
     }
 
     fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {

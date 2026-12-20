@@ -874,13 +874,14 @@ mod tests {
     /// shows what it will type, then types exactly the demo line into that box.
     #[test]
     fn the_demo_instruction_types_its_line_into_the_notes_only_text_box() {
+        use crate::activity_log::Typed;
         use crate::shell::{Presenter, Preview, execute_command_in_window};
         use howlpc::{
             actions::{
                 FixtureExecutor,
                 contract::{Action, ActionError, ActionExecutor, Operation, Receipt, Route},
             },
-            core::contract::{Proceed, SplitScope},
+            core::contract::{Planned, Proceed, SplitScope},
             uia::{
                 FixtureUi,
                 contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
@@ -903,6 +904,14 @@ mod tests {
         impl Presenter for Shown {
             fn waits(&self) -> u64 {
                 0
+            }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
             }
             fn about_to_act(&mut self, preview: &Preview) -> Proceed {
                 self.0.push(preview.clone());

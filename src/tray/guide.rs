@@ -353,7 +353,7 @@ mod tests {
     };
     use howlpc::{
         actions::contract::{Action, ActionError, Operation, Receipt, Route},
-        core::contract::{Proceed, Report, Scope, StepOutcome},
+        core::contract::{Planned, Proceed, Report, Scope, StepOutcome},
         overlay::contract::WolfState,
         uia::contract::{
             Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent,
@@ -500,6 +500,14 @@ mod tests {
     impl Presenter for Shown {
         fn waits(&self) -> u64 {
             0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
         }
         fn stopped(&self) -> bool {
             false
@@ -1075,6 +1083,14 @@ mod tests {
         impl Presenter for StopsAfterTheMenuOpens {
             fn waits(&self) -> u64 {
                 0
+            }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
             }
             fn stopped(&self) -> bool {
                 self.0

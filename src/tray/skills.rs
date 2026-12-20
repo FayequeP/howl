@@ -491,6 +491,15 @@ impl Presenter for Recorder<'_> {
         self.inner.about_to_act(preview)
     }
 
+    fn needs_screen(
+        &mut self,
+        planned: &Planned<'_>,
+        window: Option<&str>,
+        typed: &Typed,
+    ) -> Proceed {
+        self.inner.needs_screen(planned, window, typed)
+    }
+
     fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
         self.inner.step_done(clause, report, typed);
     }
@@ -708,6 +717,55 @@ mod tests {
         }
     }
 
+    /// A window with one Save button that refuses every action as `Unavailable`, the
+    /// refusal a route can cause, and records the route each attempt was given.
+    struct Routes {
+        ui: FixtureUi,
+        routes: Vec<Route>,
+    }
+
+    impl Routes {
+        fn new() -> Self {
+            Self {
+                ui: FixtureUi::new(
+                    Snapshot {
+                        version: 7,
+                        quality: TreeQuality::Usable,
+                        elements: vec![Element {
+                            reference: ElementRef { snapshot: 7, id: 0 },
+                            role: Role::Button,
+                            name: "Save".into(),
+                        }],
+                    },
+                    [],
+                ),
+                routes: Vec::new(),
+            }
+        }
+    }
+
+    impl UiReader for Routes {
+        fn snapshot(&mut self) -> Snapshot {
+            self.ui.snapshot()
+        }
+    }
+
+    impl UiEvents for Routes {
+        fn discard_pending(&mut self) {
+            self.ui.discard_pending();
+        }
+        fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
+            self.ui.next_event(timeout)
+        }
+    }
+
+    impl Scope for Routes {
+        fn execute(&mut self, _action: &Action, route: Route) -> Result<Receipt, ActionError> {
+            self.routes.push(route);
+            Err(ActionError::Unavailable)
+        }
+    }
+
     /// The live presenter's controls: the stop key goes down once `stop_after` outlines
     /// were shown, and the pause can be held from the start.
     struct Controls {
@@ -719,6 +777,14 @@ mod tests {
     impl Presenter for Controls {
         fn waits(&self) -> u64 {
             0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
         }
 
         fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
@@ -758,6 +824,14 @@ mod tests {
     fn the_recorder_passes_on_the_waits_of_the_presenter_it_wraps() {
         struct Waited;
         impl Presenter for Waited {
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
+            }
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 Proceed::Act
             }
@@ -783,6 +857,14 @@ mod tests {
             fn waits(&self) -> u64 {
                 0
             }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
+            }
 
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 Proceed::Act
@@ -797,45 +879,8 @@ mod tests {
                 self.0
             }
         }
-        struct Routes {
-            ui: FixtureUi,
-            routes: Vec<Route>,
-        }
-        impl UiReader for Routes {
-            fn snapshot(&mut self) -> Snapshot {
-                self.ui.snapshot()
-            }
-        }
-        impl UiEvents for Routes {
-            fn discard_pending(&mut self) {
-                self.ui.discard_pending();
-            }
-            fn next_event(&mut self, timeout: Duration) -> Option<UiEvent> {
-                self.ui.next_event(timeout)
-            }
-        }
-        impl Scope for Routes {
-            fn execute(&mut self, _action: &Action, route: Route) -> Result<Receipt, ActionError> {
-                self.routes.push(route);
-                Err(ActionError::Unavailable)
-            }
-        }
         let routes = |drive| {
-            let mut scope = Routes {
-                ui: FixtureUi::new(
-                    Snapshot {
-                        version: 7,
-                        quality: TreeQuality::Usable,
-                        elements: vec![Element {
-                            reference: ElementRef { snapshot: 7, id: 0 },
-                            role: Role::Button,
-                            name: "Save".into(),
-                        }],
-                    },
-                    [],
-                ),
-                routes: Vec::new(),
-            };
+            let mut scope = Routes::new();
             let mut presenter = Driving(drive);
             let mut journal = Journal::default();
             execute_command_in_window(
@@ -851,7 +896,81 @@ mod tests {
             scope.routes
         };
         assert_eq!(routes(true), [Route::Drive]);
-        assert_eq!(routes(false), [Route::ForegroundAllowed]);
+        assert_eq!(
+            routes(false),
+            [Route::BackgroundOnly, Route::ForegroundAllowed],
+            "Drive is off: the background route is tried first, then the screen when it sent nothing"
+        );
+    }
+
+    /// Records each screen notice, and answers `proceed`.
+    struct Noticing {
+        notices: usize,
+        proceed: Proceed,
+    }
+
+    impl Presenter for Noticing {
+        fn waits(&self) -> u64 {
+            0
+        }
+        fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+            Proceed::Act
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            self.notices += 1;
+            self.proceed
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn paused(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_command_run_through_the_recorder_shows_the_screen_pill_and_honours_its_stop() {
+        let run = |proceed| {
+            let mut scope = Routes::new();
+            let mut presenter = Noticing {
+                notices: 0,
+                proceed,
+            };
+            let mut journal = Journal::default();
+            let outcome = execute_command_in_window(
+                &mut scope,
+                &mut Recorder::new(&mut presenter, &mut journal),
+                "click Save",
+                false,
+                None,
+                None,
+                None,
+                Duration::from_millis(50),
+            )
+            .outcome;
+            (outcome, presenter.notices, scope.routes)
+        };
+        let (outcome, notices, routes) = run(Proceed::Act);
+        assert_eq!(notices, 1, "the recorder passed the screen notice on");
+        assert_eq!(
+            routes,
+            [Route::BackgroundOnly, Route::ForegroundAllowed],
+            "a carried notice goes on to the screen route"
+        );
+        assert_eq!(outcome, StepOutcome::ActionFailed(ActionError::Unavailable));
+        let (outcome, notices, routes) = run(Proceed::Stop);
+        assert_eq!(notices, 1, "the stop was asked first");
+        assert_eq!(outcome, StepOutcome::Stopped);
+        assert_eq!(
+            routes,
+            [Route::BackgroundOnly],
+            "a stop during the notice takes nothing"
+        );
     }
 
     #[test]

@@ -33,6 +33,8 @@ struct Form {
     version: u64,
     pending: Vec<UiEvent>,
     acted: Vec<String>,
+    /// How many times a control with no pattern was refused the background route.
+    refused: usize,
     /// A foreground command may use the foreground route; a job never.
     foreground_allowed: bool,
     /// Set when an action runs, as a Stop pressed while the step's result is still being
@@ -46,6 +48,7 @@ impl Form {
             version: 0,
             pending: Vec::new(),
             acted: Vec::new(),
+            refused: 0,
             foreground_allowed: false,
             stop_on_act: None,
         }
@@ -106,6 +109,7 @@ impl Scope for Form {
         );
         let name = self.name(action.target).ok_or(ActionError::StaleTarget)?;
         if name == NO_PATTERN && route == Route::BackgroundOnly {
+            self.refused += 1;
             return Err(ActionError::NoFocusSafeWay);
         }
         let (verb, kind) = match &action.operation {
@@ -216,6 +220,8 @@ fn model(lines: &[&str]) -> ScriptedModel {
 struct Run {
     end: JobEnd,
     acted: Vec<String>,
+    /// How many times a control with no pattern was refused the background route.
+    refused: usize,
     questions: Vec<String>,
     log: Vec<String>,
 }
@@ -262,6 +268,7 @@ fn run_replies(goal: &str, replies: &[&[&str]], answer: Answer) -> Run {
     Run {
         end,
         acted: form.acted,
+        refused: form.refused,
         questions,
         log: logged.into_inner(),
     }
@@ -809,6 +816,26 @@ fn a_job_stopped_during_its_run_ends_as_stopped_by_you() {
     assert!(
         log.last().unwrap().contains("result: stopped by you |"),
         "{log:#?}"
+    );
+}
+
+/// A job's desk may take no screen, so a step the background cannot carry keeps the
+/// plain background route: it is refused once, and the job pauses. It never tries the
+/// foreground route behind the job's back.
+#[test]
+fn a_job_step_that_needs_the_screen_is_tried_once() {
+    let run = run(
+        "pick a colour",
+        &[
+            r#"{"step":1,"goal":"A colour is picked"}"#,
+            r#"{"act":1,"step":1,"do":"click","control":4}"#,
+        ],
+        Answer::Approved,
+    );
+    assert_eq!(run.end.kind, EndKind::NeedsScreen, "{}", run.end.message);
+    assert_eq!(
+        run.refused, 1,
+        "the step is refused once, then the job pauses"
     );
 }
 

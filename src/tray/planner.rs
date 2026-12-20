@@ -29,8 +29,8 @@ use howlpc::{
         speech::SpeechResolver,
     },
     core::contract::{
-        AfterWait, InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Step,
-        StepOutcome,
+        AfterWait, InstructionLoop, Operator, Planned, Proceed, Report, Resolved, Scope, Settings,
+        Step, StepOutcome,
     },
     llm::{
         LocalModel, LocalModelError, LocalSettings, LocalSettingsFile, ModelSpec,
@@ -1882,6 +1882,16 @@ impl State<'_, '_> {
         };
         let approved_by_you = approved.is_some();
         let settings = shell::tray_settings(*timeout, *drive);
+        // A job's desk may take no screen: it keeps the plain background route, whose
+        // refusal pauses the job, instead of the no-focus-first fallback.
+        let settings = if desk.takes_screen() {
+            settings
+        } else {
+            Settings {
+                route: Route::BackgroundOnly,
+                ..settings
+            }
+        };
         let mut report = InstructionLoop {
             scope: desk.scope(),
             safety: &FixedPolicy,
@@ -1930,10 +1940,14 @@ impl State<'_, '_> {
             self.halt = Some(Halt::NeedsScreen(step_name));
             return Execution::Failed(NEEDS_SCREEN.into());
         }
-        self.outcome(report)
+        let typed_text = match &action.op {
+            Op::Type { text, .. } => Some(text.as_str()),
+            _ => None,
+        };
+        self.outcome(report, typed_text)
     }
 
-    fn outcome(&mut self, report: Report) -> Execution {
+    fn outcome(&mut self, report: Report, typed_text: Option<&str>) -> Execution {
         let name = report
             .target
             .as_ref()
@@ -1943,7 +1957,11 @@ impl State<'_, '_> {
             StepOutcome::Completed(verification) => {
                 self.seen = match (&report.dialog, verification) {
                     (Some(title), _) => Some(format!("the dialog \"{title}\" opened")),
-                    (None, Verification::Verified) => Some(format!("\"{name}\" responded")),
+                    (None, Verification::Verified) => Some(match typed_text {
+                        // The plan shows what landed, so the next turn knows it is there.
+                        Some(text) => format!("typed {text:?} into \"{name}\""),
+                        None => format!("\"{name}\" responded"),
+                    }),
                     (None, Verification::Unknown) => None,
                 };
                 Execution::Performed
@@ -2100,6 +2118,15 @@ impl Operator for TaskOperator<'_, '_> {
             return Proceed::Stop;
         }
         shown
+    }
+
+    fn needs_screen(&mut self, planned: &Planned<'_>, window: Option<&str>) -> Proceed {
+        if (self.people.stopped)() {
+            return Proceed::Stop;
+        }
+        self.people
+            .presenter
+            .needs_screen(planned, window, self.typed)
     }
 
     /// The screen is read again only when the outline waited for the user, in a preview
@@ -2665,39 +2692,79 @@ pub enum QuickEnd {
 pub struct Choosing {
     name: String,
     choices: Vec<(String, Opening)>,
+    /// What follows the open in a chain, run in the window the answer opens.
+    rest: String,
 }
 
 impl Choosing {
     /// Open the choice `answer` picks (see [`open::pick`]), as any quick open runs; an
-    /// answer that picks none of them, or several, opens nothing and asks again.
+    /// answer that picks none of them, or several, opens nothing and asks again, still
+    /// holding the rest of the command.
+    ///
+    /// Returns the rest of the command, to run in the window the answer opened, and
+    /// what came of the open: empty when it asks again.
     pub fn answer(
-        self,
+        mut self,
         desk: &mut dyn OpenDesk,
         people: &mut People<'_>,
         answer: &str,
-    ) -> QuickEnd {
+    ) -> (String, QuickEnd) {
         let labels = self
             .choices
             .iter()
             .map(|(label, _)| label.clone())
             .collect::<Vec<_>>();
+        let rest = std::mem::take(&mut self.rest);
         match open::pick(answer, &labels) {
             Some(index) => {
                 let (result, window) =
                     quick_carry_out(desk, people, &self.name, &self.choices[index].1);
-                QuickEnd::Done(result, window)
+                (rest, QuickEnd::Done(result, window))
             }
-            None => QuickEnd::Asked(
-                quick_result(
-                    StepOutcome::Unmatched,
-                    format!(
-                        "That picks no single one, so nothing was opened. {}",
-                        open::which_one(&labels)
+            None => {
+                self.rest = rest;
+                (
+                    String::new(),
+                    QuickEnd::Asked(
+                        quick_result(
+                            StepOutcome::Unmatched,
+                            format!(
+                                "That picks no single one, so nothing was opened. {}",
+                                open::which_one(&labels)
+                            ),
+                        ),
+                        self,
                     ),
-                ),
-                self,
-            ),
+                )
+            }
         }
+    }
+}
+
+/// Where the rest of a chained command runs after a quick open: only in the window
+/// the open itself produced, never in the window that was in front before. `opened`
+/// is that window, when the open showed one; `showing` is where the request ends.
+/// Returns the window to show, the result, and the window to run the rest in, if
+/// any: with none the rest does not run and the result says so.
+fn rest_after_quick<W>(
+    opened: Option<W>,
+    showing: Option<W>,
+    result: StepResult,
+    rest: &str,
+) -> (Option<W>, StepResult, Option<W>) {
+    if rest.is_empty() {
+        return (showing, result, None);
+    }
+    let not_run = |result: StepResult| StepResult {
+        message: shell::with_rest_not_run(result.message),
+        ..result
+    };
+    if !matches!(result.outcome, StepOutcome::Completed(_)) {
+        return (showing, not_run(result), None);
+    }
+    match opened {
+        Some(window) => (showing, result, Some(window)),
+        None => (showing, not_run(result), None),
     }
 }
 
@@ -2751,6 +2818,7 @@ pub fn quick_open(
                     Choosing {
                         name: name.to_owned(),
                         choices,
+                        rest: String::new(),
                     },
                 )
             }
@@ -3066,15 +3134,6 @@ pub fn instant_without_window(text: &str) -> Option<StepResult> {
     instant::parse(text).map(|_| quick_result(StepOutcome::Unmatched, "No active app window."))
 }
 
-/// Whether "open `name`" opens the app: unless the window has a control with exactly
-/// that name, which the grammar clicks, as "open File" clicks the File menu. A control
-/// whose name only holds the word, such as "Word wrap", does not count.
-pub fn opens_app(name: &str, controls: &[String]) -> bool {
-    !controls
-        .iter()
-        .any(|control| control.trim().eq_ignore_ascii_case(name.trim()))
-}
-
 /// What the tray says when no model can run a task, given why. With no app window in
 /// front and no model on, it says what to open; any other reason stays as it is.
 pub fn no_model(window_in_front: bool, reason: String) -> String {
@@ -3172,6 +3231,15 @@ impl Miss {
 impl Presenter for HoldMisses<'_> {
     fn about_to_act(&mut self, preview: &Preview) -> Proceed {
         self.inner.about_to_act(preview)
+    }
+
+    fn needs_screen(
+        &mut self,
+        planned: &Planned<'_>,
+        window: Option<&str>,
+        typed: &Typed,
+    ) -> Proceed {
+        self.inner.needs_screen(planned, window, typed)
     }
 
     fn drive(&self) -> bool {
@@ -3740,6 +3808,14 @@ mod quick_tests {
         fn waits(&self) -> u64 {
             0
         }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
+        }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.previews.push(preview.text.clone());
             self.proceed
@@ -3913,8 +3989,8 @@ mod quick_tests {
                 .unwrap()
                 .answer(&mut pc, people, "the second one")
             {
-                QuickEnd::Done(result, _) => result,
-                other => panic!("{other:?}"),
+                (_, QuickEnd::Done(result, _)) => result,
+                (_, other) => panic!("{other:?}"),
             },
         );
         assert_eq!(
@@ -3974,8 +4050,8 @@ mod quick_tests {
         let mut choosing = None;
         let answer = |pc: &mut Pc, choosing: &mut Option<Choosing>, text: &str| {
             run(Proceed::Act, Answer::Approved, &|| false, |people| {
-                let end = match choosing.take() {
-                    None => quick_open(pc, people, "Notepad", true),
+                let (_, end) = match choosing.take() {
+                    None => (String::new(), quick_open(pc, people, "Notepad", true)),
                     Some(pending) => pending.answer(pc, people, text),
                 };
                 match end {
@@ -3997,6 +4073,107 @@ mod quick_tests {
             panic!("{:?}", pc.carried);
         };
         assert_eq!(chosen.window.handle, 2);
+    }
+
+    /// A "Which one?" asked again keeps the rest of the command for the answer that
+    /// finally picks one, and hands it back to run in the window it opens.
+    #[test]
+    fn a_reasked_choice_keeps_the_rest() {
+        let mut pc = Pc {
+            windows: vec![
+                window(1, "Untitled - Notepad", "notepad.exe"),
+                window(2, "Untitled - Notepad", "notepad.exe"),
+            ],
+            ..Pc::default()
+        };
+        let mut choosing = None;
+        run(
+            Proceed::Act,
+            Answer::Approved,
+            &|| false,
+            |people| match quick_open(&mut pc, people, "Notepad", true) {
+                QuickEnd::Asked(result, mut pending) => {
+                    pending.rest = "type Hello".to_owned();
+                    choosing = Some(pending);
+                    result
+                }
+                other => panic!("{other:?}"),
+            },
+        );
+        // An answer that picks none asks again, and the rest is still held.
+        let mut again = None;
+        run(Proceed::Act, Answer::Approved, &|| false, |people| {
+            let (rest, end) = choosing
+                .take()
+                .unwrap()
+                .answer(&mut pc, people, "the blue one");
+            assert_eq!(rest, "", "nothing runs on a re-ask");
+            match end {
+                QuickEnd::Asked(result, pending) => {
+                    again = Some(pending);
+                    result
+                }
+                other => panic!("{other:?}"),
+            }
+        });
+        // The answer that picks one returns the rest, to run in the opened window.
+        run(Proceed::Act, Answer::Approved, &|| false, |people| {
+            let (rest, end) = again.take().unwrap().answer(&mut pc, people, "1");
+            assert_eq!(rest, "type Hello", "the rest is kept for after the open");
+            match end {
+                QuickEnd::Done(result, _) => result,
+                other => panic!("{other:?}"),
+            }
+        });
+    }
+
+    /// A chained open whose window never showed - a mail draft, or a slow Start-menu
+    /// app - never runs the rest in the window that was in front before.
+    #[test]
+    fn the_rest_never_runs_in_the_old_window_after_a_windowless_open() {
+        let old = "Untitled - Notepad".to_owned();
+        for name in ["mailto:someone@example.com", "Calculator"] {
+            let mut pc = Pc {
+                openings: vec![(name, Ok(launch(name)))],
+                ..Pc::default()
+            };
+            let mut ended = Some(None);
+            let ran = run(
+                Proceed::Act,
+                Answer::Approved,
+                &|| false,
+                |people| match quick_open(&mut pc, people, name, false) {
+                    QuickEnd::Done(result, window) => {
+                        ended = Some(window);
+                        result
+                    }
+                    other => panic!("{other:?}"),
+                },
+            );
+            let result = ran.result;
+            let opened = ended.unwrap().map(|window| window.title);
+            assert!(
+                matches!(result.outcome, StepOutcome::Completed(_)),
+                "{name}: {:?}",
+                result.outcome
+            );
+            assert_eq!(opened, None, "{name} showed no window of its own");
+            let (showing, result, run_in) =
+                rest_after_quick(opened, Some(old.clone()), result, "type Hello");
+            assert_eq!(run_in, None, "the rest has no window of its own: {name}");
+            assert!(
+                result
+                    .message
+                    .ends_with("The rest of the command was not run."),
+                "the rest is said not run: {}",
+                result.message
+            );
+            assert_eq!(
+                showing,
+                Some(old.clone()),
+                "the request still ends where it was"
+            );
+        }
     }
 
     #[test]
@@ -4057,19 +4234,24 @@ mod quick_tests {
         assert_eq!(end, Some(QuickEnd::NotFound));
     }
 
+    /// Notepad's window has a tab named "notepad", but "open Notepad" is the app path:
+    /// it switches to Notepad's own window instead of clicking the tab.
     #[test]
-    fn open_x_opens_the_app_unless_a_control_has_exactly_that_name() {
-        let names = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect::<Vec<_>>()
+    fn open_notepad_wins_over_a_tab_named_notepad() {
+        let notepad = window(7, "Untitled - Notepad", "notepad.exe");
+        let mut pc = Pc {
+            windows: vec![notepad.clone()],
+            openings: vec![("Notepad", Ok(Opening::Switch(notepad.clone())))],
+            ..Pc::default()
         };
-        assert!(opens_app("Word", &names(&["Word wrap", "Font"])));
-        assert!(opens_app("Excel", &names(&["Export to Excel"])));
-        assert!(opens_app("Spotify", &names(&["Spotify Premium"])));
-        assert!(!opens_app("File", &names(&["File", "Edit"])));
-        assert!(!opens_app("settings", &names(&["Settings"])));
+        let ran = run(Proceed::Act, Answer::Approved, &|| false, |people| {
+            done(quick_open(&mut pc, people, "Notepad", false))
+        });
+        assert_eq!(pc.carried, [Opening::Switch(notepad)]);
+        assert_eq!(
+            ran.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
     }
 }
 
@@ -4140,6 +4322,9 @@ mod tests {
         /// Acting on the control with this name fails before anything is sent, as on a
         /// disabled button.
         refuses: Option<&'static str>,
+        /// The background route is refused as needing the screen, as for a control only
+        /// the foreground can drive.
+        refuses_background: bool,
         /// A drag fails this way instead of running.
         drag_fails: Option<GestureError>,
         /// The route each action ran on.
@@ -4186,6 +4371,7 @@ mod tests {
                 focus: None,
                 typing_fails_after_delivery: false,
                 refuses: None,
+                refuses_background: false,
                 drag_fails: None,
                 routes: Vec::new(),
                 handle: None,
@@ -4301,6 +4487,9 @@ mod tests {
             if let Some(at_action) = &self.at_action {
                 at_action();
             }
+            if self.refuses_background && route == Route::BackgroundOnly {
+                return Err(ActionError::NoFocusSafeWay);
+            }
             let (_, _, name) = self
                 .at(action.target)
                 .ok_or(ActionError::StaleTarget)?
@@ -4315,7 +4504,7 @@ mod tests {
                 other => (format!("{other:?}"), ChangeKind::StateChanged),
             };
             if self.refuses == Some(name.as_str()) {
-                return Err(ActionError::Unavailable);
+                return Err(ActionError::Refused);
             }
             self.log.borrow_mut().push(format!("{verb} {name}"));
             if self.typing_fails_after_delivery
@@ -4986,6 +5175,14 @@ mod tests {
         fn waits(&self) -> u64 {
             0
         }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -5092,6 +5289,200 @@ mod tests {
                 .any(|logged| logged.contains("Clear button")),
             "the correction's words are never logged: {:?}",
             rig.log_lines()
+        );
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    /// A type the planner already did, and the screen confirmed, is not done again on
+    /// the next turn: the repeat is refused with what was done, so the model can say
+    /// done, and the next prompt shows the text is already there.
+    #[test]
+    fn a_verified_type_is_not_typed_again_on_the_next_turn() {
+        let mut rig = Rig::new();
+        let mut planned = task("add a line that says Hello");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name says Hello"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Hello"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The name says Hello"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":1,"text":"Hello"}"#,
+            ],
+            &[r#"{"done":"The name says Hello."}"#],
+        ]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+        assert_eq!(
+            rig.actions()
+                .iter()
+                .filter(|action| action.starts_with("type \"Hello\""))
+                .count(),
+            1,
+            "the second, identical type never ran: {:?}",
+            rig.actions()
+        );
+        assert!(
+            model.prompts[1]
+                .user
+                .contains(r#"typed "Hello" into "Name""#),
+            "the done step shows what it typed: {}",
+            model.prompts[1].user
+        );
+        assert!(
+            model.prompts[2].user.contains("already typed"),
+            "the refusal is fed back to the model: {}",
+            model.prompts[2].user
+        );
+    }
+
+    /// The refused repeat's text never reaches the activity log: the first type is
+    /// logged masked, and the refusal is fed back to the model only.
+    #[test]
+    fn a_refused_repeat_never_puts_its_text_in_the_log() {
+        let mut rig = Rig::new();
+        let mut planned = task("type the secret");
+        let reply = |step: u32| {
+            [
+                format!(r#"{{"step":{step},"goal":"The name is set"}}"#),
+                format!(
+                    r#"{{"act":{step},"step":{step},"do":"type","control":1,"text":"SECRET-7731"}}"#
+                ),
+            ]
+        };
+        let first = reply(1);
+        let second = reply(2);
+        let third = reply(3);
+        let mut model = model(&[
+            &[first[0].as_str(), first[1].as_str()],
+            &[second[0].as_str(), second[1].as_str()],
+            &[third[0].as_str(), third[1].as_str()],
+        ]);
+        rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert!(
+            !rig.log_lines()
+                .iter()
+                .any(|line| line.contains("SECRET-7731")),
+            "the log holds no typed text: {:?}",
+            rig.log_lines()
+        );
+    }
+
+    /// The refusal is only for the same text into the same control: another text is a
+    /// new edit and runs.
+    #[test]
+    fn a_different_type_after_a_verified_one_is_not_refused() {
+        let mut rig = Rig::new();
+        let mut planned = task("fix the name");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name says Hello"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Hello"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The name says Goodbye"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":1,"text":"Goodbye"}"#,
+            ],
+            &[r#"{"done":"The name says Goodbye."}"#],
+        ]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+        for text in ["Hello", "Goodbye"] {
+            assert!(
+                rig.actions()
+                    .iter()
+                    .any(|action| action.starts_with(&format!("type \"{text}\""))),
+                "{text} ran: {:?}",
+                rig.actions()
+            );
+        }
+    }
+
+    /// The refusal is only for a repeat of the act just confirmed: after another
+    /// action, typing the same text into the same control is a new edit and runs.
+    #[test]
+    fn a_repeat_after_another_action_is_not_refused() {
+        // The Clear button resets the form, so the same name is typed again.
+        let mut rig = Rig::new();
+        let mut planned = task("type Hello in the name, clear the form, then type Hello again");
+        let mut first = model(&[
+            &[
+                r#"{"step":1,"goal":"The name says Hello"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Hello"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The form is cleared"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":4}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"The name says Hello again"}"#,
+                r#"{"act":3,"step":3,"do":"type","control":1,"text":"Hello"}"#,
+            ],
+            &[r#"{"done":"Typed Hello again."}"#],
+            &[r#"{"done":"Typed Hello again."}"#],
+        ]);
+        let ended = rig.run(&mut planned, &mut first, true, usize::MAX);
+        assert_eq!(
+            rig.actions()
+                .iter()
+                .filter(|action| action.starts_with("type \"Hello\""))
+                .count(),
+            2,
+            "the type after Clear ran: {:?}",
+            rig.actions()
+        );
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+
+        // Enter starts a new line, so the same text is typed again.
+        let mut rig = Rig::new();
+        rig.desk.current = 1;
+        rig.desk.press_changes = true;
+        let mut planned = task("type Hello, press Enter, type Hello");
+        let mut again = model(&[
+            &[
+                r#"{"step":1,"goal":"Hello typed"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Hello"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"A new line"}"#,
+                r#"{"act":2,"step":2,"do":"press","keys":"enter"}"#,
+            ],
+            &[
+                r#"{"step":3,"goal":"The second Hello is typed"}"#,
+                r#"{"act":3,"step":3,"do":"type","control":1,"text":"Hello"}"#,
+            ],
+            &[r#"{"done":"Two lines of Hello."}"#],
+            &[r#"{"done":"Two lines of Hello."}"#],
+        ]);
+        let ended = rig.run(&mut planned, &mut again, true, usize::MAX);
+        assert_eq!(
+            rig.actions()
+                .iter()
+                .filter(|action| action.starts_with("type \"Hello\""))
+                .count(),
+            2,
+            "the type after Enter ran: {:?}",
+            rig.actions()
         );
         assert_eq!(
             ended.result.outcome,
@@ -9878,6 +10269,94 @@ mod tests {
     }
 
     #[test]
+    fn a_grammar_command_shows_the_screen_pill_before_the_foreground_route() {
+        let log = Log::default();
+        let mut window = Window::new("Contact us - Example Shop", &[(Role::Button, "Save")], &log);
+        window.refuses_background = true;
+        let controls = TaskControls::new(ActivityLog::new(None));
+        let show = |preview: Preview| log.borrow_mut().push(format!("pill {}", preview.text));
+        let never = || false;
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &never,
+            controls: &controls,
+            dwell: Duration::from_millis(10),
+            poll: Duration::from_millis(5),
+            preview: None,
+        };
+        let result = run_in_grammar(
+            &mut window,
+            &mut presenter,
+            "click Save",
+            false,
+            None,
+            Duration::from_millis(200),
+            &mut || panic!("a first-pass match"),
+        );
+        assert_eq!(
+            result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(
+            window.routes,
+            [Route::BackgroundOnly, Route::ForegroundAllowed]
+        );
+        let log = log.borrow().clone();
+        let pill = log
+            .iter()
+            .position(|line| line == &format!("pill {}", crate::safety_controls::NEEDS_SCREEN))
+            .unwrap_or_else(|| panic!("the pill was not shown: {log:?}"));
+        let acted = log
+            .iter()
+            .position(|line| line == "click Save")
+            .expect("the screen route acted");
+        assert!(
+            pill < acted,
+            "the pill came before the screen route: {log:?}"
+        );
+    }
+
+    #[test]
+    fn esc_twice_during_the_screen_pill_takes_nothing_through_run_in_grammar() {
+        let log = Log::default();
+        let mut window = Window::new("Contact us - Example Shop", &[(Role::Button, "Save")], &log);
+        window.refuses_background = true;
+        let controls = TaskControls::new(ActivityLog::new(None));
+        // Esc twice during the pill: the stop latch is set while it is shown.
+        let stopped = Cell::new(false);
+        let show = |preview: Preview| {
+            if preview.text == crate::safety_controls::NEEDS_SCREEN {
+                stopped.set(true);
+            }
+            log.borrow_mut().push(format!("pill {}", preview.text));
+        };
+        let polling = || stopped.get();
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &polling,
+            controls: &controls,
+            dwell: Duration::from_millis(200),
+            poll: Duration::from_millis(5),
+            preview: None,
+        };
+        let result = run_in_grammar(
+            &mut window,
+            &mut presenter,
+            "click Save",
+            false,
+            None,
+            Duration::from_millis(200),
+            &mut || panic!("a first-pass match"),
+        );
+        assert_eq!(result.outcome, StepOutcome::Stopped);
+        assert_eq!(
+            window.routes,
+            [Route::BackgroundOnly],
+            "a stop during the pill takes nothing"
+        );
+    }
+
+    #[test]
     fn the_lazy_retry_routes_again_before_it_runs_anything() {
         let retry = |text: &str, unread: usize| {
             let mut rig = notepad_rig();
@@ -10489,6 +10968,14 @@ mod tests {
             fn waits(&self) -> u64 {
                 0
             }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
+            }
             fn stopped(&self) -> bool {
                 false
             }
@@ -10970,6 +11457,14 @@ mod tests {
     impl Presenter for SkipNth<'_> {
         fn waits(&self) -> u64 {
             0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
         }
         fn stopped(&self) -> bool {
             false
@@ -12349,6 +12844,14 @@ mod tests {
         fn waits(&self) -> u64 {
             0
         }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -12521,6 +13024,14 @@ mod tests {
         impl Presenter for ChangingInPreview {
             fn waits(&self) -> u64 {
                 0
+            }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
             }
             fn stopped(&self) -> bool {
                 false
@@ -12901,11 +13412,11 @@ mod tests {
         assert_eq!(routes(true, &mut task("press Go")), [Route::Drive]);
         assert_eq!(
             routes(false, &mut task("press Go")),
-            [Route::ForegroundAllowed]
+            [Route::BackgroundOnly]
         );
         assert_eq!(
             routes(true, &mut handed(HANDED, ProductImpact::Routine)),
-            [Route::ForegroundAllowed],
+            [Route::BackgroundOnly],
             "finishing a saved task's replay never drives"
         );
     }
@@ -16464,6 +16975,14 @@ mod tests {
         fn waits(&self) -> u64 {
             0
         }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
+        }
         fn about_to_act(&mut self, preview: &Preview) -> Proceed {
             self.previews.push(preview.text.clone());
             self.proceed
@@ -17097,6 +17616,23 @@ mod tray {
     impl Ask {
         pub fn answer(self, answer: Answer) {
             let _ = self.answer.send(answer);
+        }
+
+        /// An ask a test can answer, with the channel its answer goes on.
+        #[cfg(test)]
+        pub fn for_test(
+            question: &str,
+            reason: &'static str,
+        ) -> (Self, std::sync::mpsc::Receiver<Answer>) {
+            let (answer, answered) = std::sync::mpsc::sync_channel(1);
+            (
+                Self {
+                    question: question.to_owned(),
+                    reason,
+                    answer,
+                },
+                answered,
+            )
         }
     }
 
@@ -17795,31 +18331,50 @@ mod tray {
                     model_on: &|| false,
                 };
                 match choosing.answer(&mut NativeOpen(NativeDesktop::new()), &mut people, text) {
-                    QuickEnd::Asked(result, choosing) => {
+                    (_, QuickEnd::Asked(result, choosing)) => {
                         self.choosing = Some(choosing);
                         return (target.cloned(), result, true);
                     }
-                    QuickEnd::Done(result, window) => {
-                        return (
-                            window.map(target_of).or_else(|| target.cloned()),
+                    (rest, QuickEnd::Done(result, window)) => {
+                        let opened = window.map(target_of);
+                        let window = opened.clone().or_else(|| target.cloned());
+                        return self.continue_after_quick(
+                            window,
+                            opened,
                             result,
-                            false,
+                            &rest,
+                            spoken,
+                            presenter,
+                            ask,
+                            log,
+                            stopped,
+                            status,
+                            corrections,
                         );
                     }
-                    QuickEnd::NotFound => {}
+                    (_, QuickEnd::NotFound) => {}
                 }
             }
             let fresh = waiting.is_none() && pending.is_none() && !answer;
-            let quick = fresh
+            // A quick command runs before the grammar, and a known app Howl can open
+            // or switch to wins over a control or tab named the same: the grammar
+            // gets "open X" when X names a control and is no app or window. A chain's
+            // first clause runs first, and the rest runs in the window it opened.
+            let (quick, rest) = match fresh
                 .then(|| quick::parse_with(text, &names_open_window))
-                .flatten();
-            // "switch to X" runs at once; "open X" too, unless the window in front has a
-            // control with exactly that name, which the grammar clicks.
+                .flatten()
+            {
+                Some(quick) => (Some(quick), ""),
+                None if fresh => quick::parse_chain(text, &names_open_window)
+                    .map_or((None, ""), |(quick, rest)| (Some(quick), rest)),
+                None => (None, ""),
+            };
             let quick_name = match quick {
                 Some(Quick::Switch(name)) => Some((name, true)),
                 Some(Quick::Open(name))
-                    if target
-                        .is_none_or(|target| opens_app(name, &live::control_names(target))) =>
+                    if target.is_none_or(|target| {
+                        NativeDesktop::new().opens_app_first(name, &live::control_names(target))
+                    }) =>
                 {
                     Some((name, false))
                 }
@@ -17837,13 +18392,24 @@ mod tray {
                 match quick_open(&mut desk, &mut people, name, switch_only) {
                     QuickEnd::NotFound => {}
                     QuickEnd::Done(result, window) => {
-                        return (
-                            window.map(target_of).or_else(|| target.cloned()),
+                        let opened = window.map(target_of);
+                        let window = opened.clone().or_else(|| target.cloned());
+                        return self.continue_after_quick(
+                            window,
+                            opened,
                             result,
-                            false,
+                            rest,
+                            spoken,
+                            presenter,
+                            ask,
+                            log,
+                            stopped,
+                            status,
+                            corrections,
                         );
                     }
-                    QuickEnd::Asked(result, choosing) => {
+                    QuickEnd::Asked(result, mut choosing) => {
+                        choosing.rest = rest.to_owned();
                         self.choosing = Some(choosing);
                         return (target.cloned(), result, true);
                     }
@@ -17949,6 +18515,46 @@ mod tray {
                 model_on: &|| false,
             };
             self.plan(Some(&window), task, grammar, people, status, corrections)
+        }
+
+        /// After a quick open or switch ran with `rest` left in the command: run the
+        /// rest in the window it opened, never in the one that was in front before
+        /// (see [`rest_after_quick`]).
+        #[allow(clippy::too_many_arguments)]
+        fn continue_after_quick(
+            &mut self,
+            window: Option<TargetWindow>,
+            opened: Option<TargetWindow>,
+            result: StepResult,
+            rest: &str,
+            spoken: bool,
+            presenter: &mut dyn Presenter,
+            ask: &mut dyn FnMut(&Question) -> Option<Answer>,
+            log: &dyn Fn(Entry),
+            stopped: &dyn Fn() -> bool,
+            status: &dyn Fn(&str),
+            corrections: &CorrectionLine,
+        ) -> (Option<TargetWindow>, StepResult, bool) {
+            let (window, result, run_in) = rest_after_quick(opened, window, result, rest);
+            let Some(run_in) = run_in else {
+                return (window, result, false);
+            };
+            let opened = result.executed_any;
+            let (window, mut result, asked) = self.run(
+                Some(&run_in),
+                rest,
+                spoken,
+                None,
+                false,
+                presenter,
+                ask,
+                log,
+                stopped,
+                status,
+                corrections,
+            );
+            result.executed_any |= opened;
+            (window, result, asked)
         }
 
         /// Run `planned`, a task that finishes a saved task's replay (see
@@ -18897,6 +19503,138 @@ mod tray {
                 }
                 thread::sleep(Duration::from_millis(100));
             }
+        }
+
+        #[test]
+        #[ignore = "requires an interactive Windows desktop"]
+        fn a_stopped_open_does_not_run_the_rest() {
+            let logged = RefCell::new(Vec::new());
+            let mut tasks = Tasks::default();
+            let (window, result, asked) = tasks.run(
+                None,
+                "open Notepad and type Hello into Text editor",
+                false,
+                None,
+                false,
+                &mut NoPresenter,
+                &mut |_| Some(Answer::Approved),
+                &|entry| logged.borrow_mut().push(entry.line()),
+                &|| true,
+                &|_| {},
+                &CorrectionLine::default(),
+            );
+            assert!(!asked);
+            assert_eq!(window, None, "nothing was opened");
+            assert_eq!(result.outcome, StepOutcome::Stopped);
+            assert!(
+                result
+                    .message
+                    .contains("The rest of the command was not run."),
+                "{}",
+                result.message
+            );
+        }
+
+        /// Logs each grammar step as the tray's log does, so a test sees what ran.
+        struct LogSteps<'a>(&'a RefCell<Vec<String>>);
+
+        impl Presenter for LogSteps<'_> {
+            fn waits(&self) -> u64 {
+                0
+            }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                Proceed::Act
+            }
+            fn step_done(&mut self, clause: &str, report: &Report, _typed: &Typed) {
+                self.0
+                    .borrow_mut()
+                    .push(format!("{clause} | {:?}", report.outcome));
+            }
+        }
+
+        #[test]
+        #[ignore = "requires an interactive Windows desktop"]
+        fn open_notepad_and_type_hello_opens_notepad_and_types_into_it() {
+            use howlpc::uia::contract::{Role, UiReader};
+            show_desktop();
+            let logged = RefCell::new(Vec::new());
+            let mut presenter = LogSteps(&logged);
+            let mut tasks = Tasks::default();
+            let (window, result, asked) = tasks.run(
+                None,
+                "open Notepad and type Hello into Text editor",
+                false,
+                None,
+                false,
+                &mut presenter,
+                &mut |_| Some(Answer::Approved),
+                &|entry| logged.borrow_mut().push(entry.line()),
+                &|| false,
+                &|_| {},
+                &CorrectionLine::default(),
+            );
+            let window = window.expect("Notepad's window");
+            let lines = logged.into_inner();
+            // The editor holds the text, read back through UI Automation.
+            let mut scope = WindowScope::attach(HWND(window.hwnd as *mut _), window.title.clone())
+                .expect("attach to Notepad");
+            let snapshot = scope.snapshot();
+            let editor = snapshot
+                .elements
+                .iter()
+                .find(|element| matches!(element.role, Role::Edit | Role::Document))
+                .expect("Notepad's editor");
+            let value = scope.value(editor.reference).unwrap_or_default();
+            // Clean up only our own unsaved scratch document, never the owner's tabs.
+            if window.title.starts_with("Untitled - Notepad") && value.trim() == "Hello" {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(HWND(window.hwnd as *mut _), Some(&mut pid)) };
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/F"])
+                    .status();
+            }
+            assert!(
+                lines.iter().any(|line| line.contains("Open \"Notepad\"")),
+                "the app path opened it, not a click on a tab: {lines:#?}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.to_lowercase().contains("control: notepad")),
+                "the tab named notepad was never clicked: {lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Completed(Verified)")),
+                "the typing step ran and was verified: {lines:#?}; {}",
+                result.message
+            );
+            assert!(
+                value.contains("Hello"),
+                "the editor holds it: {value:?}; {}",
+                result.message
+            );
+            assert!(!asked);
+            assert!(
+                matches!(result.outcome, StepOutcome::Completed(_)),
+                "{}",
+                result.message
+            );
         }
 
         #[test]

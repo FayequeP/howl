@@ -177,7 +177,7 @@ impl<E: ActionExecutor, P: SecretFieldProbe> ActionExecutor for PasswordGuard<E,
             let is_password = self.probe.is_password(action.target);
             if let Err(refused) = check_secret_field(is_password, &action.operation) {
                 self.refused = Some(refused);
-                return Err(ActionError::Unavailable);
+                return Err(ActionError::Refused);
             }
         }
         self.inner.execute(action, route)
@@ -236,7 +236,7 @@ mod tests {
             };
             assert_eq!(
                 guard.execute(&action, Route::ForegroundAllowed),
-                Err(ActionError::Unavailable),
+                Err(ActionError::Refused),
                 "{operation:?}"
             );
             assert_eq!(guard.take_refusal(), Some(PasswordRefused));
