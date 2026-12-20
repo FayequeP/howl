@@ -561,44 +561,10 @@ fn paint_switch(hdc: HDC, track: Rect, on: bool, s: impl Fn(i32) -> i32) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ui_tests::{click, client, pump};
     use super::*;
     use std::path::PathBuf;
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-
-    /// Dispatch the messages the queue holds, as the tray's loop would.
-    fn pump() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
-        };
-        let mut msg = MSG::default();
-        unsafe {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-    }
-
-    fn client(window: AppWindow) -> (i32, i32) {
-        let mut rect = RECT::default();
-        let _ = unsafe { GetClientRect(window.hwnd(), &mut rect) };
-        (rect.right, rect.bottom)
-    }
-
-    /// A click in the middle of `rect`, as the mouse sends it.
-    fn click(window: AppWindow, rect: Rect) {
-        let x = (rect.left + rect.right) / 2;
-        let y = (rect.top + rect.bottom) / 2;
-        let packed = ((y as isize) << 16) | (x as isize & 0xffff);
-        unsafe {
-            SendMessageW(
-                window.hwnd(),
-                WM_LBUTTONDOWN,
-                Some(WPARAM(0)),
-                Some(LPARAM(packed)),
-            );
-        }
-    }
 
     #[test]
     fn the_search_box_sends_enter_to_itself_not_to_run() {
@@ -647,21 +613,6 @@ mod tests {
         )
         .unwrap();
         path
-    }
-
-    /// The Activity page's layout for this window.
-    fn log_layout_of(window: AppWindow) -> log_view::LogLayout {
-        let (width, height) = client(window);
-        let page = layout(width, height, 96, Section::ActivityLog).content;
-        let text = std::fs::read_to_string(
-            app_of(window.hwnd())
-                .and_then(|app| app.try_borrow().ok().map(|app| app.sections.log.path.clone()))
-                .flatten()
-                .expect("the log's path"),
-        )
-        .unwrap_or_default();
-        let requests = log_view::requests(&text);
-        log_view::log_layout(page, 96, &requests, &Default::default(), None, Default::default())
     }
 
     #[test]
@@ -717,7 +668,7 @@ mod tests {
         pump();
         // Opening recaptured the target; that is not these clicks'.
         let _ = events.take();
-        let layout = log_layout_of(window);
+        let layout = with_app(window, App::log_layout);
         click(window, layout.open);
         assert_eq!(
             events.take(),

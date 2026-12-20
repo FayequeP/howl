@@ -1987,7 +1987,7 @@ mod ui_tests {
     };
 
     /// Dispatch the messages the queue holds, as the tray's loop would.
-    fn pump() {
+    pub(super) fn pump() {
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         };
@@ -2010,14 +2010,14 @@ mod ui_tests {
         window
     }
 
-    fn client(window: AppWindow) -> (i32, i32) {
+    pub(super) fn client(window: AppWindow) -> (i32, i32) {
         let mut rect = RECT::default();
         let _ = unsafe { GetClientRect(window.hwnd(), &mut rect) };
         (rect.right, rect.bottom)
     }
 
     /// A click in the middle of `rect`, as the mouse sends it.
-    fn click(window: AppWindow, rect: Rect) {
+    pub(super) fn click(window: AppWindow, rect: Rect) {
         let x = (rect.left + rect.right) / 2;
         let y = (rect.top + rect.bottom) / 2;
         let packed = ((y as isize) << 16) | (x as isize & 0xffff);
