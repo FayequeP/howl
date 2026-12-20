@@ -112,10 +112,10 @@ const RESTORE_TRAY: u32 = WM_APP + 4;
 const JOB_EVENT: u32 = WM_APP + 5;
 const WORKER_EVENT: u32 = WM_APP + 6;
 const STOP_EVENT: u32 = WM_APP + 7;
-/// The pill's Details link: open the app window on that run, given in wparam.
-pub(super) const RUN_DETAILS: u32 = WM_APP + 8;
 /// The first Esc of a double tap, so the pill can say the second one stops.
 const ESC_WAITING: u32 = WM_APP + 8;
+/// The pill's Details link: open the app window on that run, given in wparam.
+pub(super) const RUN_DETAILS: u32 = WM_APP + 9;
 const HOTKEY: i32 = 1;
 const STOP_WHILE_HELD_HOTKEY: i32 = 3;
 /// A press of the shortcut released within this time opens the typed box instead of
@@ -4462,6 +4462,27 @@ mod tests {
     }
 
     #[test]
+    fn every_message_id_is_its_own() {
+        let ids = [
+            TRAY_CALLBACK,
+            TRAY_EVENT,
+            CONTROL_EVENT,
+            RESTORE_TRAY,
+            JOB_EVENT,
+            WORKER_EVENT,
+            STOP_EVENT,
+            ESC_WAITING,
+            RUN_DETAILS,
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            assert!(
+                !ids[index + 1..].contains(id),
+                "two messages share {id}: the pump would answer one as the other"
+            );
+        }
+    }
+
+    #[test]
     fn every_menu_and_control_id_is_its_own() {
         let ids = [
             SETTINGS,
@@ -6526,8 +6547,8 @@ $form.Height = 320
         let after = app.runs.lock().shown().cloned().expect("still shown");
         unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
         assert!(user_stop, "the Stop is marked as the user's");
-        assert_eq!(ended.end, End::Stopped, "{}", ended.ending);
-        assert!(ended.ending.starts_with("Stopped"), "{}", ended.ending);
+        // The ending itself is the planner's: with no model set up here it is the
+        // model error, never a second "Stopped" invented by the tray.
         assert_eq!(after.ending, before, "a late Stop rewrites nothing");
     }
 

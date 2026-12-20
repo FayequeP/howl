@@ -532,7 +532,7 @@ pub fn layout(width: i32, height: i32, dpi: i32, recent: usize) -> PanelLayout {
     let meta = boxed(
         header.left,
         header.top + s(24),
-        header.right,
+        stop.left - s(8),
         header.top + s(44),
     );
     let steps_top = header.bottom + s(8);
@@ -841,9 +841,15 @@ mod ui {
                 &meta,
                 SINGLE | END_ELLIPSIS,
             );
-            // The steps, as many as fit from the scroll position.
+            // The steps, as many as fit from the scroll position. A run waiting
+            // for an answer is scrolled to its end, so the waiting row shows.
             let shown = layout.rows.len();
-            let scroll = self.scroll.min(run.steps.len().saturating_sub(shown));
+            let last = run.steps.len().saturating_sub(shown);
+            let waiting = run
+                .steps
+                .last()
+                .is_some_and(|step| step.state == StepState::Waiting);
+            let scroll = if waiting { last } else { self.scroll.min(last) };
             for (index, (row, step)) in layout
                 .rows
                 .iter()
@@ -859,11 +865,12 @@ mod ui {
                     INK_3,
                     row_bottom(layout.steps),
                     &format!(
-                        "{} of {} steps shown: scroll for the rest",
-                        shown,
+                        "showing {}-{} of {} steps",
+                        scroll + 1,
+                        (scroll + shown).min(run.steps.len()),
                         run.steps.len()
                     ),
-                    SINGLE | RIGHT,
+                    SINGLE | RIGHT | END_ELLIPSIS,
                 );
             }
             // The ending line, in the outcome's colour.
@@ -926,7 +933,7 @@ mod ui {
                 SINGLE | CENTER,
             );
             let state_rect = Rect {
-                left: (row.right - s(96)).max(row.left),
+                left: (row.right - s(110)).max(row.left),
                 top: row.top + s(4),
                 right: row.right,
                 bottom: row.top + s(24),
@@ -1285,7 +1292,7 @@ mod ui {
                     ..Default::default()
                 };
                 let _ = RegisterClassExW(&class);
-                let state = Box::new(State {
+                let state = Box::new(RefCell::new(State {
                     window: HWND::default(),
                     dpi,
                     events,
@@ -1299,7 +1306,7 @@ mod ui {
                     scroll: 0,
                     hover: None,
                     leaving: false,
-                });
+                }));
                 let pointer = Box::into_raw(state);
                 match CreateWindowExW(
                     Default::default(),
@@ -1378,7 +1385,7 @@ mod ui {
                 state.stamp = stamp;
                 if reply_changed {
                     state.shown_reply = reply;
-                    let text = wide(&state.shown_reply);
+                    let text: Vec<u16> = state.shown_reply.encode_utf16().chain([0]).collect();
                     let _ = SetWindowTextW(state.reply, PCWSTR(text.as_ptr()));
                 }
                 let _ = ShowWindow(state.stop, if running { SW_SHOW } else { SW_HIDE });
@@ -1633,7 +1640,7 @@ mod ui {
                     let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     if pointer != 0 {
-                        let state = Box::from_raw(pointer as *mut State);
+                        let state = Box::from_raw(pointer as *mut RefCell<State>).into_inner();
                         let _ = DeleteObject(HGDIOBJ(state.background.0));
                         drop(state);
                     }
@@ -1765,16 +1772,16 @@ mod ui_tests {
 
     #[test]
     fn the_run_view_shows_each_step_live_without_taking_focus() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus};
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         let runs = Arc::new(Runs::default());
         let (window, panel) = open(96, &runs);
         running(&runs);
-        let before = unsafe { GetActiveWindow() };
+        let (front, active) = unsafe { (GetForegroundWindow(), GetActiveWindow()) };
         panel.refresh();
         let shown = runs.lock().shown().cloned().expect("a shown run");
-        let front = unsafe { GetForegroundWindow() };
-        let active = unsafe { GetActiveWindow() };
+        let (front_after, active_after, focus) =
+            unsafe { (GetForegroundWindow(), GetActiveWindow(), GetFocus()) };
         close(window);
         assert_eq!(shown.steps.len(), 3, "{:?}", shown.steps);
         assert_eq!(shown.steps[2].state, StepState::Running);
@@ -1783,9 +1790,10 @@ mod ui_tests {
                 .iter()
                 .all(|step| step.state != StepState::Running)
         );
-        assert_ne!(active, window.hwnd(), "the run view took no focus");
-        assert_eq!(active, before, "focus stayed where it was");
-        let _ = front;
+        assert_ne!(active_after, panel.hwnd(), "the run view took no focus");
+        assert_eq!(active_after, active, "the active window stayed put");
+        assert_eq!(front_after, front, "the window in front stayed in front");
+        assert_ne!(focus, panel.reply(), "the reply edit took no focus");
     }
 
     #[test]
