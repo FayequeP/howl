@@ -616,7 +616,11 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs the foreground: the Windows CI job runs it with --ignored"]
     fn the_activity_section_refreshes_without_taking_focus() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PM_REMOVE, PeekMessageW, WM_TIMER,
+        };
         let path = temp_log("refresh");
         let window =
             AppWindow::create(Events::default(), 96, Some(path.clone())).expect("the app window");
@@ -631,6 +635,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(window.hwnd()), None);
         }
+        let requests = with_app(window, |app| app.sections.log.count());
         std::fs::write(
             &path,
             format!(
@@ -639,21 +644,31 @@ mod tests {
             ),
         )
         .unwrap();
-        // A real timer tick: the timer is the window's, so waiting gets its message.
+        // A real timer tick: the system makes the message; handle only it, so the
+        // repaint it asks for is still pending to be checked.
         std::thread::sleep(std::time::Duration::from_millis(1_200));
-        pump();
+        let mut msg = MSG::default();
+        let ticked = unsafe {
+            PeekMessageW(&mut msg, Some(window.hwnd()), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool()
+        };
+        if ticked {
+            unsafe { DispatchMessageW(&msg) };
+        }
         let mut update = RECT::default();
         let dirty = unsafe {
             windows::Win32::Graphics::Gdi::GetUpdateRect(window.hwnd(), Some(&mut update), false)
         }
         .as_bool();
+        let after_requests = with_app(window, |app| app.sections.log.count());
         let after_foreground = unsafe { GetForegroundWindow() };
         let after_focus = unsafe { GetFocus() };
         unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(ticked, "the log timer fired");
         assert!(dirty, "the new line asked for a repaint");
+        assert_eq!(after_requests, requests + 1, "the view holds the new request");
         assert_eq!(foreground, after_foreground, "the refresh brought nothing forward");
         assert_eq!(focus, after_focus, "the refresh took no focus");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
