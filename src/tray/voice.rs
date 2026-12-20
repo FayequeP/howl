@@ -355,6 +355,15 @@ impl Presenter for LivePresenter<'_> {
         self.guarded().step_done(clause, report, typed);
     }
 
+    fn needs_screen(
+        &mut self,
+        planned: &howlpc::core::contract::Planned<'_>,
+        window: Option<&str>,
+        typed: &crate::activity_log::Typed,
+    ) -> Proceed {
+        self.guarded().needs_screen(planned, window, typed)
+    }
+
     fn step_done_naming(
         &mut self,
         clause: &str,

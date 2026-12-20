@@ -20,7 +20,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, E_INVALIDARG, HWND, RECT},
+        Foundation::{CloseHandle, E_FAIL, E_INVALIDARG, HWND, RECT},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -29,6 +29,10 @@ use windows::{
             Ole::{
                 SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound,
                 SafeArrayGetUBound,
+            },
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
             },
             Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VariantClear},
         },
@@ -42,7 +46,7 @@ use windows::{
             },
         },
     },
-    core::{AgileReference, Error, Interface, Ref, Result, implement},
+    core::{AgileReference, Error, Interface, PWSTR, Ref, Result, implement},
 };
 
 const MAX_ELEMENTS: i32 = 8_192;
@@ -447,6 +451,12 @@ impl NativeUi {
     /// without text.
     pub fn text_state(&self, reference: ElementRef) -> Option<u64> {
         text_state(&self.shared.element(reference)?)
+    }
+
+    /// The image name of the process that owns this window, for the activity log's
+    /// window label, which names a window by its program and never by its title.
+    pub fn window_process(&self) -> Option<String> {
+        self.shared.window_process()
     }
 
     /// Bind the reader, events and executor to the foreground window at open.
@@ -1037,6 +1047,28 @@ impl Session {
         self.bound_owner
             .or_else(|| window_owner(self.window))
             .map(|(_, pid)| pid)
+    }
+
+    /// The image name of the process that owns this session's window, for the
+    /// activity log's window label, which names a window by its program and never by
+    /// its title.
+    pub(crate) fn window_process(&self) -> Option<String> {
+        let process = self.process_id()?;
+        let handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) }.ok()?;
+        let mut path = [0u16; 1024];
+        let mut length = path.len() as u32;
+        let read = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(path.as_mut_ptr()),
+                &mut length,
+            )
+        };
+        let _ = unsafe { CloseHandle(handle) };
+        read.ok()?;
+        Some(String::from_utf16_lossy(&path[..length as usize]))
     }
 
     /// A reading to compare later ones with. Text that changed since the last snapshot

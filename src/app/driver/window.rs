@@ -319,6 +319,14 @@ impl Scope for WindowScope {
         self.actions.execute(action, route)
     }
 
+    fn must_take_screen(&mut self, element: &Element) -> bool {
+        self.actions.must_take_screen(element.reference)
+    }
+
+    fn window_process(&mut self) -> Option<String> {
+        self.reader.window_process()
+    }
+
     fn title(&mut self) -> Option<String> {
         Some(self.title.clone())
     }

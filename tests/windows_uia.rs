@@ -225,7 +225,7 @@ fn password_fields_are_never_read_or_typed_into() {
     };
     assert_eq!(
         executor.execute(&set(field("Howl secret")), Route::BackgroundOnly),
-        Err(ActionError::Unavailable)
+        Err(ActionError::Refused)
     );
     assert_eq!(
         executor.take_password_refusal(),

@@ -372,6 +372,20 @@ impl Entry {
         }
     }
 
+    /// The pill took the user's screen for a step the background route could not
+    /// carry: the action and the window's program, never its title, and no typed text.
+    pub fn screen_needed(
+        operation: Option<&Operation>,
+        window: Option<&str>,
+        typed: &Typed,
+    ) -> Self {
+        let action = operation.map_or_else(|| "-".to_string(), action_text);
+        Self::note(&format!(
+            "Needed the screen for {action} in {}",
+            window_label(window, typed)
+        ))
+    }
+
     /// One thing a saved-task replay did. A step is named by its number, never by its
     /// saved description, which can hold the text it types; a window is named by its
     /// program, never by its title, which can hold a filled-in parameter. `typed` holds

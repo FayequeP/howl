@@ -92,6 +92,14 @@ impl Presenter for Shown {
     fn waits(&self) -> u64 {
         0
     }
+    fn needs_screen(
+        &mut self,
+        _planned: &Planned<'_>,
+        _window: Option<&str>,
+        _typed: &Typed,
+    ) -> Proceed {
+        Proceed::Act
+    }
     fn paused(&self) -> bool {
         false
     }
@@ -470,6 +478,14 @@ fn the_log_names_every_control_a_gesture_touches() {
         fn waits(&self) -> u64 {
             0
         }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
+        }
         fn stopped(&self) -> bool {
             false
         }
@@ -517,6 +533,14 @@ fn a_pause_cancels_a_drag_in_progress() {
     impl Presenter for Paused {
         fn waits(&self) -> u64 {
             0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            Proceed::Act
         }
         fn stopped(&self) -> bool {
             false
