@@ -19134,12 +19134,37 @@ mod tray {
             );
         }
 
+        /// Logs each grammar step as the tray's log does, so a test sees what ran.
+        struct LogSteps<'a>(&'a RefCell<Vec<String>>);
+
+        impl Presenter for LogSteps<'_> {
+            fn waits(&self) -> u64 {
+                0
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
+                Proceed::Act
+            }
+            fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
+                self.0.borrow_mut().push(format!(
+                    "{clause} | control: {control} | {:?}",
+                    report.outcome
+                ));
+            }
+        }
+
         #[test]
         #[ignore = "requires an interactive Windows desktop"]
         fn open_notepad_and_type_hello_opens_notepad_and_types_into_it() {
             use howlpc::uia::contract::{Role, UiReader};
             show_desktop();
             let logged = RefCell::new(Vec::new());
+            let mut presenter = LogSteps(&logged);
             let mut tasks = Tasks::default();
             let (window, result, asked) = tasks.run(
                 None,
@@ -19147,7 +19172,7 @@ mod tray {
                 false,
                 None,
                 false,
-                &mut NoPresenter,
+                &mut presenter,
                 &mut |_| Some(Answer::Approved),
                 &|entry| logged.borrow_mut().push(entry.line()),
                 &|| false,
@@ -19175,18 +19200,20 @@ mod tray {
                     .status();
             }
             assert!(
-                !lines.iter().any(|line| {
-                    let lower = line.to_lowercase();
-                    lower.contains("click") && lower.contains("notepad")
-                }),
+                lines.iter().any(|line| line.contains("Open \"Notepad\"")),
+                "the app path opened it, not a click on a tab: {lines:#?}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.to_lowercase().contains("control: notepad")),
                 "the tab named notepad was never clicked: {lines:#?}"
             );
             assert!(
-                lines.iter().any(|line| {
-                    let lower = line.to_lowercase();
-                    lower.contains("type") && lower.contains("done")
-                }),
-                "the typing ran: {lines:#?}"
+                lines
+                    .iter()
+                    .any(|line| line.contains("Completed(Verified)")),
+                "the typing step ran and was verified: {lines:#?}"
             );
             assert!(value.contains("Hello"), "the editor holds it: {value:?}");
             assert!(!asked);
