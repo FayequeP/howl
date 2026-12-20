@@ -191,6 +191,7 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
             StepOutcome::Stopped
         }),
         detail: reply.message,
+        pill: None,
         speech,
         clarification: None,
         confirmation: None,

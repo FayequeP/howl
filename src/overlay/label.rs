@@ -57,6 +57,14 @@ pub(super) struct Metrics {
     pub note_text_width: i32,
     /// Space between a note's edge and its text.
     pub note_padding: i32,
+    /// Space between the pill's text and the Details link's separator.
+    pub details_gap: i32,
+    /// Space between the Details separator and the word.
+    pub details_padding: i32,
+    /// Width of the hairline before the Details word.
+    pub details_separator: i32,
+    /// The widest the pill grows while the Details link shows.
+    pub ending_pill_width: i32,
 }
 
 impl Metrics {
@@ -87,6 +95,10 @@ impl Metrics {
             arrow_head: px(12),
             note_text_width: px(200),
             note_padding: px(8),
+            details_gap: px(4),
+            details_padding: px(8),
+            details_separator: px(1).max(1),
+            ending_pill_width: px(420),
         }
     }
 
@@ -98,6 +110,17 @@ impl Metrics {
     /// The widest a line of text can be inside the widest pill.
     pub fn max_text_width(&self) -> i32 {
         self.max_pill_width - self.text_inset() - self.padding
+    }
+
+    /// Space the Details link takes at the end of the pill, its word `text_width`.
+    pub fn details_room(&self, text_width: i32) -> i32 {
+        self.details_gap + self.details_separator + self.details_padding + text_width.max(0)
+    }
+
+    /// The widest a line of text can be while the Details link shows, in the pill
+    /// that grows for it.
+    pub fn max_text_width_with_details(&self, text_width: i32) -> i32 {
+        self.ending_pill_width - self.text_inset() - self.padding - self.details_room(text_width)
     }
 
     /// Distance from the pill's left edge to its text.
@@ -122,10 +145,19 @@ impl Metrics {
 
     /// Pill size for `lines` lines of text, the widest `text_width` pixels wide.
     pub fn pill_size(&self, text_width: i32, lines: usize) -> (i32, i32) {
+        self.pill_size_within(text_width, lines, self.max_pill_width)
+    }
+
+    /// Pill size for `lines` lines of text with the Details link, which may grow
+    /// the pill past its usual widest.
+    pub fn ending_pill_size(&self, text_width: i32, lines: usize) -> (i32, i32) {
+        self.pill_size_within(text_width, lines, self.ending_pill_width)
+    }
+
+    fn pill_size_within(&self, text_width: i32, lines: usize, max_width: i32) -> (i32, i32) {
         let lines = lines.clamp(1, MAX_LINES) as i32;
         let height = lines * self.line_height + 2 * self.vertical_padding;
-        let width = (self.text_inset() + text_width.max(0) + self.padding)
-            .clamp(height, self.max_pill_width);
+        let width = (self.text_inset() + text_width.max(0) + self.padding).clamp(height, max_width);
         (width, height)
     }
 }
@@ -315,6 +347,70 @@ mod tests {
             ["C:\\Users\\me\\", "Documents\\r\u{2026}"]
         );
         assert_eq!(fit("abcdefghij", 4), ["abcd", "efg\u{2026}"]);
+    }
+
+    #[test]
+    fn an_ending_line_wraps_to_two_lines_and_never_spills() {
+        fn measure(text: &str) -> i32 {
+            7 * text.chars().count() as i32
+        }
+        let long: String = "Saved the note as notes-december.txt in Documents. "
+            .repeat(8)
+            .chars()
+            .take(300)
+            .collect();
+        let endings = [
+            "Done: Saved the note as notes-december.txt in Documents.".to_owned(),
+            format!("Done: {long}"),
+            "Stopped. 2 steps done.".to_owned(),
+            "Should I use Save a copy and pick PDF instead? Type your answer to continue."
+                .to_owned(),
+            "Not confirmed: Howl saw no change after the click in step 1. The model says: Saved it."
+                .to_owned(),
+            "Failed: \"Save\" was not found in Notepad because the window closed before the click, so nothing was changed"
+                .to_owned(),
+            "word ".repeat(80),
+        ];
+        for dpi in [96, 120, 144] {
+            let metrics = Metrics::at_dpi(dpi);
+            let details = metrics.details_room(50);
+            let width = metrics.max_text_width_with_details(50);
+            assert_eq!(
+                metrics.text_inset() + width + details + metrics.padding,
+                metrics.ending_pill_width,
+                "{dpi} DPI: the text and the Details link fill the ending pill"
+            );
+            for ending in &endings {
+                let lines = fit_lines(ending, width, measure);
+                assert!(!lines.is_empty(), "{dpi} DPI: {ending:?}");
+                assert!(lines.len() <= MAX_LINES, "{dpi} DPI: {lines:?}");
+                for line in &lines {
+                    assert!(measure(line) <= width, "{dpi} DPI: {line:?} spills");
+                }
+                let (shown_width, shown_height) = metrics.ending_pill_size(
+                    lines.iter().map(|line| measure(line)).max().unwrap_or(0),
+                    lines.len(),
+                );
+                assert!(
+                    shown_width <= metrics.ending_pill_width,
+                    "{dpi} DPI: the pill is {shown_width} wide"
+                );
+                assert_eq!(
+                    shown_height,
+                    lines.len() as i32 * metrics.line_height + 2 * metrics.vertical_padding,
+                    "{dpi} DPI"
+                );
+                let normalized = ending.split_whitespace().collect::<Vec<_>>().join(" ");
+                let shown = lines.join(" ");
+                match shown.strip_suffix(ELLIPSIS) {
+                    Some(kept) => assert!(
+                        normalized.starts_with(kept),
+                        "{dpi} DPI: only the end is cut: {shown:?} of {normalized:?}"
+                    ),
+                    None => assert_eq!(shown, normalized, "{dpi} DPI"),
+                }
+            }
+        }
     }
 
     #[test]

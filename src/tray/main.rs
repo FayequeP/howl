@@ -15,6 +15,9 @@ mod correction;
 mod demo_note;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
+mod details;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod guide;
 #[cfg(windows)]
 #[allow(unsafe_code)]

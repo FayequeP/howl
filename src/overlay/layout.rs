@@ -407,6 +407,30 @@ mod tests {
     }
 
     #[test]
+    fn the_ending_pill_stays_in_the_work_area_and_off_the_target() {
+        for dpi in [96, 120, 144] {
+            let metrics = Metrics::at_dpi(dpi);
+            let pill = metrics.ending_pill_size(metrics.max_text_width_with_details(50), 2);
+            assert!(pill.0 <= metrics.ending_pill_width, "{dpi} DPI");
+            let target = rect(900, 0, 1100, 40);
+            let placed = companion(WORK, Some(target), None, pill, &metrics).unwrap();
+            assert_placed(&placed, WORK, &metrics);
+            assert_eq!(
+                placed.bounds().intersection(target.grown(metrics.gap)),
+                None,
+                "{dpi} DPI: off the target"
+            );
+            let narrow = rect(0, 0, 300, 600);
+            let placed = companion(narrow, None, None, pill, &metrics).unwrap();
+            assert_placed(&placed, narrow, &metrics);
+            assert!(
+                placed.pill.width() <= narrow.width(),
+                "{dpi} DPI: a wide ending pill stays in a narrow work area"
+            );
+        }
+    }
+
+    #[test]
     fn a_wide_pill_stays_in_a_narrow_work_area() {
         let metrics = Metrics::at_dpi(96);
         let narrow = rect(0, 0, 300, 600);
