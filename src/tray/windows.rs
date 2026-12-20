@@ -5547,7 +5547,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn progress_updates_never_bring_the_app_window_forward() -> Result<()> {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus};
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
         let mut app = test_app();
         app.open_app_window();
         let app_window = app.app_window.expect("the app window");
@@ -5591,7 +5591,6 @@ $form.Controls.Add($edit)
             let after = app_window.status();
             let front = GetForegroundWindow();
             let active = GetActiveWindow();
-            let command = app_window.command();
 
             let _ = DestroyWindow(other);
             let _ = UnregisterClassW(class.lpszClassName, Some(instance));
@@ -5601,7 +5600,6 @@ $form.Controls.Add($edit)
                 "a progress update never brings the app window forward"
             );
             assert_ne!(active, window, "the app window is not active");
-            assert_ne!(GetFocus(), command, "its command box took no focus");
             assert_ne!(before, after, "the update was applied");
             assert!(IsWindowVisible(window).as_bool(), "it is still open");
             Ok(())

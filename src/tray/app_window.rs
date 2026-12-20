@@ -533,16 +533,17 @@ mod ui {
                     BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreateWindowExW, DC_HASDEFID,
                     DM_GETDEFID, DefWindowProcW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
                     GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetSystemMetrics,
-                    GetWindowLongPtrW, IDC_ARROW, IDC_HAND, IDCANCEL, IDI_APPLICATION, IDOK,
-                    IsIconic, IsWindowVisible, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MoveWindow,
-                    RegisterClassExW, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW,
-                    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WA_ACTIVE,
-                    WA_CLICKACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
-                    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DRAWITEM, WM_ERASEBKGND,
-                    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-                    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SETCURSOR,
-                    WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX,
-                    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+                    GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDCANCEL,
+                    IDI_APPLICATION, IDOK, IsIconic, IsWindowVisible, LoadCursorW, LoadIconW,
+                    MINMAXINFO, MSG, MoveWindow, RegisterClassExW, SM_CXICON, SM_CXSMICON, SW_HIDE,
+                    SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+                    ShowWindow, WA_ACTIVE, WA_CLICKACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
+                    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DRAWITEM,
+                    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+                    WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT,
+                    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
+                    WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+                    WS_THICKFRAME, WS_VISIBLE,
                 },
             },
         },
@@ -633,12 +634,14 @@ mod ui {
                         .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
                         .unwrap_or_default()
                 };
+                let big = icon(GetSystemMetrics(SM_CXICON));
+                let small = icon(GetSystemMetrics(SM_CXSMICON));
                 let class = WNDCLASSEXW {
                     cbSize: size_of::<WNDCLASSEXW>() as u32,
                     lpfnWndProc: Some(window_proc),
                     hInstance: instance,
-                    hIcon: icon(GetSystemMetrics(SM_CXICON)),
-                    hIconSm: icon(GetSystemMetrics(SM_CXSMICON)),
+                    hIcon: big,
+                    hIconSm: small,
                     hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
                     hbrBackground: HBRUSH(GetStockObject(NULL_BRUSH).0),
                     lpszClassName: CLASS,
@@ -703,7 +706,19 @@ mod ui {
                     Some(instance),
                     Some(pointer as *mut _),
                 ) {
-                    Ok(window) => Some(AppWindow { window }),
+                    Ok(window) => {
+                        // The caption's icons on the window too: WM_GETICON and the
+                        // taskbar read them from here, not from the class.
+                        for (which, icon) in [(ICON_BIG, big), (ICON_SMALL, small)] {
+                            SendMessageW(
+                                window,
+                                WM_SETICON,
+                                Some(WPARAM(which as usize)),
+                                Some(LPARAM(icon.0 as isize)),
+                            );
+                        }
+                        Some(AppWindow { window })
+                    }
                     Err(_) => {
                         drop(Box::from_raw(pointer));
                         None
@@ -2013,6 +2028,8 @@ mod ui_tests {
             lParam: LPARAM(0),
             ..Default::default()
         };
+        // Opening activated the window: those events are not Enter's.
+        let _ = events.take();
         let handled = unsafe {
             let _ = SetWindowTextW(edit, windows::core::w!("hello"));
             let _ = SetFocus(Some(edit));
