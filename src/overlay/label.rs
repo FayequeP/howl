@@ -9,6 +9,10 @@ pub(super) const INK: u32 = 0x1f1e22;
 /// The pill's light surface.
 pub(super) const SURFACE: u32 = 0xfcfbf9;
 pub(super) const SIGNAL_ORANGE: u32 = 0xcc5120;
+
+/// A link's accent in the pill, such as Details: the preview's --acc, quieter
+/// than the signal orange beside it.
+pub(super) const LINK_ACCENT: u32 = 0xb4461b;
 pub(super) const SLATE: u32 = 0x77737f;
 const AMBER: u32 = 0xf2b33d;
 const GREEN: u32 = 0x2f8a57;

@@ -39,7 +39,7 @@ use super::{
     annotation::annotate,
     companion::{cursor, premultiplied},
     contract::{Details, GuideStep, Hint, HintKind, Overlay, TargetRect, WolfState},
-    label::{INK, Metrics, SIGNAL_ORANGE, SURFACE, dot_color, ended, fit_lines},
+    label::{INK, LINK_ACCENT, Metrics, SIGNAL_ORANGE, SURFACE, dot_color, ended, fit_lines},
     layout::{Companion, companion, companion_at, ending_pill, marker},
     paint::{
         Canvas, DETAILS_TEXT, DetailsBox, GLASS_SURFACE, PLAIN_SURFACE, badge_text_box,
@@ -1296,7 +1296,7 @@ unsafe extern "system" fn head_proc(
 unsafe fn paint_details_text(canvas: &mut Canvas, label: &LabelDc, at: &DetailsBox) -> Option<()> {
     let word = [DETAILS_TEXT.to_owned()];
     let coverage = unsafe { label.coverage(canvas.width, canvas.height, &word, &[at.text]) }?;
-    canvas.tint(&coverage, SIGNAL_ORANGE);
+    canvas.tint(&coverage, LINK_ACCENT);
     let width = canvas.width as usize;
     let ink = (at.text.top..at.text.bottom).rev().find(|&y| {
         (at.text.left..at.text.right).any(|x| coverage[y as usize * width + x as usize] > 0)
@@ -1797,8 +1797,6 @@ mod tests {
     /// signal orange the pill's wolf uses.
     #[test]
     fn the_details_word_uses_the_link_accent() {
-        // The preview's --acc: the link's own accent, not the pill's signal orange.
-        const ACCENT: u32 = 0xb4461b;
         for dpi in [96, 120, 144] {
             let (canvas, _, at) = render_pill(
                 dpi,
@@ -1825,13 +1823,13 @@ mod tests {
                             .map(i64::abs)
                             .sum::<i64>()
                     };
-                    distance(ACCENT)
+                    distance(LINK_ACCENT)
                 })
                 .copied()
                 .unwrap_or(0);
             assert!(
-                pixels.contains(&ACCENT),
-                "{dpi} DPI: no pixel is the link accent {ACCENT:06x}, nearest {nearest:06x}"
+                pixels.contains(&LINK_ACCENT),
+                "{dpi} DPI: no pixel is the link accent {LINK_ACCENT:06x}, nearest {nearest:06x}"
             );
         }
     }
