@@ -868,12 +868,18 @@ impl App {
                         DispatchMessageW(&msg);
                     }
                 }
-                self.show_safety_changes();
-                self.drain_app_events();
-                self.drain_job_events();
-                self.sync_preview_question();
+                self.after_message();
             }
         }
+    }
+
+    /// What follows every message the loop handles, whichever way it was handled:
+    /// the waits and the windows' own requests are acted on here.
+    fn after_message(&mut self) {
+        self.show_safety_changes();
+        self.drain_app_events();
+        self.drain_job_events();
+        self.sync_preview_question();
     }
 
     fn capture_target(&mut self) -> Option<TargetWindow> {
@@ -1385,6 +1391,13 @@ impl App {
                 QUICK_COMMAND
             };
             unsafe { set_text(self.result, refused) };
+            // The app window says it too: its box is where the command was
+            // typed, and it keeps the text for the next try.
+            if let Some(window) = self.app_window {
+                let mut status = self.app_status();
+                status.line = refused.to_owned();
+                window.set_status(status);
+            }
             return;
         }
         let target = self.user_window();
@@ -2975,7 +2988,37 @@ impl App {
             match event {
                 AppEvent::Run(text) => self.run_from_app(&text),
                 AppEvent::Talk => self.start_voice(HoldMode::Button),
+                AppEvent::Recapture(previous) => self.recapture_target(previous),
             }
+        }
+    }
+
+    /// The user came back to the app window: what they type now acts in the
+    /// window they left, not in the one from the earlier tray click. A window
+    /// that was in front before it, unless that was Howl's own, decides; else
+    /// the usual search does. Nothing is brought forward.
+    fn recapture_target(&mut self, previous: isize) {
+        let previous = HWND(previous as *mut _);
+        let mut target = None;
+        if !previous.is_invalid() {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(previous, Some(&mut pid)) };
+            if pid != std::process::id() {
+                let mut buffer = [0u16; 512];
+                let len = unsafe { GetWindowTextW(previous, &mut buffer) }.max(0) as usize;
+                target = Some(TargetWindow {
+                    hwnd: previous.0 as isize,
+                    title: String::from_utf16_lossy(&buffer[..len]),
+                });
+            }
+        }
+        let target = target.or_else(|| live::find_target_window(std::process::id()));
+        if let Some(target) = target
+            && self.target.as_ref().map(|old| old.hwnd) != Some(target.hwnd)
+        {
+            self.pending_clarification = None;
+            self.target = Some(target);
+            self.update_target_label();
         }
     }
 
@@ -5687,5 +5730,101 @@ $form.Height = 320
         unsafe {
             let _ = SendMessageW(window, WM_CLOSE, None, None);
         }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_run_refused_while_a_task_runs_says_why_in_the_app_window() {
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        let command = window.command();
+        unsafe {
+            let _ = SetWindowTextW(command, w!("hello"));
+        }
+        // A request is already running.
+        app.voice_status = Status::Working;
+        app.run_from_app("hello");
+        let mut typed = [0u16; 64];
+        let len = unsafe { GetWindowTextW(command, &mut typed) }.max(0) as usize;
+        let mut label = [0u16; 256];
+        let label_len = unsafe { GetWindowTextW(app.result, &mut label) }.max(0) as usize;
+        let shown = window.status().expect("a status").line;
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert_eq!(
+            String::from_utf16_lossy(&typed[..len]),
+            "hello",
+            "the text stays"
+        );
+        assert_eq!(
+            shown,
+            String::from_utf16_lossy(&label[..label_len]),
+            "the app window says what the small box says"
+        );
+        assert_eq!(shown, QUICK_COMMAND);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_command_typed_after_returning_to_the_app_window_targets_the_window_left_last() -> Result<()>
+    {
+        let _a = target_window("Howl D3 target A");
+        let _b = target_window("Howl D3 target B");
+        let (titles_a, titles_b) = (wide("Howl D3 target A"), wide("Howl D3 target B"));
+        let window_a = unsafe { FindWindowW(None, PCWSTR(titles_a.as_ptr())) }?;
+        let window_b = unsafe { FindWindowW(None, PCWSTR(titles_b.as_ptr())) }?;
+        // The user is in A when they click the tray wolf.
+        bring_to_front(window_a);
+        let mut app = test_app();
+        app.open_app_window();
+        let app_hwnd = app.app_window.expect("the app window").hwnd();
+        assert_eq!(
+            app.target.as_ref().map(|target| target.hwnd),
+            Some(window_a.0 as isize),
+            "the tray click captured A"
+        );
+        // They work in B, then click back into the app window to type.
+        bring_to_front(window_b);
+        bring_to_front(app_hwnd);
+        app.drain_app_events();
+        assert_eq!(
+            app.user_window().map(|target| target.hwnd),
+            Some(window_b.0 as isize),
+            "coming back makes the window left last the target"
+        );
+        // And the command really runs in B.
+        app.run_from_app("hello");
+        settle(&mut app, "the command ends", |app| {
+            !app.voice_status.is_active()
+        });
+        let target = app.target.as_ref().map(|target| target.hwnd);
+        unsafe { SendMessageW(app_hwnd, WM_CLOSE, None, None) };
+        assert_eq!(target, Some(window_b.0 as isize), "the command acted in B");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_run_button_runs_the_typed_command_through_the_tray_loop() {
+        use crate::app_window::RUN_ID;
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        let command = window.command();
+        let run =
+            unsafe { GetDlgItem(Some(window.hwnd()), RUN_ID as i32) }.expect("the Run button");
+        unsafe {
+            let _ = SetWindowTextW(command, w!("hello"));
+            SendMessageW(run, BM_CLICK, None, None);
+        }
+        assert!(!app.typed, "the click alone runs nothing");
+        // The loop's own tail: this is what turns the click into a request.
+        app.after_message();
+        let typed = app.typed;
+        settle(&mut app, "the command ends", |app| {
+            !app.voice_status.is_active()
+        });
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert!(typed, "the loop started the typed command");
     }
 }

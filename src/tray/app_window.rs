@@ -422,6 +422,45 @@ mod tests {
     }
 
     #[test]
+    fn the_models_page_keeps_the_in_use_line_and_what_is_sent_at_the_minimum_size() {
+        for dpi in [96, 120, 144] {
+            let window = layout(
+                scale(dpi, MIN_WIDTH),
+                scale(dpi, MIN_HEIGHT),
+                dpi,
+                Section::Models,
+            );
+            let content = window.content;
+            let picker = crate::models_picker::layout(
+                content.right - content.left,
+                content.bottom - content.top,
+                dpi,
+                &View::default(),
+                0,
+            );
+            assert!(
+                picker.in_use.bottom > picker.in_use.top,
+                "the in-use line is drawn at {dpi}"
+            );
+            assert!(
+                picker.in_use.bottom <= picker.actions.top,
+                "the in-use line stays above the buttons and links at {dpi}"
+            );
+            assert!(
+                picker.actions.bottom <= picker.detail.bottom,
+                "the buttons and the links fit at {dpi}"
+            );
+            assert!(
+                picker
+                    .fields
+                    .iter()
+                    .all(|(_, field)| field.bottom <= picker.actions.top),
+                "the fields stay above them at {dpi}"
+            );
+        }
+    }
+
+    #[test]
     fn the_status_reads_without_colour_and_the_target_is_in_words() {
         let ready = Status::default();
         assert_eq!(ready.word, "Ready");
@@ -460,6 +499,8 @@ mod tests {
     }
 }
 
+#[cfg(all(windows, test))]
+pub use ui::RUN_ID;
 #[cfg(windows)]
 pub use ui::{AppWindow, Event, Events};
 
@@ -467,7 +508,7 @@ pub use ui::{AppWindow, Event, Events};
 #[allow(unsafe_code)]
 mod ui {
     use super::*;
-    use crate::{models_picker, models_window};
+    use crate::{models_picker, models_window, wolf};
     use std::{cell::RefCell, mem::size_of, rc::Rc};
     use windows::{
         Win32::{
@@ -476,8 +517,9 @@ mod ui {
                 Arc, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
                 CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
                 CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject,
-                DrawTextW, Ellipse, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetStockObject,
-                HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH,
+                DrawTextW, Ellipse, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW,
+                GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LineTo,
+                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, MoveToEx, NULL_BRUSH,
                 NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
                 SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WHITE_BRUSH,
             },
@@ -488,17 +530,19 @@ mod ui {
                     GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
                 },
                 WindowsAndMessaging::{
-                    BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreateWindowExW, DefWindowProcW,
-                    EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect,
-                    GetWindowLongPtrW, IDC_ARROW, IDC_HAND, IDCANCEL, IsWindowVisible, LoadCursorW,
-                    MINMAXINFO, MSG, MoveWindow, RegisterClassW, SW_HIDE, SW_SHOW, SendMessageW,
-                    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WINDOW_STYLE, WM_ACTIVATE,
-                    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DRAWITEM, WM_ERASEBKGND,
+                    BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreateWindowExW, DC_HASDEFID,
+                    DM_GETDEFID, DefWindowProcW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
+                    GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetSystemMetrics,
+                    GetWindowLongPtrW, IDC_ARROW, IDC_HAND, IDCANCEL, IDI_APPLICATION, IDOK,
+                    IsIconic, IsWindowVisible, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MoveWindow,
+                    RegisterClassExW, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW,
+                    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WA_ACTIVE,
+                    WA_CLICKACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
+                    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DRAWITEM, WM_ERASEBKGND,
                     WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE,
                     WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SETCURSOR,
-                    WM_SETFOCUS, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
-                    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
-                    WS_VISIBLE,
+                    WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX,
+                    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
                 },
             },
         },
@@ -550,6 +594,9 @@ mod ui {
         Run(String),
         /// Start or release push-to-talk.
         Talk,
+        /// The user came back to this window: the window that was in front
+        /// before it (0 when none is known) is the target now.
+        Recapture(isize),
     }
 
     /// The queue between the app window and the tray, on the one UI thread.
@@ -580,15 +627,24 @@ mod ui {
         pub fn create(events: Events, dpi: i32) -> Option<Self> {
             unsafe {
                 let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
-                let class = WNDCLASSW {
+                // The wolf, as the tray icon has it, in both caption sizes.
+                let icon = |size: i32| {
+                    wolf::load_icon(wolf::tray_icon_name(wolf::light_taskbar()), size)
+                        .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+                        .unwrap_or_default()
+                };
+                let class = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
                     lpfnWndProc: Some(window_proc),
                     hInstance: instance,
+                    hIcon: icon(GetSystemMetrics(SM_CXICON)),
+                    hIconSm: icon(GetSystemMetrics(SM_CXSMICON)),
                     hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
                     hbrBackground: HBRUSH(GetStockObject(NULL_BRUSH).0),
                     lpszClassName: CLASS,
                     ..Default::default()
                 };
-                let _ = RegisterClassW(&class);
+                let _ = RegisterClassExW(&class);
                 let state = Box::new(State {
                     events,
                     app: RefCell::new(App::new(dpi)?),
@@ -606,11 +662,13 @@ mod ui {
                     bottom: scale(dpi, WINDOW_HEIGHT),
                     ..Default::default()
                 };
-                let ex = WS_EX_TOOLWINDOW;
+                // A standard top-level window: a caption with the icon, a taskbar
+                // button and an Alt+Tab entry.
+                let ex = WINDOW_EX_STYLE(0);
                 let _ = windows::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(
                     &mut frame, style, false, ex,
                 );
-                let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+                let (mut width, mut height) = (frame.right - frame.left, frame.bottom - frame.top);
                 let mut work = RECT::default();
                 let placed = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
                     windows::Win32::UI::WindowsAndMessaging::SPI_GETWORKAREA,
@@ -620,6 +678,9 @@ mod ui {
                 )
                 .is_ok();
                 let (x, y) = if placed {
+                    // Never larger than the work area it opens in.
+                    width = width.min(work.right - work.left);
+                    height = height.min(work.bottom - work.top);
                     models_window::place(
                         [work.left, work.top, work.right, work.bottom],
                         width,
@@ -658,7 +719,12 @@ mod ui {
         /// Show and bring to the front. Only the user's own click calls this.
         pub fn open(self) {
             unsafe {
-                let _ = ShowWindow(self.window, SW_SHOW);
+                let show = if IsIconic(self.window).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                };
+                let _ = ShowWindow(self.window, show);
                 let _ = SetForegroundWindow(self.window);
                 if let Some(app) = app_of(self.window)
                     && let Ok(app) = app.try_borrow()
@@ -1387,7 +1453,10 @@ mod ui {
                             Default::default(),
                             w!("EDIT"),
                             PCWSTR::null(),
-                            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                            WS_CHILD
+                                | WS_VISIBLE
+                                | WS_TABSTOP
+                                | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                             0,
                             0,
                             0,
@@ -1428,8 +1497,24 @@ mod ui {
                         && let Ok(app) = state.app.try_borrow()
                     {
                         let info = &mut *(lparam.0 as *mut MINMAXINFO);
-                        info.ptMinTrackSize.x = scale(app.dpi, MIN_WIDTH);
-                        info.ptMinTrackSize.y = scale(app.dpi, MIN_HEIGHT);
+                        let mut monitor = MONITORINFO {
+                            cbSize: size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        let mut work = RECT::default();
+                        if GetMonitorInfoW(
+                            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                            &mut monitor,
+                        )
+                        .as_bool()
+                        {
+                            work = monitor.rcWork;
+                        }
+                        // The minimum, but never bigger than the screen it opens on.
+                        info.ptMinTrackSize.x =
+                            scale(app.dpi, MIN_WIDTH).min((work.right - work.left).max(1));
+                        info.ptMinTrackSize.y =
+                            scale(app.dpi, MIN_HEIGHT).min((work.bottom - work.top).max(1));
                         return LRESULT(0);
                     }
                 }
@@ -1482,13 +1567,17 @@ mod ui {
                     }
                     return LRESULT(1);
                 }
+                DM_GETDEFID => {
+                    // Enter in the box is the Run button's, as in the small box.
+                    return LRESULT(((DC_HASDEFID as isize) << 16) | RUN_ID as isize);
+                }
                 WM_COMMAND => {
                     let id = wparam.0 & 0xffff;
                     let code = (wparam.0 >> 16) as u32;
                     if let Some(state) = state_of(hwnd) {
                         if id == COMMAND_ID && (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
                             let _ = InvalidateRect(Some(hwnd), None, true);
-                        } else if id == RUN_ID && code == BN_CLICKED {
+                        } else if (id == RUN_ID || id == IDOK.0 as usize) && code == BN_CLICKED {
                             let text = text_of(state).trim().to_owned();
                             if !text.is_empty() {
                                 state.events.push(Event::Run(text));
@@ -1515,7 +1604,26 @@ mod ui {
                 WM_CLOSE => {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
-                WM_ACTIVATE | WM_SETFOCUS | WM_KILLFOCUS => {
+                WM_ACTIVATE => {
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                    let code = (wparam.0 & 0xffff) as u32;
+                    if (code == WA_ACTIVE || code == WA_CLICKACTIVE)
+                        && let Some(state) = state_of(hwnd)
+                    {
+                        // Typing after coming back acts in the window the user
+                        // left, not in the one from the tray click.
+                        state.events.push(Event::Recapture(lparam.0));
+                        // The caret goes back where it was, or to the box.
+                        if let Ok(app) = state.app.try_borrow() {
+                            let focus = GetFocus();
+                            let inside = !focus.is_invalid() && GetAncestor(focus, GA_ROOT) == hwnd;
+                            if !inside {
+                                let _ = SetFocus(Some(app.command));
+                            }
+                        }
+                    }
+                }
+                WM_SETFOCUS | WM_KILLFOCUS => {
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
                 WM_MOUSEMOVE => {
@@ -1783,6 +1891,20 @@ mod ui_tests {
         },
     };
 
+    /// Dispatch the messages the queue holds, as the tray's loop would.
+    fn pump() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
     fn open(dpi: i32) -> AppWindow {
         let window = AppWindow::create(Events::default(), dpi).expect("the app window");
         window.open();
@@ -1872,6 +1994,210 @@ mod ui_tests {
             "the embedded picker changed the one shared state"
         );
         unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+    }
+
+    #[test]
+    fn the_app_windows_command_box_runs_on_enter() {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{SetFocus, VK_RETURN},
+            WindowsAndMessaging::{IsDialogMessageW, MSG, SetWindowTextW},
+        };
+        let events = Events::default();
+        let window = AppWindow::create(events.clone(), 96).expect("the app window");
+        window.open();
+        let edit = window.command();
+        let msg = MSG {
+            hwnd: edit,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_RETURN.0 as usize),
+            lParam: LPARAM(0),
+            ..Default::default()
+        };
+        let handled = unsafe {
+            let _ = SetWindowTextW(edit, windows::core::w!("hello"));
+            let _ = SetFocus(Some(edit));
+            // The tray's keyboard(): the window's own handling first, then the dialog's.
+            window.dialog_message(&msg) || IsDialogMessageW(window.hwnd(), &msg).as_bool()
+        };
+        pump();
+        let got = events.take();
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert!(handled, "the dialog handles Enter in the box");
+        assert_eq!(
+            got,
+            vec![Event::Run("hello".into())],
+            "Enter runs the command, as Run does"
+        );
+    }
+
+    #[test]
+    fn reopening_a_minimized_app_window_restores_it() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_MINIMIZE, ShowWindow};
+        let window = open(96);
+        unsafe {
+            let _ = ShowWindow(window.hwnd(), SW_MINIMIZE);
+        }
+        assert!(
+            unsafe { IsIconic(window.hwnd()) }.as_bool(),
+            "precondition: minimized"
+        );
+        window.open();
+        let iconic = unsafe { IsIconic(window.hwnd()) }.as_bool();
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert!(
+            !iconic,
+            "a tray click shows the window, not a minimized caption"
+        );
+    }
+
+    #[test]
+    fn the_app_window_has_a_standard_caption_with_the_wolf_icon() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, ICON_BIG, ICON_SMALL, WM_GETICON, WS_EX_TOOLWINDOW,
+        };
+        let window = open(96);
+        let ex = unsafe { GetWindowLongPtrW(window.hwnd(), GWL_EXSTYLE) } as u32;
+        let icon = |which: u32| {
+            unsafe {
+                SendMessageW(
+                    window.hwnd(),
+                    WM_GETICON,
+                    Some(WPARAM(which as usize)),
+                    None,
+                )
+            }
+            .0
+        };
+        let small = icon(ICON_SMALL);
+        let big = icon(ICON_BIG);
+        let title = unsafe {
+            let mut buffer = [0u16; 64];
+            let len =
+                windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(window.hwnd(), &mut buffer);
+            String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+        };
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert_eq!(ex & WS_EX_TOOLWINDOW.0, 0, "a standard top-level window");
+        assert!(small != 0, "the small caption carries the wolf icon");
+        assert!(big != 0, "so does the big one");
+        assert_eq!(title, "Howl");
+    }
+
+    #[test]
+    fn the_sidebar_model_line_repaints_when_the_model_changes() {
+        use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+        let window = open(96);
+        click(window, models_row(window));
+        pump();
+        let (width, height) = client(window);
+        let footer = layout(width, height, 96, Section::Models).footer;
+        // What the footer paints: the real in-use line, not a helper's guess.
+        let before = models_window::in_use_now();
+        unsafe {
+            let _ = ValidateRect(Some(window.hwnd()), None);
+        }
+        models_window::set_picked_now(crate::models_picker::Item::Off);
+        let after = models_window::in_use_now();
+        let mut update = RECT::default();
+        let dirty = unsafe { GetUpdateRect(window.hwnd(), Some(&mut update), false) }.as_bool();
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert_eq!(
+            models_window::picked_now(),
+            Some(crate::models_picker::Item::Off),
+            "the shared state changed"
+        );
+        assert!(dirty, "the footer repaints ({before:?} -> {after:?})");
+        assert!(
+            update.top <= footer.top && update.bottom >= footer.bottom,
+            "the whole footer is in the repaint: {update:?} vs {footer:?}"
+        );
+    }
+
+    #[test]
+    fn the_app_window_opens_inside_the_work_area_at_150() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            SystemParametersInfoW,
+        };
+        let window = open(144);
+        let mut work = RECT::default();
+        let mut frame = RECT::default();
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut work as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .expect("work area");
+            let _ = GetWindowRect(window.hwnd(), &mut frame);
+            SendMessageW(window.hwnd(), WM_CLOSE, None, None);
+        }
+        assert!(
+            frame.left >= work.left
+                && frame.top >= work.top
+                && frame.right <= work.right
+                && frame.bottom <= work.bottom,
+            "window {frame:?} spills out of the work area {work:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs the foreground: the Windows CI job runs it with --ignored"]
+    fn tab_reaches_the_command_box_and_activation_focuses_it() {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_TAB},
+            WindowsAndMessaging::{IsDialogMessageW, MSG, SetForegroundWindow},
+        };
+        let window = open(96);
+        pump();
+        let edit = window.command();
+        let talk = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                Some(window.hwnd()),
+                super::ui::TALK_ID as i32,
+            )
+        }
+        .expect("the Push to talk button");
+        let mut reached = false;
+        unsafe {
+            let _ = SetFocus(Some(talk));
+        }
+        for _ in 0..4 {
+            let focused = unsafe { GetFocus() };
+            let msg = MSG {
+                hwnd: focused,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_TAB.0 as usize),
+                lParam: LPARAM(0),
+                ..Default::default()
+            };
+            unsafe {
+                let _ = IsDialogMessageW(window.hwnd(), &msg);
+            };
+            pump();
+            reached |= unsafe { GetFocus() } == edit;
+        }
+        assert!(reached, "Tab reaches the command box");
+        // Away to another window, then back: the caret returns to the box.
+        unsafe {
+            let _ = SetFocus(Some(edit));
+        };
+        let other = open(96);
+        unsafe {
+            let _ = SetForegroundWindow(other.hwnd());
+        }
+        pump();
+        unsafe {
+            let _ = SetForegroundWindow(window.hwnd());
+        }
+        pump();
+        let back = unsafe { GetFocus() };
+        unsafe {
+            SendMessageW(other.hwnd(), WM_CLOSE, None, None);
+            SendMessageW(window.hwnd(), WM_CLOSE, None, None);
+        }
+        assert_eq!(back, edit, "coming back puts the caret in the command box");
     }
 
     /// The states the render harness draws: name, DPI, and whether Models is shown.

@@ -1368,8 +1368,8 @@ mod ui {
             Graphics::Gdi::{
                 BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
                 DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, EndPaint, FW_NORMAL, FW_SEMIBOLD,
-                FillRect, GetStockObject, HBRUSH, HFONT, HGDIOBJ, NULL_BRUSH, OUT_DEFAULT_PRECIS,
-                PAINTSTRUCT,
+                FillRect, GetStockObject, HBRUSH, HFONT, HGDIOBJ, InvalidateRect, NULL_BRUSH,
+                OUT_DEFAULT_PRECIS, PAINTSTRUCT,
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
@@ -2040,6 +2040,13 @@ mod ui {
             models_picker::set_view(self.picker, view.clone());
             for picker in &self.embedded {
                 models_picker::set_view(*picker, view.clone());
+                // The host's sidebar draws the in-use line and the privacy badge
+                // from this same state, so it repaints with the picker.
+                if let Ok(host) = unsafe { GetParent(*picker) } {
+                    unsafe {
+                        let _ = InvalidateRect(Some(host), None, false);
+                    }
+                }
             }
         }
 
