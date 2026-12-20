@@ -19150,11 +19150,10 @@ mod tray {
             fn about_to_act(&mut self, _preview: &Preview) -> Proceed {
                 Proceed::Act
             }
-            fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
-                self.0.borrow_mut().push(format!(
-                    "{clause} | control: {control} | {:?}",
-                    report.outcome
-                ));
+            fn step_done(&mut self, clause: &str, report: &Report, _typed: &Typed) {
+                self.0
+                    .borrow_mut()
+                    .push(format!("{clause} | {:?}", report.outcome));
             }
         }
 
