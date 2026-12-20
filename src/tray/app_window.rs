@@ -999,6 +999,12 @@ mod ui {
                     true,
                 )
                 .ok();
+                // The command row belongs to Home: in the other sections the page's
+                // own content starts where it would be, so it is hidden, not covered.
+                let home = self.section == Section::Home;
+                for control in [self.command, self.run, self.talk] {
+                    let _ = ShowWindow(control, if home { SW_SHOW } else { SW_HIDE });
+                }
                 self.layout_sections();
                 if !self.picker.is_invalid() {
                     let shown = self.section == Section::Models;

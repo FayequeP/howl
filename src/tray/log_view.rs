@@ -808,27 +808,47 @@ pub struct Sections {
 /// stays with the request before it.
 pub fn requests(text: &str) -> Vec<Request> {
     let mut requests: Vec<Request> = Vec::new();
+    // The last instruction of the request being built, ignoring its notes.
+    let mut last: Option<String> = None;
     for line in text.lines().filter_map(parse_line) {
-        match requests.last_mut() {
-            Some(request) if !starts_request(&line, request.lines.last().expect("a line")) => {
-                request.lines.push(line);
-            }
-            _ => requests.push(Request { lines: vec![line] }),
+        let split = match requests.last() {
+            None => true,
+            Some(request) => starts_request(
+                &line,
+                request.lines.last().expect("a line"),
+                last.as_deref(),
+            ),
+        };
+        if split {
+            requests.push(Request::default());
+            last = None;
+        }
+        let request = requests.last_mut().expect("a request");
+        request.lines.push(line);
+        if let Some(instruction) = request
+            .lines
+            .last()
+            .and_then(|line| line.instruction.as_deref())
+            && instruction != "-"
+        {
+            last = Some(instruction.to_owned());
         }
     }
     requests
 }
 
-fn starts_request(line: &Line, previous: &Line) -> bool {
+/// Whether `line` begins a new request after `previous`: a gap over
+/// [`REQUEST_GAP_SECS`] or time going backwards does it, and so does a real
+/// instruction that differs from `last`, the request's last one (a note carries no
+/// instruction of its own and never begins a request).
+fn starts_request(line: &Line, previous: &Line, last: Option<&str>) -> bool {
     if let (Some(now), Some(before)) = (line.at, previous.at)
         && (now < before || now - before > REQUEST_GAP_SECS)
     {
         return true;
     }
-    // A note (instruction "-") belongs to the request it follows, and a step after a
-    // note is compared by time alone: the note carries no instruction of its own.
-    match (&line.instruction, &previous.instruction) {
-        (Some(now), Some(before)) if now != "-" && before != "-" => now != before,
+    match (line.instruction.as_deref(), last) {
+        (Some(now), Some(before)) if now != "-" => now != before,
         _ => false,
     }
 }
@@ -953,6 +973,16 @@ mod tests {
             ("2026-12-19T19:09:10Z", "click Save", "done"),
         ]);
         assert_eq!(requests(&backwards).len(), 2, "time went backwards");
+        // A note stays with its request, and the request after it starts fresh.
+        let noted = log(&[
+            ("2026-12-19T19:09:12Z", "click Save", "done"),
+            ("2026-12-19T19:09:13Z", "-", "stopped by you"),
+            ("2026-12-19T19:10:31Z", "type hello", "done"),
+        ]);
+        let groups = requests(&noted);
+        assert_eq!(groups.len(), 2, "the note did not begin one");
+        assert_eq!(groups[0].lines.len(), 2, "the note stays with its request");
+        assert_eq!(groups[1].lines.len(), 1);
         // A header alone holds no request.
         assert_eq!(
             requests(&format!("{}\n", crate::activity_log::HEADER)).len(),
