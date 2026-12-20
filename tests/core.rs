@@ -1245,20 +1245,57 @@ mod no_focus_first {
                 1
             )
         );
-        // A failed attempt that may have acted is never tried twice.
-        assert_eq!(
-            run(vec![Err(ActionError::Unavailable)], false, false),
-            (
-                StepOutcome::ActionFailed(ActionError::Unavailable),
-                vec![Route::BackgroundOnly],
-                0
-            )
-        );
         // The user stopped at the pill: the screen is not taken.
         assert_eq!(
             run(vec![Err(ActionError::NoFocusSafeWay)], false, true),
             (StepOutcome::Stopped, vec![Route::BackgroundOnly], 1)
         );
+    }
+
+    /// Every result the background route can give a tray step, and what follows it.
+    /// `main` ran the foreground route for every step, so anything it could still run
+    /// must run: the screen is taken for every refusal that sent nothing, and never
+    /// for one that may have acted.
+    #[test]
+    fn every_step_main_ran_in_the_foreground_still_runs_from_the_tray() {
+        for (refused, outcome, routes, pill) in [
+            // It ran in the background, better than main: nothing more to do.
+            (Ok(()), DONE, vec![Route::BackgroundOnly], 0),
+            // Nothing was sent, and the foreground route may carry each of these.
+            (
+                Err(ActionError::NoFocusSafeWay),
+                DONE,
+                vec![Route::BackgroundOnly, Route::ForegroundAllowed],
+                1,
+            ),
+            (
+                Err(ActionError::Unavailable),
+                DONE,
+                vec![Route::BackgroundOnly, Route::ForegroundAllowed],
+                1,
+            ),
+            // Part of the input may have reached the window: a second try could
+            // deliver it twice.
+            (
+                Err(ActionError::Interrupted),
+                StepOutcome::ActionFailed(ActionError::Interrupted),
+                vec![Route::BackgroundOnly],
+                0,
+            ),
+            // The reference is stale: the foreground route would fail on it too.
+            (
+                Err(ActionError::StaleTarget),
+                StepOutcome::ActionFailed(ActionError::StaleTarget),
+                vec![Route::BackgroundOnly],
+                0,
+            ),
+        ] {
+            assert_eq!(
+                run(vec![refused, Ok(())], false, false),
+                (outcome, routes, pill),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]

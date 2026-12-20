@@ -378,10 +378,16 @@ impl InstructionLoop<'_> {
             // is taken only for what it cannot carry - or must not, for an app whose
             // bindings commit on focus loss - after saying so.
             Route::BackgroundFirst if !self.scope.must_take_screen(element) => {
-                match self.scope.execute(&proposal.action, Route::BackgroundOnly) {
-                    // Nothing was sent: the action needs the focus.
-                    Err(ActionError::NoFocusSafeWay) => None,
-                    result => Some(result),
+                let refused = self.scope.execute(&proposal.action, Route::BackgroundOnly);
+                match refused {
+                    // It ran, it may have acted (never send twice), or its target is
+                    // gone (the foreground would fail on the same reference).
+                    Ok(_) | Err(ActionError::Interrupted | ActionError::StaleTarget) => {
+                        Some(refused)
+                    }
+                    // Nothing was sent, and main's foreground route might have carried
+                    // it: take the screen, after saying so.
+                    Err(_) => None,
                 }
             }
             Route::BackgroundFirst => None,
