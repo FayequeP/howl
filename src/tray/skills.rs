@@ -846,8 +846,8 @@ mod tests {
         assert_eq!(routes(true), [Route::Drive]);
         assert_eq!(
             routes(false),
-            [Route::BackgroundOnly],
-            "Drive is off, so the background route goes first"
+            [Route::BackgroundOnly, Route::ForegroundAllowed],
+            "Drive is off: the background route is tried first, then the screen when it sent nothing"
         );
     }
 
