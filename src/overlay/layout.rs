@@ -175,6 +175,23 @@ pub(super) fn companion(
         .or(Some(placed))
 }
 
+/// An ending's pill size and whether its Details link shows: the ending pill when
+/// it is placed clear of `target`, where the link takes clicks, else the plain one.
+pub(super) fn ending_pill(
+    plain: (i32, i32),
+    ending: (i32, i32),
+    target: Option<TargetRect>,
+    place: impl Fn((i32, i32)) -> Option<Companion>,
+) -> ((i32, i32), bool) {
+    let covers = target.is_some_and(|target| {
+        place(ending).is_some_and(|placed| placed.pill.intersection(target).is_some())
+    });
+    match covers {
+        true => (plain, false),
+        false => (ending, true),
+    }
+}
+
 /// The outline around `target`, clipped to the desktop and pulled in from any
 /// edge that faces no monitor in `screens`, and with `pointer` the target
 /// cursor pointing at its centre.
@@ -410,8 +427,11 @@ mod tests {
     fn the_ending_pill_stays_in_the_work_area_and_off_the_target() {
         for dpi in [96, 120, 144] {
             let metrics = Metrics::at_dpi(dpi);
-            let pill = metrics.ending_pill_size(metrics.max_text_width_with_details(50), 2);
-            assert!(pill.0 <= metrics.ending_pill_width, "{dpi} DPI");
+            let pill = metrics.ending_pill_size(
+                metrics.max_text_width_with_details(50) + metrics.details_room(50),
+                2,
+            );
+            assert_eq!(pill.0, metrics.ending_pill_width, "{dpi} DPI");
             let target = rect(900, 0, 1100, 40);
             let placed = companion(WORK, Some(target), None, pill, &metrics).unwrap();
             assert_placed(&placed, WORK, &metrics);
@@ -426,6 +446,37 @@ mod tests {
             assert!(
                 placed.pill.width() <= narrow.width(),
                 "{dpi} DPI: a wide ending pill stays in a narrow work area"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ending_pill_falls_back_to_340_when_420_would_cover_the_target() {
+        let metrics = Metrics::at_dpi(96);
+        let work = rect(0, 0, 1280, 1040);
+        let plain = metrics.pill_size(metrics.max_text_width(), 2);
+        let ending = metrics.ending_pill_size(
+            metrics.max_text_width_with_details(50) + metrics.details_room(50),
+            2,
+        );
+        assert_eq!(plain.0, metrics.max_pill_width);
+        assert_eq!(ending.0, metrics.ending_pill_width);
+        for margin in [380, 400, 420] {
+            let target = rect(margin, 0, 1280 - margin, 1040);
+            let (pill, details) = ending_pill(plain, ending, Some(target), |pill| {
+                companion(work, Some(target), None, pill, &metrics)
+            });
+            let placed = companion(work, Some(target), None, ending, &metrics).unwrap();
+            assert!(
+                placed.pill.intersection(target).is_some(),
+                "margin {margin}: the ending pill would cover the target"
+            );
+            assert_eq!(pill, plain, "margin {margin}: the plain pill falls back");
+            assert!(!details, "margin {margin}: no Details over the target");
+            let placed = companion(work, Some(target), None, pill, &metrics).unwrap();
+            assert!(
+                placed.pill.intersection(target).is_none(),
+                "margin {margin}: the plain pill clears the target"
             );
         }
     }

@@ -40,7 +40,7 @@ use super::{
     companion::{cursor, premultiplied},
     contract::{Details, GuideStep, Hint, HintKind, Overlay, TargetRect, WolfState},
     label::{INK, Metrics, SIGNAL_ORANGE, SURFACE, dot_color, ended, fit_lines},
-    layout::{Companion, companion, companion_at, marker},
+    layout::{Companion, companion, companion_at, ending_pill, marker},
     paint::{
         Canvas, DETAILS_TEXT, DetailsBox, GLASS_SURFACE, PLAIN_SURFACE, badge_text_box,
         details_box, hit_area, note_text_boxes, outline_opacity, paint_annotations, paint_details,
@@ -783,31 +783,53 @@ unsafe fn prepare(
         }
         let metrics = Metrics::at_dpi(dpi);
         let label = LabelDc::new(&metrics)?;
+        let fit = |width: i32| {
+            let lines = fit_lines(&hint.text, width, |text| label.width(text));
+            let widest = lines
+                .iter()
+                .map(|line| label.width(line))
+                .max()
+                .unwrap_or(0);
+            (lines, widest)
+        };
         let details_width = hint.details.map(|_| label.width(DETAILS_TEXT)).unwrap_or(0);
         let details_room = hint
             .details
             .map(|_| metrics.details_room(details_width))
             .unwrap_or(0);
-        let text_width = match hint.details {
-            Some(_) => metrics.max_text_width_with_details(details_width),
-            None => metrics.max_text_width(),
+        let (mut lines, widest) = match hint.details {
+            Some(_) => fit(metrics.max_text_width_with_details(details_width)),
+            None => fit(metrics.max_text_width()),
         };
-        let lines = fit_lines(&hint.text, text_width, |text| label.width(text));
-        let widest = lines
-            .iter()
-            .map(|line| label.width(line))
-            .max()
-            .unwrap_or(0);
-        let pill = match hint.details {
+        let mut details = hint.details;
+        let mut pill = match details {
             Some(_) => metrics.ending_pill_size(widest + details_room, lines.len()),
             None => metrics.pill_size(widest, lines.len()),
         };
         let spot = spot(work, &monitor_name);
-        let placed = if dragging {
-            companion_at(work, spot, pill, &metrics)
-        } else {
-            companion(work, hint.target, spot, pill, &metrics)
-        }?;
+        let place = |pill| {
+            if dragging {
+                companion_at(work, spot, pill, &metrics)
+            } else {
+                companion(work, hint.target, spot, pill, &metrics)
+            }
+        };
+        if details.is_some() {
+            // The Details link takes clicks, so the pill never grows onto the
+            // target for it: when the ending pill would cover it, the plain pill
+            // shows the hint without the link.
+            let (plain_lines, plain_widest) = fit(metrics.max_text_width());
+            let plain = metrics.pill_size(plain_widest, plain_lines.len());
+            let (chosen, shows) = ending_pill(plain, pill, hint.target, place);
+            if !shows {
+                details = None;
+                lines = plain_lines;
+            }
+            pill = chosen;
+        }
+        let placed = place(pill)?;
+        let mut hint = hint;
+        hint.details = details;
         Some(Scene {
             hint,
             desktop,
@@ -1768,6 +1790,49 @@ mod tests {
                 }
                 save_png(&dir, &format!("{name}-{dpi}"), &canvas);
             }
+        }
+    }
+
+    /// The Details word and its underline use the preview's link accent, not the
+    /// signal orange the pill's wolf uses.
+    #[test]
+    fn the_details_word_uses_the_link_accent() {
+        // The preview's --acc: the link's own accent, not the pill's signal orange.
+        const ACCENT: u32 = 0xb4461b;
+        for dpi in [96, 120, 144] {
+            let (canvas, _, at) = render_pill(
+                dpi,
+                HintKind::Result,
+                WolfState::Done,
+                "Done: saved.",
+                Some(7),
+            );
+            let at = at.expect("an ending with Details");
+            let pixels = (at.text.top..at.text.bottom)
+                .flat_map(|y| (at.text.left..at.text.right).map(move |x| (x, y)))
+                .map(|(x, y)| canvas.pixel(x, y))
+                .collect::<Vec<u32>>();
+            let nearest = pixels
+                .iter()
+                .min_by_key(|&&pixel| {
+                    let distance = |color: u32| {
+                        (0..3)
+                            .map(|i| {
+                                let shift = 8 * i;
+                                i64::from((pixel >> shift) & 0xff)
+                                    - i64::from((color >> shift) & 0xff)
+                            })
+                            .map(i64::abs)
+                            .sum::<i64>()
+                    };
+                    distance(ACCENT)
+                })
+                .copied()
+                .unwrap_or(0);
+            assert!(
+                pixels.contains(&ACCENT),
+                "{dpi} DPI: no pixel is the link accent {ACCENT:06x}, nearest {nearest:06x}"
+            );
         }
     }
 
