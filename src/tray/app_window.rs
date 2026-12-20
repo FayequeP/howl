@@ -2037,11 +2037,16 @@ mod ui_tests {
             window.dialog_message(&msg) || IsDialogMessageW(window.hwnd(), &msg).as_bool()
         };
         pump();
-        let got = events.take();
+        // Activation also asks for a target recapture; Enter's own event is the Run.
+        let runs: Vec<Event> = events
+            .take()
+            .into_iter()
+            .filter(|event| matches!(event, Event::Run(_)))
+            .collect();
         unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
         assert!(handled, "the dialog handles Enter in the box");
         assert_eq!(
-            got,
+            runs,
             vec![Event::Run("hello".into())],
             "Enter runs the command, as Run does"
         );
