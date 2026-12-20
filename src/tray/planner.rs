@@ -19524,6 +19524,14 @@ mod tray {
             fn waits(&self) -> u64 {
                 0
             }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                Proceed::Act
+            }
             fn stopped(&self) -> bool {
                 false
             }
