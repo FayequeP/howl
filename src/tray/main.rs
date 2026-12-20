@@ -9,6 +9,9 @@ mod activity_log;
 mod again;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
+mod app_window;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod correction;
 #[cfg(windows)]
 #[allow(unsafe_code)]
