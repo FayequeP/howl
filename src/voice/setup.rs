@@ -455,8 +455,41 @@ pub fn download_and_verify(
     expected_sha256: &str,
     max_bytes: u64,
     item: &'static str,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<(), SetupError> {
+    download_and_verify_until(
+        agent,
+        url,
+        dest,
+        expected_sha256,
+        max_bytes,
+        item,
+        &|| false,
+        on_progress,
+    )
+}
+
+/// [`download_and_verify`] that stops when `stop` says so. It deletes the
+/// partial file, like any other failure, so nothing half-downloaded is kept.
+// The same transfer as download_and_verify, plus the stop check.
+#[allow(clippy::too_many_arguments)]
+pub fn download_and_verify_until(
+    agent: &Agent,
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+    max_bytes: u64,
+    item: &'static str,
+    stop: &dyn Fn() -> bool,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(), SetupError> {
+    let canceled = || SetupError::DownloadFailed {
+        item,
+        detail: "the download was canceled".into(),
+    };
+    if stop() {
+        return Err(canceled());
+    }
     let response = agent.get(url).call().map_err(|err| match err {
         ureq::Error::StatusCode(code) => SetupError::DownloadFailed {
             item,
@@ -499,6 +532,9 @@ pub fn download_and_verify(
                 })?;
             if n == 0 {
                 break;
+            }
+            if stop() {
+                return Err(canceled());
             }
             downloaded = downloaded.saturating_add(n as u64);
             if downloaded > max_bytes {

@@ -33,6 +33,9 @@ mod live;
 mod live_session;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
+mod models_picker;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod models_window;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]

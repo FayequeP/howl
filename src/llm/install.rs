@@ -8,12 +8,15 @@ use super::{
     },
     error::LocalModelError,
 };
-use crate::voice::setup::{SetupError, download_and_verify};
+use crate::voice::setup::{SetupError, download_and_verify_until};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use ureq::Agent;
@@ -32,6 +35,9 @@ pub struct Installed {
 pub struct Progress {
     pub stage: &'static str,
     pub percent: u8,
+    /// Bytes fetched so far, and in all.
+    pub done: u64,
+    pub total: u64,
     pub detail: String,
 }
 
@@ -133,8 +139,22 @@ impl LocalInstall {
         &self,
         model: &ModelSpec,
         approved: OnDisk,
+        on_progress: impl FnMut(Progress),
+    ) -> Result<Installed, LocalModelError> {
+        self.download_until(model, approved, &AtomicBool::new(false), on_progress)
+    }
+
+    /// [`download`](Self::download) that stops when `stop` is set: the transfer
+    /// ends, its partial file is deleted, and nothing is moved into place. The
+    /// error names the cancellation; the caller that set `stop` knows it asked.
+    pub fn download_until(
+        &self,
+        model: &ModelSpec,
+        approved: OnDisk,
+        stop: &AtomicBool,
         mut on_progress: impl FnMut(Progress),
     ) -> Result<Installed, LocalModelError> {
+        let stopped = || stop.load(Ordering::Relaxed);
         let now = self.on_disk(model);
         let need_runtime = !now.runtime;
         let need_model = !now.model;
@@ -159,9 +179,17 @@ impl LocalInstall {
             on_progress(Progress {
                 stage,
                 percent,
+                done,
+                total,
                 detail,
             });
         };
+        if stopped() {
+            return Err(LocalModelError::Download {
+                item: model.name.to_owned(),
+                detail: "the download was canceled".to_owned(),
+            });
+        }
         let agent = download_agent();
 
         if need_runtime {
@@ -175,13 +203,14 @@ impl LocalInstall {
                 });
             }
             let zip = self.root.join(format!("{RUNTIME_DIR}.download.zip"));
-            download_and_verify(
+            download_and_verify_until(
                 &agent,
                 RUNTIME_URL,
                 &zip,
                 RUNTIME_SHA256,
                 RUNTIME_BYTES + MAX_DOWNLOAD_OVERHEAD,
                 RUNTIME_ITEM,
+                &stopped,
                 |done, _| {
                     report(
                         "Downloading the local model runtime",
@@ -204,13 +233,14 @@ impl LocalInstall {
         if need_model {
             let path = self.model_path(model);
             let partial = path.with_extension("gguf.download");
-            download_and_verify(
+            download_and_verify_until(
                 &agent,
                 model.url,
                 &partial,
                 model.sha256,
                 model.bytes + MAX_DOWNLOAD_OVERHEAD,
                 model.name,
+                &stopped,
                 |done, _| {
                     report(
                         "Downloading the local model",
@@ -454,6 +484,111 @@ mod tests {
         let ready = install.on_disk(&TINY);
         assert!(install.download(&TINY, ready, |_| {}).is_ok());
         fs::remove_dir_all(&install.root).unwrap();
+    }
+
+    /// A one-request HTTP server on this PC, answering with `payload` in
+    /// `chunk`-byte writes `delay` apart. Returns its URL and the thread.
+    fn serve(
+        payload: Vec<u8>,
+        chunk: usize,
+        delay: std::time::Duration,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for part in payload.chunks(chunk) {
+                if stream.write_all(part).is_err() {
+                    return;
+                }
+                std::thread::sleep(delay);
+            }
+        });
+        (format!("http://127.0.0.1:{port}/file.bin"), thread)
+    }
+
+    #[test]
+    fn a_cancelled_download_stops_and_keeps_nothing() {
+        use crate::voice::setup::{download_and_verify_until, sha256_hex};
+        use std::sync::atomic::AtomicBool;
+
+        // Before anything is fetched: a stop already asked for fetches nothing.
+        let dir = temp_root("cancel-before");
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("file.bin");
+        let stop = AtomicBool::new(true);
+        let mut progress = 0;
+        let result = download_and_verify_until(
+            &download_agent(),
+            "http://127.0.0.1:9/never",
+            &dest,
+            &"0".repeat(64),
+            1024,
+            "Tiny",
+            &|| stop.load(std::sync::atomic::Ordering::Relaxed),
+            |_, _| progress += 1,
+        );
+        assert!(result.is_err());
+        assert_eq!(progress, 0, "no byte was asked for");
+        assert!(!dest.exists());
+
+        // In flight: the transfer ends after the first report, and the partial
+        // file is deleted rather than kept.
+        const BYTES: usize = 100_000;
+        let (url, server) = serve(vec![7; BYTES], 1000, std::time::Duration::from_millis(5));
+        let stop = AtomicBool::new(false);
+        let mut seen = 0u64;
+        let result = download_and_verify_until(
+            &download_agent(),
+            &url,
+            &dest,
+            &"0".repeat(64),
+            BYTES as u64 + 1024,
+            "Tiny",
+            &|| stop.load(std::sync::atomic::Ordering::Relaxed),
+            |done, _| {
+                seen = done;
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            },
+        );
+        assert!(result.is_err());
+        assert!(seen > 0 && seen < BYTES as u64, "stopped after {seen}");
+        assert!(!dest.exists(), "the partial file is deleted");
+        server.join().unwrap();
+
+        // After a stopped one: nothing is carried over. A fresh stop flag lets
+        // the next download of the same file finish and verify.
+        let payload = b"howl".to_vec();
+        let expected = sha256_hex(std::io::Cursor::new(&payload)).unwrap();
+        let (url, server) = serve(payload.clone(), 2, std::time::Duration::ZERO);
+        let stop = AtomicBool::new(false);
+        download_and_verify_until(
+            &download_agent(),
+            &url,
+            &dest,
+            &expected,
+            payload.len() as u64 + 1024,
+            "Tiny",
+            &|| stop.load(std::sync::atomic::Ordering::Relaxed),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
