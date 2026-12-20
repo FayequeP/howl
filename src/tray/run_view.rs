@@ -337,13 +337,13 @@ impl RunLog {
             return;
         };
         // An approval's answer is its own row: the step it asked about is still
-        // running, and its own line comes later.
-        let approval = matches!(
+        // running, and its own line comes later. So is a note about the run.
+        let own_row = matches!(
             entry.result.as_str(),
             "will run" | "canceled, nothing was run"
-        );
+        ) || state_of(entry) == StepState::Note;
         match run.steps.last_mut() {
-            Some(last) if last.state == StepState::Running && !approval => last.completed(entry),
+            Some(last) if last.state == StepState::Running && !own_row => last.completed(entry),
             _ => run.steps.push(Step::of(entry)),
         }
         self.touch();
@@ -1729,6 +1729,18 @@ mod ui_tests {
     }
 
     /// A run with three steps, the last one still going.
+    fn done_step(clause: &str, control: &str) -> Entry {
+        Entry::window_step(
+            clause.into(),
+            control.into(),
+            "click".into(),
+            howlpc::core::contract::StepOutcome::Completed(
+                howlpc::verification::contract::Verification::Verified,
+            ),
+            false,
+        )
+    }
+
     fn running(runs: &Runs) {
         let mut log = runs.lock();
         log.begin(
@@ -1739,9 +1751,9 @@ mod ui_tests {
             now(),
         );
         log.preview("Step 1 of 3: click File (menu)");
-        log.entry(&Entry::note("step one"));
+        log.entry(&done_step("click File", "File"));
         log.preview("Step 2 of 3: click Save as (menu item)");
-        log.entry(&Entry::note("step two"));
+        log.entry(&done_step("click Save as", "Save as"));
         log.preview("Step 3 of 3: click Save (button)");
     }
 
@@ -1903,18 +1915,22 @@ mod ui_tests {
         let dir = PathBuf::from("target/app-window-renders");
         let runs = Arc::new(Runs::default());
         let mut files = Vec::new();
-        for (name, dpi) in [
+        for (index, (name, dpi)) in [
             ("run-running", 96),
             ("run-done", 96),
             ("run-waiting", 96),
             ("run-running-125", 120),
             ("run-running-150", 144),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = 20 + index as u64;
             let (window, panel) = open(dpi, &runs);
             {
                 let mut log = runs.lock();
                 log.begin(
-                    20,
+                    id,
                     "save this as notes-december in Documents",
                     Some("notes - Notepad"),
                     at(),
@@ -1929,7 +1945,7 @@ mod ui_tests {
                     log.waiting(true);
                 } else if name.contains("done") {
                     log.end(
-                        20,
+                        id,
                         Ending {
                             end: End::Done,
                             request: "",
