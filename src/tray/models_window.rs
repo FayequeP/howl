@@ -348,6 +348,27 @@ pub fn check(form: &Form, credentials: &CredentialStore) -> Result<Next, String>
     Ok(Next::Notice(models::privacy_notice(&settings)))
 }
 
+/// Save Off and keep the provider that was on, so its fields come back after a
+/// restart. This is the only write on the switch-off path; nothing is written
+/// when models.json already says Off.
+pub fn keep_last_and_turn_off(file: &SettingsFile, saved: &ModelSettings) -> Result<(), String> {
+    if *saved == ModelSettings::Off {
+        return Ok(());
+    }
+    file.save_with_last(&ModelSettings::Off, Some(saved))
+        .map_err(|failure| failure.message().to_owned())
+}
+
+/// What a cancelled download leaves behind, in plain words. The runtime may
+/// already be installed before the model part is cancelled.
+pub fn canceled_message(runtime_installed: bool) -> &'static str {
+    if runtime_installed {
+        "Download canceled. The runtime is installed, but the model was not kept."
+    } else {
+        "Download canceled. Nothing was kept."
+    }
+}
+
 /// Save what [`check`] allowed. `accepted` is the user's answer to the notice.
 pub fn commit(
     form: &Form,
@@ -757,6 +778,37 @@ mod tests {
             local_text
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn turning_models_off_keeps_the_last_provider_after_a_restart() {
+        let file = settings_file("turn-off");
+        let server = ModelSettings::Local {
+            url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3.5:4b".into(),
+        };
+        file.save(&server).unwrap();
+        // The one write on the switch-off path.
+        keep_last_and_turn_off(&file, &server).unwrap();
+        let after = std::fs::read_to_string(file.path()).unwrap();
+        // A new window, as after a restart, reads both back.
+        let (saved, last) = file.load_with_last().unwrap();
+        assert_eq!(saved, ModelSettings::Off);
+        assert_eq!(last, Some(server));
+        // Already off: a second turn-off leaves the remembered provider alone.
+        keep_last_and_turn_off(&file, &ModelSettings::Off).unwrap();
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), after);
+    }
+
+    #[test]
+    fn a_cancel_after_the_runtime_says_the_runtime_is_installed() {
+        assert_eq!(
+            canceled_message(false),
+            "Download canceled. Nothing was kept."
+        );
+        assert!(canceled_message(true).contains("runtime is installed"));
+        assert!(!canceled_message(true).contains("Nothing was kept"));
     }
 
     #[test]
@@ -1410,6 +1462,8 @@ mod ui {
         form: Form,
         /// models.json as saved: the one source of truth for what is in use.
         saved: ModelSettings,
+        /// Whether models.json could not be read: nothing runs until it is fixed.
+        settings_error: bool,
         local: LocalSettings,
         remembered: Remembered,
         picked: Item,
@@ -1547,6 +1601,12 @@ mod ui {
     pub fn exercise_pick() -> String {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_UP;
         open();
+        // The window opens on the local model when it is chosen by default,
+        // so start from a known row for a fixed number of key presses.
+        with_ui(|ui| {
+            ui.picked = Item::Off;
+            ui.refresh();
+        });
         let picker = with_ui(|ui| ui.picker).expect("the picker");
         models_picker::focus_list(picker);
         for _ in 0..3 {
@@ -1572,6 +1632,108 @@ mod ui {
             let _ = ShowWindow(window, SW_HIDE);
         }
         message
+    }
+
+    /// Close and reopen the window while a download and a sign-in run: both
+    /// keep their state, so the Cancel stays reachable.
+    #[cfg(test)]
+    pub fn exercise_reopen() -> (bool, bool, Option<String>) {
+        open();
+        let spec = CATALOG[0];
+        let stop = Arc::new(AtomicBool::new(false));
+        with_ui(|ui| {
+            ui.picked = Item::Local(spec);
+            ui.download = Some(Downloading {
+                spec,
+                percent: 46,
+                done: 1,
+                total: 2,
+                stop,
+                canceled: false,
+            });
+            ui.busy = true;
+            ui.refresh();
+        });
+        let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+        unsafe {
+            SendMessageW(window, WM_CLOSE, None, None);
+        }
+        open();
+        let (kept, busy, primary) = with_ui(|ui| {
+            let kept = ui.download.is_some();
+            let busy = ui.busy;
+            ui.busy = false;
+            ui.refresh();
+            (kept, busy, ui.view().primary().map(|primary| primary.label))
+        })
+        .expect("the window");
+        unsafe {
+            let _ = ShowWindow(window, SW_HIDE);
+        }
+        (kept, busy, primary)
+    }
+
+    /// The stop matrix: a cancelled question starts nothing, and a cancel
+    /// after the download finished is not carried over.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub fn exercise_cancel() -> (bool, String, bool, bool, String, String, Option<String>) {
+        open();
+        let spec = CATALOG[0];
+        // Before dispatch: the question is answered No.
+        let question = with_ui(|ui| {
+            ui.picked = Item::Local(spec);
+            ui.refresh();
+            ui.press(Press::Download)
+        })
+        .flatten();
+        if let Some(modal) = question {
+            with_ui(|ui| ui.answered(modal, false));
+        }
+        let (started, message, offered) = with_ui(|ui| {
+            (
+                ui.download.is_some(),
+                ui.message.clone(),
+                ui.view().primary().map(|primary| primary.label),
+            )
+        })
+        .expect("the window");
+        // In flight, cancelled, then finished: a late cancel says nothing new.
+        let stop = Arc::new(AtomicBool::new(false));
+        with_ui(|ui| {
+            ui.picked = Item::Local(spec);
+            ui.download = Some(Downloading {
+                spec,
+                percent: 46,
+                done: 1,
+                total: 2,
+                stop: Arc::clone(&stop),
+                canceled: false,
+            });
+            ui.message = "Starting the download…".to_owned();
+            ui.refresh();
+        });
+        with_ui(|ui| ui.press(Press::CancelDownload));
+        let (canceled, stopped) = with_ui(|ui| {
+            (
+                ui.download
+                    .as_ref()
+                    .is_some_and(|download| download.canceled),
+                stop.load(Ordering::Relaxed),
+            )
+        })
+        .expect("the window");
+        with_ui(|ui| ui.worker(Event::Downloaded(Ok(()))));
+        let finished = with_ui(|ui| ui.message.clone()).expect("the window");
+        with_ui(|ui| {
+            ui.press(Press::CancelDownload);
+        });
+        let late = with_ui(|ui| ui.message.clone()).expect("the window");
+        let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+        unsafe {
+            let _ = ShowWindow(window, SW_HIDE);
+        }
+        (started, message, canceled, stopped, finished, late, offered)
     }
 
     /// Tab, Enter and Esc for the window while it is in front.
@@ -1696,6 +1858,7 @@ mod ui {
                 picker,
                 form: Form::default(),
                 saved: ModelSettings::Off,
+                settings_error: false,
                 local: LocalSettings::default_for(None),
                 remembered: Remembered::default(),
                 picked: Item::Off,
@@ -1718,29 +1881,31 @@ mod ui {
     impl Ui {
         /// Read the saved choices again and start from what is in use.
         fn reload(&mut self) {
-            let (saved, last, message) = match settings_file() {
+            let (saved, last, message, settings_error) = match settings_file() {
                 Some(file) => match file.load_with_last() {
-                    Ok((settings, last)) => (settings, last, String::new()),
-                    Err(failure) => (ModelSettings::Off, None, failure.message().to_owned()),
+                    Ok((settings, last)) => (settings, last, String::new(), false),
+                    Err(failure) => (ModelSettings::Off, None, failure.message().to_owned(), true),
                 },
                 None => (
                     ModelSettings::Off,
                     None,
                     "The settings folder is not available, so nothing can be saved.".to_owned(),
+                    false,
                 ),
             };
             self.saved = saved.clone();
+            self.settings_error = settings_error;
             self.form = Form::from_settings(&saved);
             self.message = message;
             self.opencode_opened = false;
-            self.download = None;
-            self.busy = false;
+            // A running download keeps its Cancel and a sign-in keeps its busy
+            // guard: closing the window only hides it.
             let total = system_memory().map(|memory| memory.total);
             self.local = match local_file() {
                 Some(file) => file.load_or_default(total),
                 None => LocalSettings::default_for(total),
             };
-            self.picked = self.in_use_item();
+            self.picked = self.view().opening_item();
             // A provider switched off last comes back when it is picked again,
             // even after a restart.
             self.remembered = Remembered::default();
@@ -1749,10 +1914,6 @@ mod ui {
                 self.remembered.keep(last.provider, &last);
             }
             self.refresh();
-        }
-
-        fn in_use_item(&self) -> Item {
-            self.view().in_use().item.unwrap_or(Item::Off)
         }
 
         /// What the picker shows, from the saved choices and the form.
@@ -1776,6 +1937,7 @@ mod ui {
             };
             View {
                 settings: self.saved.clone(),
+                settings_error: self.settings_error,
                 local: self.local.clone(),
                 on_disk: CATALOG.iter().map(|spec| on_disk(spec)).collect(),
                 chatgpt: self.form.account.clone(),
@@ -1863,11 +2025,14 @@ mod ui {
                     {
                         self.local = off;
                     }
-                    if let Err(problem) = self.switch_off_keeping_last() {
-                        self.message = problem;
-                        return None;
-                    }
-                    self.apply()
+                    // One write, with "last" kept: applying again would save
+                    // plain Off over it.
+                    self.message = match self.switch_off_keeping_last() {
+                        Ok(()) => "Models are off. Nothing is sent anywhere.".to_owned(),
+                        Err(problem) => problem,
+                    };
+                    self.refresh();
+                    None
                 }
             }
         }
@@ -1925,9 +2090,7 @@ mod ui {
             }
             let file = settings_file()
                 .ok_or("The settings folder is not available, so nothing was saved.".to_owned())?;
-            let last = self.saved.clone();
-            file.save_with_last(&ModelSettings::Off, Some(&last))
-                .map_err(|failure| failure.message().to_owned())?;
+            keep_last_and_turn_off(&file, &self.saved)?;
             self.saved = ModelSettings::Off;
             Ok(())
         }
@@ -2113,7 +2276,10 @@ mod ui {
             match modal {
                 Modal::Notice(next) => self.finish_apply(&next, yes),
                 Modal::Download(_, spec, approved) if yes => self.start_download(spec, approved),
-                Modal::Download(..) | Modal::Explain(_) => {}
+                Modal::Download(..) => {
+                    self.message = "Nothing was downloaded.".to_owned();
+                }
+                Modal::Explain(_) => {}
             }
         }
 
@@ -2159,10 +2325,14 @@ mod ui {
                         .download
                         .as_ref()
                         .is_some_and(|download| download.canceled);
+                    let spec = self.download.as_ref().map(|download| download.spec);
                     self.download = None;
                     self.message = match result {
                         Ok(()) => "The download finished and its checksum matches.".to_owned(),
-                        Err(_) if canceled => "Download canceled. Nothing was kept.".to_owned(),
+                        Err(_) if canceled => {
+                            canceled_message(spec.is_some_and(|spec| on_disk(spec).runtime))
+                                .to_owned()
+                        }
                         Err(problem) => problem,
                     };
                 }
@@ -2289,6 +2459,42 @@ mod ui {
         let size = std::fs::metadata(&file).unwrap().len();
         assert!(size > 1000, "{} is {size} bytes", file.display());
     }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "drives the real Models window; needs a Windows desktop"]
+    fn reopening_the_window_keeps_a_running_download_and_its_cancel() {
+        let (kept, busy, primary) = ui::exercise_reopen();
+        assert!(kept, "the running download and its stop token survive");
+        assert!(busy, "the sign-in busy guard survives");
+        assert_eq!(primary.as_deref(), Some("Cancel download"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "drives the real Models window; needs a Windows desktop"]
+    fn a_cancelled_download_question_fetches_nothing() {
+        let (started, message, _, _, _, _, offered) = ui::exercise_cancel();
+        assert!(!started, "answering No starts no download");
+        assert_eq!(message, "Nothing was downloaded.");
+        assert!(
+            offered
+                .as_deref()
+                .is_some_and(|label| label.starts_with("Download")),
+            "the one button still offers the download: {offered:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "drives the real Models window; needs a Windows desktop"]
+    fn a_cancel_after_the_download_finishes_is_not_carried_over() {
+        let (_, _, canceled, stopped, finished, late, _) = ui::exercise_cancel();
+        assert!(canceled, "the running download is marked");
+        assert!(stopped, "its stop token is set");
+        assert_eq!(finished, "The download finished and its checksum matches.");
+        assert_eq!(late, finished, "a late cancel says nothing new");
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "drives the real Models window; needs a Windows desktop"]

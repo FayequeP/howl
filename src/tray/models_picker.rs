@@ -115,6 +115,9 @@ pub struct InUse {
     pub name: String,
     /// A short word on where it is, under the name.
     pub note: String,
+    /// Whether the note needs its own line under the name: something is
+    /// chosen but cannot run yet, or the settings could not be read.
+    pub explains: bool,
     /// Whether anything leaves this PC with it.
     pub private: bool,
 }
@@ -191,6 +194,8 @@ pub struct Primary {
 pub struct View {
     /// models.json: the provider switched on.
     pub settings: ModelSettings,
+    /// Whether models.json could not be read: nothing runs until it is fixed.
+    pub settings_error: bool,
     /// local-model.json: whether the local model is on, and which one.
     pub local: LocalSettings,
     /// What is on disk for each catalog model, in catalog order.
@@ -222,6 +227,7 @@ impl Default for View {
     fn default() -> Self {
         Self {
             settings: ModelSettings::Off,
+            settings_error: false,
             local: LocalSettings {
                 enabled: false,
                 model: CATALOG[0].name.to_owned(),
@@ -271,7 +277,17 @@ impl View {
     /// [`crate::planner::choose`]: the saved provider, then the local model,
     /// then nothing.
     pub fn in_use(&self) -> InUse {
-        let (item, name, note, private) = match &self.settings {
+        if self.settings_error {
+            // An unreadable models.json runs nothing, whatever is on disk.
+            return InUse {
+                item: None,
+                name: "Nothing yet".to_owned(),
+                note: "The model settings could not be read".to_owned(),
+                explains: true,
+                private: true,
+            };
+        }
+        let (item, name, note, explains, private) = match &self.settings {
             ModelSettings::Off if self.local.enabled => {
                 let spec = self.local.spec().unwrap_or(CATALOG[0]);
                 let downloaded = self.is_downloaded(spec);
@@ -287,6 +303,7 @@ impl View {
                     } else {
                         format!("{} is chosen, but not downloaded", spec.name)
                     },
+                    !downloaded,
                     true,
                 )
             }
@@ -294,6 +311,7 @@ impl View {
                 None,
                 "Off".to_owned(),
                 "Built-in rules only".to_owned(),
+                false,
                 true,
             ),
             settings => {
@@ -315,6 +333,7 @@ impl View {
                     Some(item),
                     name,
                     item.title().to_owned(),
+                    false,
                     !settings.is_remote(),
                 )
             }
@@ -323,8 +342,26 @@ impl View {
             item,
             name,
             note,
+            explains,
             private,
         }
+    }
+
+    /// The row the window opens on: what plans the next task, else the local
+    /// model that is chosen but not downloaded yet, else Off.
+    pub fn opening_item(&self) -> Item {
+        if let Some(item) = self.in_use().item {
+            return item;
+        }
+        if self.settings_error {
+            return Item::Off;
+        }
+        if self.local.enabled
+            && let Some(spec) = self.local.spec()
+        {
+            return Item::Local(spec);
+        }
+        Item::Off
     }
 
     /// Whether the badge beside the in-use line says nothing leaves the PC.
@@ -427,7 +464,14 @@ impl View {
             }
             Item::Anthropic => "Sent to Anthropic with your key · its charges apply".to_owned(),
             Item::OpenCode => "Sent to OpenCode with your key · its charges apply".to_owned(),
-            Item::Off => "No model is on. Nothing is sent anywhere.".to_owned(),
+            Item::Off => {
+                if self.in_use().item.is_some() {
+                    // Something is on right now: say what pressing the button does.
+                    "Turn models off: nothing will be sent anywhere.".to_owned()
+                } else {
+                    "No model is on. Nothing is sent anywhere.".to_owned()
+                }
+            }
         }
     }
 
@@ -645,15 +689,52 @@ impl Rect {
 pub const LIST_WIDTH: i32 = 304;
 const LIST_PAD: i32 = 8;
 const GROUP_ROW: i32 = 26;
-const ITEM_ROW: i32 = 40;
+/// A row, sized so the whole list fits the pane at 100, 125 and 150%.
+const ITEM_ROW: i32 = 36;
 /// Where a row's title starts, and the room its In use tag takes (96-dpi units).
 pub const ROW_ICON_LEFT: i32 = 30;
 pub const ROW_PAD_RIGHT: i32 = 8;
 #[cfg_attr(not(test), allow(dead_code))]
 pub const IN_USE_TAG: i32 = 46;
-const DETAIL_PAD: i32 = 20;
-const FIELD_GAP: i32 = 10;
+const DETAIL_PAD: i32 = 16;
+const FIELD_GAP: i32 = 6;
+const FIELD_HEIGHT: i32 = 28;
+const LABEL_HEIGHT: i32 = 14;
+const LINE_HEIGHT: i32 = 18;
 const ACTION_HEIGHT: i32 = 36;
+/// One wheel notch, as Windows sends it.
+pub const WHEEL_NOTCH: i32 = 120;
+
+/// How far to scroll for a wheel `delta`: a high-resolution wheel or a
+/// touchpad sends less than a notch at a time, so the rest is kept in `rest`
+/// for the next event instead of being divided away.
+pub fn wheel_lines(delta: i32, rest: &mut i32, line: i32) -> i32 {
+    *rest += delta;
+    let notches = *rest / WHEEL_NOTCH;
+    *rest -= notches * WHEEL_NOTCH;
+    notches * line
+}
+
+/// An estimate of the lines `text` takes in `width` at `dpi`, used to reserve
+/// room before anything is drawn. Drawing only ever breaks inside that room.
+pub fn wrapped_lines(dpi: i32, width: i32, text: &str) -> i32 {
+    // A wide average, so a long address is never given too little room.
+    let per_line = (width / scale(dpi, 8)).max(1) as usize;
+    let mut lines = 1;
+    let mut used = 0;
+    for word in text.split_whitespace() {
+        let length = word.chars().count();
+        if used > 0 && used + 1 + length <= per_line {
+            used += 1 + length;
+        } else if used > 0 || length > per_line {
+            lines += 1;
+            used = length;
+        } else {
+            used = length;
+        }
+    }
+    lines
+}
 
 /// Where everything in the picker goes, in physical pixels.
 #[derive(Clone, Debug)]
@@ -674,6 +755,16 @@ pub struct Layout {
     pub message: Rect,
     /// The bottom row: the primary button, then the links.
     pub actions: Rect,
+}
+
+/// The box a button's label is drawn in: the button, inset by equal padding.
+pub fn label_box(rect: Rect, dpi: i32) -> Rect {
+    let pad = scale(dpi, 12);
+    Rect {
+        left: rect.left + pad,
+        right: rect.right - pad,
+        ..rect
+    }
 }
 
 /// One 96-dpi value in the window's DPI.
@@ -717,30 +808,62 @@ pub fn layout(width: i32, height: i32, dpi: i32, view: &View, scroll: i32) -> La
         right: detail.right - s(DETAIL_PAD),
         bottom: height - s(DETAIL_PAD),
     };
-    let in_use = Rect::row(inner.left, inner.top, inner.right, s(24));
-    let title = Rect::row(inner.left, in_use.bottom + s(22), inner.right, s(26));
-    let where_line = Rect::row(inner.left, title.bottom + s(4), inner.right, s(40));
-    let mut fields = Vec::new();
-    let mut field_top = where_line.bottom + s(10);
-    for field in view.fields() {
-        fields.push((field, Rect::row(inner.left, field_top, inner.right, s(32))));
-        field_top += s(18) + s(32) + s(FIELD_GAP);
-    }
-    let note = Rect::row(inner.left, field_top, inner.right, s(40));
-    let progress = Rect::row(inner.left, note.bottom + s(6), inner.right, s(6));
-    let progress_text = Rect::row(inner.left, progress.bottom + s(6), inner.right, s(16));
-    let message = Rect::row(
+    let in_use = Rect::row(
         inner.left,
-        inner.bottom - s(ACTION_HEIGHT) - s(46),
+        inner.top,
         inner.right,
-        s(38),
+        s(24)
+            + if view.in_use().explains {
+                s(LINE_HEIGHT)
+            } else {
+                0
+            },
     );
+    let title = Rect::row(inner.left, in_use.bottom + s(8), inner.right, s(26));
+    // The where line gets the room its text needs, so it never runs into the
+    // first field's label.
+    let where_text = view.where_line();
+    let where_height = wrapped_lines(dpi, inner.width(), &where_text) * s(LINE_HEIGHT) + s(4);
+    let where_line = Rect::row(inner.left, title.bottom + s(4), inner.right, where_height);
     let actions = Rect::row(
         inner.left,
         inner.bottom - s(ACTION_HEIGHT),
         inner.right,
         s(ACTION_HEIGHT),
     );
+    // Each field keeps the label drawn above it, so labels and boxes never
+    // share a band.
+    let mut fields = Vec::new();
+    let mut field_top = where_line.bottom + s(FIELD_GAP);
+    for field in view.fields() {
+        field_top += s(LABEL_HEIGHT);
+        fields.push((
+            field,
+            Rect::row(inner.left, field_top, inner.right, s(FIELD_HEIGHT)),
+        ));
+        field_top += s(FIELD_HEIGHT) + s(FIELD_GAP);
+    }
+    let progress = Rect::row(inner.left, field_top, inner.right, s(6));
+    let progress_text = Rect::row(inner.left, progress.bottom + s(4), inner.right, s(16));
+    // One band for the note and the message. When both want a line and only
+    // one fits, the message wins: it is the latest word on what happened.
+    let band_top = progress_text.bottom + s(6);
+    let band_bottom = (actions.top - s(6)).max(band_top);
+    let band = band_bottom - band_top;
+    let line = s(LINE_HEIGHT);
+    let note_lines = if view.message.is_empty() { 2 } else { 1 };
+    let note_height = if band >= note_lines * line || view.message.is_empty() {
+        (note_lines * line).min(band)
+    } else {
+        0
+    };
+    let note = Rect::row(inner.left, band_top, inner.right, note_height);
+    let message = Rect {
+        left: inner.left,
+        top: note.bottom,
+        right: inner.right,
+        bottom: band_bottom,
+    };
     Layout {
         list,
         detail,
@@ -867,6 +990,20 @@ mod tests {
                 }
             }
         }
+        // A models.json that cannot be read: the planner runs nothing, and
+        // the window says nothing is in use, whatever is on disk.
+        let mut view = local_view();
+        view.settings_error = true;
+        let choice = choose(
+            Err(howlpc::brain::models::ModelFailure::InvalidSettings),
+            view.local.active(),
+            |_| Ok(()),
+        );
+        assert_eq!(
+            view.in_use().item,
+            chosen(&choice),
+            "an unreadable models.json"
+        );
     }
 
     fn local_not_ready() -> howlpc::llm::LocalModelError {
@@ -1192,6 +1329,151 @@ mod tests {
             "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC"
         );
     }
+
+    #[test]
+    fn first_run_with_the_local_model_not_downloaded_offers_its_download() {
+        // A fresh 8 GB+ PC: the local model is chosen by default, nothing is
+        // downloaded, and there is no models.json.
+        let mut view = View {
+            local: LocalSettings {
+                enabled: true,
+                model: CATALOG[0].name.to_owned(),
+            },
+            ..View::default()
+        };
+        view.picked = view.opening_item();
+        assert_eq!(view.picked, Item::Local(CATALOG[0]));
+        assert_eq!(
+            view.primary().map(|primary| primary.press),
+            Some(Press::Download)
+        );
+        assert!(!view.where_line().contains("No model is on"));
+        assert_eq!(
+            view.in_use().note,
+            format!("{} is chosen, but not downloaded", CATALOG[0].name),
+            "the detail can say why nothing runs yet"
+        );
+        assert_eq!(view.in_use().item, None, "the planner runs nothing yet");
+    }
+
+    #[test]
+    fn the_off_row_never_claims_nothing_is_sent_while_a_cloud_provider_is_on() {
+        let view = View {
+            settings: ModelSettings::Anthropic {
+                model: "claude-haiku-4-5".to_owned(),
+            },
+            picked: Item::Off,
+            ..View::default()
+        };
+        assert_eq!(view.privacy(), GOES_ONLINE);
+        assert!(
+            !view.where_line().contains("Nothing is sent anywhere"),
+            "Off row says {:?} while {:?} goes online",
+            view.where_line(),
+            view.in_use().name
+        );
+        assert!(view.where_line().contains("Turn models off"));
+        // With nothing on, the plain sentence is true and stays.
+        let view = View {
+            picked: Item::Off,
+            ..View::default()
+        };
+        assert_eq!(
+            view.where_line(),
+            "No model is on. Nothing is sent anywhere."
+        );
+    }
+
+    #[test]
+    fn a_long_address_keeps_the_where_line_above_its_fields() {
+        for dpi in [96, 120, 144] {
+            let view = View {
+                picked: Item::OpenAi,
+                address: "https://a-very-long-subdomain.models.example-company.com/v1".to_owned(),
+                saved_key: true,
+                key_note: "A key is saved for this address.".to_owned(),
+                message: "The key could not be saved: it was refused.".to_owned(),
+                ..View::default()
+            };
+            let layout = layout(scale(dpi, 712), scale(dpi, 420), dpi, &view, 0);
+            let first = layout.fields.first().expect("OpenAI has fields").1;
+            let label_top = first.top - scale(dpi, LABEL_HEIGHT);
+            assert!(
+                layout.where_line.bottom <= label_top,
+                "{dpi}: the where line runs into the Address label"
+            );
+            assert!(
+                first.bottom <= layout.note.top,
+                "{dpi}: the last field runs into the note"
+            );
+            assert!(
+                layout.note.bottom <= layout.message.top,
+                "{dpi}: the note and the message share a band"
+            );
+            assert!(
+                layout.message.height() >= scale(dpi, LINE_HEIGHT),
+                "{dpi}: no room left for a message"
+            );
+            assert!(
+                layout.message.bottom <= layout.actions.top,
+                "{dpi}: the message runs into the button"
+            );
+        }
+    }
+
+    #[test]
+    fn the_primary_label_is_centred_with_padding() {
+        let button = Rect {
+            left: 10,
+            top: 20,
+            right: 210,
+            bottom: 56,
+        };
+        for dpi in [96, 120, 144] {
+            let label = label_box(button, dpi);
+            assert_eq!(
+                label.left - button.left,
+                button.right - label.right,
+                "even padding at {dpi}"
+            );
+            assert!(
+                label.left - button.left >= scale(dpi, 8),
+                "room on the left at {dpi}"
+            );
+            assert_eq!(
+                (label.left + label.right) / 2,
+                (button.left + button.right) / 2,
+                "centred at {dpi}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_whole_list_fits_or_shows_a_scrollbar() {
+        for dpi in [96, 120, 144] {
+            let layout = layout(scale(dpi, 712), scale(dpi, 420), dpi, &View::default(), 0);
+            assert!(
+                layout.content_height <= layout.list.height(),
+                "{dpi}: {} px of list in {} px",
+                layout.content_height,
+                layout.list.height()
+            );
+        }
+    }
+
+    #[test]
+    fn a_slow_wheel_accumulates_until_it_scrolls() {
+        // A precision touchpad sends deltas under one notch: none is lost.
+        let mut rest = 0;
+        assert_eq!(wheel_lines(30, &mut rest, 48), 0);
+        assert_eq!(wheel_lines(30, &mut rest, 48), 0);
+        assert_eq!(wheel_lines(60, &mut rest, 48), 48);
+        assert_eq!(rest, 0);
+        // The other direction keeps its own remainder too.
+        assert_eq!(wheel_lines(-90, &mut rest, 48), 0);
+        assert_eq!(wheel_lines(-30, &mut rest, 48), -48);
+        assert_eq!(rest, 0);
+    }
 }
 
 #[cfg(windows)]
@@ -1208,14 +1490,14 @@ mod ui {
         Win32::{
             Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM},
             Graphics::Gdi::{
-                BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
-                CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET,
-                DEFAULT_PITCH, DRAW_TEXT_FORMAT, DeleteDC, DeleteObject, DrawTextW, Ellipse,
-                EndPaint, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, FillRect, GetDC, GetStockObject,
-                GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect,
-                InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS,
-                PAINTSTRUCT, PS_SOLID, ReleaseDC, RestoreDC, RoundRect, SRCCOPY, SaveDC,
-                SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WHITE_BRUSH,
+                Arc, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+                CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+                CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DeleteDC,
+                DeleteObject, DrawTextW, Ellipse, EndPaint, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
+                FillRect, GetDC, GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT,
+                HGDIOBJ, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, NULL_PEN,
+                OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, ReleaseDC, RestoreDC, RoundRect,
+                SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WHITE_BRUSH,
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
@@ -1294,6 +1576,8 @@ mod ui {
         fonts: Fonts,
         hover: Option<Item>,
         scroll: i32,
+        /// Wheel delta left over from the last event, under one notch.
+        wheel_rest: i32,
         leaving: bool,
         edits: Vec<(Field, HWND)>,
         primary: HWND,
@@ -1380,6 +1664,7 @@ mod ui {
                     fonts: Fonts::new(dpi),
                     hover: None,
                     scroll: 0,
+                    wheel_rest: 0,
                     leaving: false,
                     edits: Vec::new(),
                     primary: HWND::default(),
@@ -1635,7 +1920,9 @@ mod ui {
         fn wheel(&mut self, delta: i32) {
             let layout = self.layout();
             let max = (layout.content_height - layout.list.height()).max(0);
-            self.scroll = (self.scroll - delta).clamp(0, max);
+            let step = scale(self.dpi, 48);
+            let lines = wheel_lines(delta, &mut self.wheel_rest, step);
+            self.scroll = (self.scroll - lines).clamp(0, max);
             unsafe {
                 let _ = InvalidateRect(Some(self.window), None, true);
             }
@@ -1860,8 +2147,7 @@ mod ui {
                     if let Some(window) = window_of(hwnd)
                         && let Ok(mut picker) = window.picker.try_borrow_mut()
                     {
-                        let step = scale(picker.dpi, 48);
-                        picker.wheel(delta / 120 * step);
+                        picker.wheel(delta);
                     }
                 }
                 WM_SETCURSOR => {
@@ -2037,7 +2323,7 @@ mod ui {
         }
     }
 
-    const LEFT: u32 = 0;
+    const CENTER: u32 = 0x01;
     const SINGLE: u32 = 0x20;
     const V_CENTER: u32 = 0x04;
     const WORD_BREAK: u32 = 0x10;
@@ -2175,42 +2461,55 @@ mod ui {
             let focus = button.itemState.0 & ODS_FOCUS.0 != 0;
             let pressed = button.itemState.0 & ODS_SELECTED.0 != 0;
             if button.CtlID as usize == PRIMARY_ID {
+                // Cancel is the outlined secondary style; everything else is
+                // the accent primary.
+                let cancel = self
+                    .view
+                    .primary()
+                    .is_some_and(|primary| primary.press == Press::CancelDownload);
                 fill(hdc, rect, SURFACE);
-                let inner = Rect {
-                    left: rect.left,
-                    top: rect.top,
-                    right: rect.right,
-                    bottom: rect.bottom,
-                };
-                unsafe {
-                    let brush = CreateSolidBrush(if pressed {
-                        COLORREF(0x0017_3C99)
-                    } else {
-                        ACCENT
-                    });
-                    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-                    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-                    let _ = RoundRect(
+                let radius = scale(self.dpi, 12);
+                if cancel {
+                    frame(hdc, rect, ACCENT, radius);
+                    draw(
                         hdc,
-                        inner.left,
-                        inner.top,
-                        inner.right,
-                        inner.bottom,
-                        12,
-                        12,
+                        self.fonts.button,
+                        ACCENT,
+                        label_box(rect, self.dpi),
+                        &label,
+                        SINGLE | V_CENTER | CENTER,
                     );
-                    SelectObject(hdc, old_pen);
-                    SelectObject(hdc, old_brush);
-                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                } else {
+                    unsafe {
+                        let brush = CreateSolidBrush(if pressed {
+                            COLORREF(0x0017_3C99)
+                        } else {
+                            ACCENT
+                        });
+                        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+                        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+                        let _ = RoundRect(
+                            hdc,
+                            rect.left,
+                            rect.top,
+                            rect.right,
+                            rect.bottom,
+                            radius,
+                            radius,
+                        );
+                        SelectObject(hdc, old_pen);
+                        SelectObject(hdc, old_brush);
+                        let _ = DeleteObject(HGDIOBJ(brush.0));
+                    }
+                    draw(
+                        hdc,
+                        self.fonts.button,
+                        COLORREF(0x00FF_FFFF),
+                        label_box(rect, self.dpi),
+                        &label,
+                        SINGLE | V_CENTER | CENTER,
+                    );
                 }
-                draw(
-                    hdc,
-                    self.fonts.button,
-                    COLORREF(0x00FF_FFFF),
-                    rect,
-                    &label,
-                    SINGLE | V_CENTER | LEFT,
-                );
                 if focus {
                     focus_ring(hdc, rect);
                 }
@@ -2222,7 +2521,7 @@ mod ui {
                     ACCENT,
                     rect,
                     &label,
-                    SINGLE | V_CENTER | LEFT,
+                    SINGLE | V_CENTER | CENTER,
                 );
                 let width = measure(hdc, self.fonts.button, &label);
                 let x = rect.left + (rect.width() - width) / 2;
@@ -2297,6 +2596,28 @@ mod ui {
                     ),
                     Row::Item(item) => self.paint_item(hdc, *item, *rect),
                 }
+            }
+            if layout.content_height > layout.list.height() {
+                let track = Rect {
+                    left: layout.list.right - scale(self.dpi, 4),
+                    top: layout.list.top + scale(self.dpi, 4),
+                    right: layout.list.right - scale(self.dpi, 1),
+                    bottom: layout.list.bottom - scale(self.dpi, 4),
+                };
+                fill(hdc, track, LINE_2);
+                let room = (layout.content_height - layout.list.height()).max(1);
+                let thumb = (track.height() * layout.list.height() / layout.content_height)
+                    .max(scale(self.dpi, 12));
+                let offset = (track.height() - thumb) * self.scroll / room;
+                fill(
+                    hdc,
+                    Rect {
+                        top: track.top + offset,
+                        bottom: track.top + offset + thumb,
+                        ..track
+                    },
+                    INK_3,
+                );
             }
             unsafe {
                 let _ = RestoreDC(hdc, saved);
@@ -2385,101 +2706,71 @@ mod ui {
             }
         }
 
+        /// The entry's icon, drawn in outline: a cube, a server, a cloud, a
+        /// circle with a slash. Every offset, stroke and radius is scaled, so
+        /// the shapes keep their proportions at every DPI.
         fn paint_icon(&self, hdc: HDC, item: Item, rect: Rect, color: COLORREF) {
-            let width = scale(self.dpi, 1).max(1);
+            let p = |value: i32| scale(self.dpi, value);
+            let (left, top) = (rect.left, rect.top);
+            let at = |x: i32, y: i32| (left + p(x), top + p(y));
+            let width = p(1).max(1);
             unsafe {
                 let pen = CreatePen(PS_SOLID, width, color);
-                let brush = CreateSolidBrush(color);
                 let old = SelectObject(hdc, HGDIOBJ(pen.0));
-                let solid = SelectObject(hdc, HGDIOBJ(brush.0));
+                let empty = SelectObject(hdc, GetStockObject(NULL_BRUSH));
                 match item {
                     Item::Local(_) => {
-                        // A chip with pins.
-                        let _ = RoundRect(
-                            hdc,
-                            rect.left + 4,
-                            rect.top + 4,
-                            rect.right - 4,
-                            rect.bottom - 4,
-                            4,
-                            4,
-                        );
-                        let empty = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                        for at in [7, 11] {
-                            let _ = MoveToEx(hdc, rect.left + at, rect.top + 1, None);
-                            let _ = LineTo(hdc, rect.left + at, rect.top + 4);
-                            let _ = MoveToEx(hdc, rect.left + at, rect.bottom - 4, None);
-                            let _ = LineTo(hdc, rect.left + at, rect.bottom - 1);
-                            let _ = MoveToEx(hdc, rect.left + 1, rect.top + at, None);
-                            let _ = LineTo(hdc, rect.left + 4, rect.top + at);
-                            let _ = MoveToEx(hdc, rect.right - 4, rect.top + at, None);
-                            let _ = LineTo(hdc, rect.right - 1, rect.top + at);
-                        }
-                        SelectObject(hdc, empty);
+                        // A cube: a front face and the edges behind it.
+                        let (x1, y1) = at(3, 6);
+                        let (x2, y2) = at(12, 15);
+                        let _ = RoundRect(hdc, x1, y1, x2, y2, p(2), p(2));
+                        let (bx, by) = at(15, 12);
+                        let (tx, ty) = at(6, 3);
+                        let _ = MoveToEx(hdc, x1, y1, None);
+                        let _ = LineTo(hdc, tx, ty);
+                        let _ = LineTo(hdc, bx, ty);
+                        let _ = LineTo(hdc, bx, by);
+                        let _ = LineTo(hdc, x2, y2);
+                        let mx = at(12, 6).0;
+                        let _ = MoveToEx(hdc, mx, y1, None);
+                        let _ = LineTo(hdc, bx, ty);
                     }
                     Item::LocalServer => {
-                        let _ = RoundRect(
-                            hdc,
-                            rect.left + 2,
-                            rect.top + 2,
-                            rect.right - 2,
-                            rect.top + 7,
-                            2,
-                            2,
-                        );
-                        let _ = RoundRect(
-                            hdc,
-                            rect.left + 2,
-                            rect.top + 9,
-                            rect.right - 2,
-                            rect.bottom - 2,
-                            2,
-                            2,
-                        );
+                        // Two stacked units, each with a light.
+                        for row in [3, 9] {
+                            let (x1, y1) = at(2, row);
+                            let (x2, y2) = at(14, row + 5);
+                            let _ = RoundRect(hdc, x1, y1, x2, y2, p(2), p(2));
+                            let brush = CreateSolidBrush(color);
+                            let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+                            let (dx, dy) = at(4, row + 2);
+                            let (ex, ey) = at(6, row + 4);
+                            let _ = Ellipse(hdc, dx, dy, ex, ey);
+                            SelectObject(hdc, old_brush);
+                            let _ = DeleteObject(HGDIOBJ(brush.0));
+                        }
                     }
                     Item::ChatGpt | Item::OpenAi | Item::Anthropic | Item::OpenCode => {
-                        // A cloud: the union of two circles and a base.
-                        let _ = Ellipse(
-                            hdc,
-                            rect.left + 1,
-                            rect.top + 5,
-                            rect.left + 9,
-                            rect.top + 13,
-                        );
-                        let _ = Ellipse(
-                            hdc,
-                            rect.left + 5,
-                            rect.top + 2,
-                            rect.left + 13,
-                            rect.top + 10,
-                        );
-                        let _ = RoundRect(
-                            hdc,
-                            rect.left + 1,
-                            rect.top + 8,
-                            rect.left + 13,
-                            rect.top + 14,
-                            4,
-                            4,
-                        );
+                        // A cloud: two puffs over a base.
+                        let (x1, y1) = at(2, 9);
+                        let (x2, y2) = at(14, 15);
+                        let _ = RoundRect(hdc, x1, y1, x2, y2, p(4), p(4));
+                        let (cx, cy) = at(3, 2);
+                        let (dx, dy) = at(11, 10);
+                        let _ = Ellipse(hdc, cx, cy, dx, dy);
                     }
                     Item::Off => {
-                        let empty = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                        let _ = Ellipse(
-                            hdc,
-                            rect.left + 2,
-                            rect.top + 2,
-                            rect.right - 2,
-                            rect.bottom - 2,
-                        );
-                        SelectObject(hdc, empty);
-                        let _ = MoveToEx(hdc, rect.left + 4, rect.bottom - 4, None);
-                        let _ = LineTo(hdc, rect.right - 4, rect.top + 4);
+                        let (x1, y1) = at(2, 2);
+                        let (x2, y2) = at(14, 14);
+                        let _ = Ellipse(hdc, x1, y1, x2, y2);
+                        let (sx, sy) = at(4, 12);
+                        let (ex, ey) = at(12, 4);
+                        let _ = MoveToEx(hdc, sx, sy, None);
+                        let _ = LineTo(hdc, ex, ey);
                     }
                 }
-                SelectObject(hdc, solid);
+                SelectObject(hdc, empty);
                 SelectObject(hdc, old);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
                 let _ = DeleteObject(HGDIOBJ(pen.0));
             }
         }
@@ -2499,24 +2790,42 @@ mod ui {
             left += measure(hdc, self.fonts.label, "In use now") + scale(self.dpi, 12);
             let badge = view.privacy();
             let badge_width = measure(hdc, self.fonts.small, badge) + scale(self.dpi, 22);
-            let name_width = (layout.in_use.right - badge_width - left).max(0);
+            let line = Rect {
+                bottom: layout.in_use.top + scale(self.dpi, 24),
+                ..layout.in_use
+            };
             draw(
                 hdc,
                 self.fonts.strong,
                 INK,
                 Rect {
                     left,
-                    right: left + name_width,
-                    ..layout.in_use
+                    right: layout.in_use.right - badge_width,
+                    ..line
                 },
                 &in_use.name,
                 SINGLE | V_CENTER | END_ELLIPSIS,
             );
+            if in_use.explains {
+                // Its own line: why nothing runs yet.
+                draw(
+                    hdc,
+                    self.fonts.small,
+                    INK_3,
+                    Rect {
+                        top: layout.in_use.bottom - scale(self.dpi, LINE_HEIGHT),
+                        bottom: layout.in_use.bottom,
+                        ..layout.in_use
+                    },
+                    &in_use.note,
+                    SINGLE | END_ELLIPSIS,
+                );
+            }
             let badge_rect = Rect {
                 left: layout.in_use.right - badge_width,
-                top: layout.in_use.top,
+                top: line.top,
                 right: layout.in_use.right,
-                bottom: layout.in_use.bottom,
+                bottom: line.bottom,
             };
             self.paint_badge(hdc, badge_rect, view.is_private(), badge);
             fill(
@@ -2543,7 +2852,7 @@ mod ui {
                 INK_2,
                 layout.where_line,
                 &view.where_line(),
-                WORD_BREAK,
+                WORD_BREAK | END_ELLIPSIS,
             );
             for (field, rect) in &layout.fields {
                 draw(
@@ -2552,7 +2861,7 @@ mod ui {
                     INK,
                     Rect {
                         left: rect.left,
-                        top: rect.top - scale(self.dpi, 18),
+                        top: rect.top - scale(self.dpi, LABEL_HEIGHT),
                         right: rect.right,
                         bottom: rect.top,
                     },
@@ -2639,61 +2948,60 @@ mod ui {
             }
         }
 
+        /// The badge beside the in-use line: a lock, or a cloud, in outline.
         fn paint_badge(&self, hdc: HDC, rect: Rect, private: bool, text: &str) {
+            let p = |value: i32| scale(self.dpi, value);
             let color = if private { GREEN_INK } else { ONLINE_INK };
             let icon = Rect {
                 left: rect.left,
-                top: rect.top + scale(self.dpi, 4),
-                right: rect.left + scale(self.dpi, 14),
-                bottom: rect.top + scale(self.dpi, 18),
+                top: rect.top + p(4),
+                right: rect.left + p(14),
+                bottom: rect.top + p(18),
             };
             unsafe {
-                let pen = CreatePen(PS_SOLID, scale(self.dpi, 1).max(1), color);
+                let pen = CreatePen(PS_SOLID, p(1).max(1), color);
                 let old = SelectObject(hdc, HGDIOBJ(pen.0));
                 let empty = SelectObject(hdc, GetStockObject(NULL_BRUSH));
                 if private {
-                    // A lock: a body and a shackle.
+                    // A lock: a body and the top half of a shackle.
                     let _ = RoundRect(
                         hdc,
-                        icon.left + 2,
-                        icon.top + 6,
-                        icon.right - 2,
-                        icon.bottom - 1,
-                        2,
-                        2,
+                        icon.left + p(3),
+                        icon.top + p(6),
+                        icon.right - p(3),
+                        icon.bottom - p(1),
+                        p(2),
+                        p(2),
                     );
-                    let _ = MoveToEx(hdc, icon.left + 4, icon.top + 6, None);
-                    let _ = LineTo(hdc, icon.left + 4, icon.top + 3);
-                    let _ = LineTo(hdc, icon.right - 4, icon.top + 3);
-                    let _ = LineTo(hdc, icon.right - 4, icon.top + 6);
+                    let _ = Arc(
+                        hdc,
+                        icon.left + p(4),
+                        icon.top + p(1),
+                        icon.right - p(4),
+                        icon.top + p(9),
+                        icon.right - p(4),
+                        icon.top + p(5),
+                        icon.left + p(4),
+                        icon.top + p(5),
+                    );
                 } else {
-                    let brush = CreateSolidBrush(color);
-                    let solid = SelectObject(hdc, HGDIOBJ(brush.0));
-                    let _ = Ellipse(
-                        hdc,
-                        icon.left + 1,
-                        icon.top + 5,
-                        icon.left + 8,
-                        icon.top + 12,
-                    );
-                    let _ = Ellipse(
-                        hdc,
-                        icon.left + 5,
-                        icon.top + 2,
-                        icon.left + 12,
-                        icon.top + 9,
-                    );
+                    // A cloud, the same shape as the online entries.
                     let _ = RoundRect(
                         hdc,
-                        icon.left + 1,
-                        icon.top + 8,
-                        icon.right - 1,
-                        icon.bottom,
-                        4,
-                        4,
+                        icon.left + p(1),
+                        icon.top + p(8),
+                        icon.right - p(1),
+                        icon.bottom - p(1),
+                        p(4),
+                        p(4),
                     );
-                    SelectObject(hdc, solid);
-                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                    let _ = Ellipse(
+                        hdc,
+                        icon.left + p(4),
+                        icon.top + p(2),
+                        icon.left + p(12),
+                        icon.top + p(10),
+                    );
                 }
                 SelectObject(hdc, empty);
                 SelectObject(hdc, old);
@@ -2704,7 +3012,7 @@ mod ui {
                 self.fonts.small,
                 color,
                 Rect {
-                    left: rect.left + scale(self.dpi, 18),
+                    left: rect.left + p(18),
                     ..rect
                 },
                 text,
