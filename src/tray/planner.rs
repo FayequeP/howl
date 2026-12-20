@@ -8,6 +8,7 @@ use crate::{
     activity_log::{self, Answer, Entry, Typed},
     correction::CorrectionLine,
     reply_speech,
+    run_view::RunFacts,
     safety_controls::CONFIRM_TIMEOUT,
     shell::{self, Presenter, Preview, StepResult},
 };
@@ -2419,6 +2420,13 @@ pub struct Ended {
     /// masked as the activity log masks typed text. `None` when the result line is
     /// already short.
     pub pill: Option<String>,
+    /// The model's whole reply, uncut: the done summary or the question. The run
+    /// view shows it; it is masked there, where the typed text is known.
+    pub answer: Option<String>,
+    /// The request as remembered, masked, and the ending line masked, for the run
+    /// view. Filled where the task's typed text and notes are known.
+    pub request: String,
+    pub ending: String,
     /// The model asked the user something; the answer continues this task.
     pub asked: bool,
     /// Why a task stopped on its own, in full for the activity log, as the pill may cut
@@ -3366,6 +3374,12 @@ pub fn run(
             ended.pill = Some(after_replay(replayed, pill));
         }
     }
+    // What the app window's run view shows: the request as it is remembered, and
+    // the ending and the reply masked as the pill is, but never cut.
+    let mask = |text: &str| activity_log::mask_noted(&typed.hide(text), &planned.noted);
+    ended.request = activity_log::remembered_instruction(&planned.request, &planned.typed);
+    ended.ending = mask(&ended.result.message);
+    ended.answer = ended.answer.as_deref().map(mask);
     ended
 }
 
@@ -3537,6 +3551,8 @@ fn ended(
     // The pill shows an ending in full, where the result line is cut to 120
     // characters; masking comes later, where the typed text is known.
     let mut pill: Option<String> = None;
+    // The model's own reply, uncut, for the run view.
+    let mut answer: Option<String> = None;
     let needs_screen = !stopped && matches!(halt, Some(Halt::NeedsScreen(_)));
     let (outcome, message, asked, reply) = match (outcome, halt) {
         (_, Some(Halt::Blocked { name, .. })) => (
@@ -3599,6 +3615,7 @@ fn ended(
         }
         (Outcome::Done(summary), None) if unconfirmed.is_empty() => {
             pill = Some(format!("Done: {}", summary.trim()));
+            answer = Some(summary.trim().to_owned());
             (
                 StepOutcome::Completed(Verification::Verified),
                 format!("Done: {}", shell::brief(summary.trim(), SUMMARY_LIMIT)),
@@ -3612,6 +3629,7 @@ fn ended(
                 unconfirmed.join(" and "),
                 summary.trim()
             ));
+            answer = Some(summary.trim().to_owned());
             (
                 StepOutcome::Completed(Verification::Unknown),
                 format!(
@@ -3629,6 +3647,7 @@ fn ended(
         }
         (Outcome::Asked(question), None) => {
             pill = Some(format!("{} {TYPE_ANSWER}", question.trim()));
+            answer = Some(question.trim().to_owned());
             (
                 StepOutcome::Ambiguous,
                 format!(
@@ -3667,6 +3686,9 @@ fn ended(
             tour: None,
         },
         pill,
+        answer,
+        request: String::new(),
+        ending: String::new(),
         asked,
         note,
         reply,
@@ -5434,6 +5456,57 @@ mod tests {
         assert!(cut.ends_with('…'), "{cut}");
         assert_eq!(cut.chars().count(), 120, "{cut}");
         assert!(summary.starts_with(cut.trim_end_matches('…')), "{cut}");
+    }
+
+    /// The run view keeps the model's whole reply and the ending, both masked:
+    /// a typed value and a note word never show, and the reply is not cut.
+    #[test]
+    fn the_run_facts_keep_the_full_masked_reply() {
+        let mut rig = Rig::new();
+        let mut notes = Notes::default();
+        notes.set_about("I live at Wisteria Crescent");
+        let mut planned = task("type the secret");
+        planned.set_context(Context {
+            notes,
+            recent: Vec::new(),
+        });
+        let summary = format!(
+            "Typed SECRET-7731 at Wisteria Crescent and saved it. {}",
+            "The note is in Documents. ".repeat(6)
+        );
+        let reply = format!(r#"{{"done":"{summary}"}}"#);
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name is set"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"SECRET-7731"}"#,
+            ],
+            &[&reply],
+        ]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        let answer = ended.answer.expect("a done task has an answer");
+        assert!(
+            answer.chars().count() > SUMMARY_LIMIT,
+            "the whole reply, not the cut: {answer}"
+        );
+        assert!(!answer.contains("SECRET-7731"), "{answer}");
+        assert!(!answer.contains("Wisteria"), "{answer}");
+        assert!(answer.contains(activity_log::HIDDEN_TEXT), "{answer}");
+        assert!(answer.contains(activity_log::NOTE_TEXT), "{answer}");
+        // The ending is masked too, and keeps its framing.
+        let ending = ended.ending;
+        assert!(ending.starts_with("Done:"), "{ending}");
+        assert!(!ending.contains("SECRET-7731"), "{ending}");
+        assert!(!ending.contains("Wisteria"), "{ending}");
+        // The request is the remembered, masked form.
+        assert_eq!(
+            ended.request,
+            activity_log::remembered_instruction("type the secret", &planned.typed)
+        );
+        assert!(
+            !ended.request.contains("SECRET-7731"),
+            "{}",
+            ended.request
+        );
     }
 
     /// The pill's ending line hides the note's own words, and never blankets the
@@ -18442,6 +18515,8 @@ mod tray {
         note: Option<String>,
         /// See [`Ended::reply`].
         reply: Option<&'static str>,
+        /// See [`RunFacts`], for the app window's run view.
+        run: Option<RunFacts>,
         /// See [`Ended::pill`].
         pill: Option<String>,
         /// The "Which one?" question a no-model open asked, until it is answered.
@@ -18487,6 +18562,7 @@ mod tray {
             self.note = None;
             self.reply = None;
             self.pill = None;
+            self.run = None;
             let waiting = self.asked.take(
                 target.map_or(0, |target| target.hwnd),
                 answer,
@@ -18771,6 +18847,11 @@ mod tray {
             self.pill.take()
         }
 
+        /// The run view's facts for the last task (see [`RunFacts`]).
+        pub fn take_run(&mut self) -> Option<RunFacts> {
+            self.run.take()
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn plan(
             &mut self,
@@ -18908,6 +18989,11 @@ mod tray {
             self.note = ended.note;
             self.reply = ended.reply;
             self.pill = ended.pill;
+            self.run = Some(RunFacts {
+                request: ended.request,
+                ending: ended.ending,
+                reply: ended.answer,
+            });
             if !ended.asked
                 && let Some(task) = remembered(&task, &ended.result)
             {

@@ -34,6 +34,7 @@ use crate::{
     jobs::{self, JobEnd},
     live::{self, TargetWindow},
     planner::{self, Question},
+    run_view::RunFacts,
     push_to_talk::IdleVoice,
     reply_speech,
     reply_speech::Speaking,
@@ -143,6 +144,8 @@ pub(super) struct Finished {
     /// The ending line for the pill in full, where `detail` is cut short, already
     /// masked as the activity log masks typed text.
     pub pill: Option<String>,
+    /// The masked request, ending and whole reply, for the app window's run view.
+    pub run: Option<RunFacts>,
     pub clarification: Option<PendingClarification>,
     pub confirmation: Option<ConfirmationDetail>,
     pub bounds: Option<Bounds>,
@@ -170,6 +173,7 @@ impl Finished {
             outcome: None,
             detail: detail.into(),
             pill: None,
+            run: None,
             clarification: None,
             confirmation: None,
             bounds: None,
@@ -190,6 +194,7 @@ impl Finished {
             outcome: Some(result.outcome),
             detail: result.message,
             pill: None,
+            run: None,
             clarification: result.clarification,
             confirmation: result.confirmation,
             bounds: result.bounds,
@@ -213,6 +218,12 @@ impl Finished {
     /// Show `pill` in full on the pill instead of the cut-short detail.
     fn with_pill(mut self, pill: Option<String>) -> Self {
         self.pill = pill.or(self.pill);
+        self
+    }
+
+    /// Keep the masked request, ending and whole reply for the run view.
+    fn with_run(mut self, run: Option<RunFacts>) -> Self {
+        self.run = run.or(self.run);
         self
     }
 
@@ -719,6 +730,7 @@ fn work(
             Finished::from_task(target, result, question)
                 .with_speech(tasks.take_reply())
                 .with_pill(tasks.take_pill())
+                .with_run(tasks.take_run())
         };
         let finished = match request.job {
             Job::Background(typed) => {
