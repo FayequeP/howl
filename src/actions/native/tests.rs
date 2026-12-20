@@ -1267,7 +1267,8 @@ fn every_synthesized_event_carries_the_howl_tag() {
 fn a_failed_pattern_call_may_have_acted_and_a_failed_check_sent_nothing() {
     let timed_out = || Error::from_hresult(windows::Win32::Foundation::E_FAIL);
     assert_eq!(dispatch_failed(timed_out()), ActionError::Interrupted);
-    assert_eq!(action_error(timed_out()), ActionError::Unavailable);
+    // A failed check is not a route limit: no route would change it.
+    assert_eq!(action_error(timed_out()), ActionError::Refused);
 }
 
 /// The typing variants of ZIPL-223, run against the fixture's classic controls: a
