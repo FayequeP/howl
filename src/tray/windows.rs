@@ -4350,6 +4350,13 @@ pub(crate) fn try_native_state() -> std::sync::TryLockResult<std::sync::MutexGua
     native_state().try_lock()
 }
 
+/// Holds the guard a tray-window test holds, for a test elsewhere in the tray that
+/// must prove the drag probe waits for it.
+#[cfg(test)]
+pub(crate) fn app_guard() -> std::sync::MutexGuard<'static, ()> {
+    tests::stop_test()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4365,7 +4372,7 @@ mod tests {
 
     /// Keeps the tests that own the tray's process-global state - its window class,
     /// the Esc-twice hook's stop window, the hooks' watch and the controls - apart.
-    fn stop_test() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn stop_test() -> std::sync::MutexGuard<'static, ()> {
         native_state()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -4979,9 +4986,12 @@ $form.Controls.Add($edit)
             assert_eq!(after_command.0 >> 16, DC_HASDEFID as isize);
             assert_eq!(after_wizard.0 & 0xffff, WIZ_NEXT as isize);
             assert_eq!(after_wizard.0 >> 16, DC_HASDEFID as isize);
-            Ok(())
         }
+        fixture.close()
     }
+
+    /// The prefix of the class each default-button run registers for itself.
+    const DEFAULT_BUTTONS_CLASS: &str = "HowlPCDefaultButtonsTest";
 
     /// One run's own window class and windows, named for the run so it never collides
     /// with the tray's class or with another run, and destroyed and unregistered
@@ -4990,13 +5000,14 @@ $form.Controls.Add($edit)
         instance: HINSTANCE,
         name: Vec<u16>,
         windows: Vec<HWND>,
+        released: bool,
     }
 
     impl Fixture {
         fn open() -> Result<Self> {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let name: Vec<u16> = format!(
-                "HowlPCDefaultButtonsTest{}\0",
+                "{DEFAULT_BUTTONS_CLASS}{}\0",
                 NEXT.fetch_add(1, Ordering::Relaxed)
             )
             .encode_utf16()
@@ -5014,8 +5025,38 @@ $form.Controls.Add($edit)
                     instance,
                     name,
                     windows: Vec::new(),
+                    released: false,
                 })
             }
+        }
+
+        /// Releases the class and every window still owned, attempting all of them and
+        /// reporting the first failure. What a failed attempt left is retried on drop.
+        fn close(mut self) -> Result<()> {
+            match self.release() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+
+        fn release(&mut self) -> Option<Error> {
+            if self.released {
+                return None;
+            }
+            let mut first = None;
+            let mut left = Vec::new();
+            for window in self.windows.drain(..).rev() {
+                if let Err(error) = unsafe { DestroyWindow(window) } {
+                    first = first.or(Some(error));
+                    left.push(window);
+                }
+            }
+            self.windows = left;
+            match unsafe { UnregisterClassW(PCWSTR(self.name.as_ptr()), Some(self.instance)) } {
+                Ok(()) => self.released = true,
+                Err(error) => first = first.or(Some(error)),
+            }
+            first
         }
 
         unsafe fn window(&mut self, title: PCWSTR, width: i32, height: i32) -> Result<HWND> {
@@ -5042,12 +5083,7 @@ $form.Controls.Add($edit)
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            unsafe {
-                for window in self.windows.drain(..).rev() {
-                    let _ = DestroyWindow(window);
-                }
-                let _ = UnregisterClassW(PCWSTR(self.name.as_ptr()), Some(self.instance));
-            }
+            let _ = self.release();
         }
     }
 
@@ -5060,7 +5096,7 @@ $form.Controls.Add($edit)
     /// tray itself holds while any test that starts it runs.
     struct TrayWindow {
         instance: HINSTANCE,
-        window: HWND,
+        window: Option<HWND>,
     }
 
     impl TrayWindow {
@@ -5074,7 +5110,7 @@ $form.Controls.Add($edit)
                     ..Default::default()
                 };
                 assert_ne!(RegisterClassW(&class), 0);
-                let window = CreateWindowExW(
+                let created = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     CLASS,
                     w!("Howl"),
@@ -5087,16 +5123,43 @@ $form.Controls.Add($edit)
                     None,
                     Some(instance),
                     None,
-                )?;
-                Ok(Self { instance, window })
+                );
+                match created {
+                    Ok(window) => Ok(Self {
+                        instance,
+                        window: Some(window),
+                    }),
+                    Err(error) => {
+                        // The class was this open's, and no window holds it now.
+                        let _ = UnregisterClassW(CLASS, Some(instance));
+                        Err(error)
+                    }
+                }
             }
+        }
+
+        /// Destroys the window and unregisters the class, attempting both and
+        /// reporting the first failure. What a failed attempt left is retried on drop.
+        fn close(mut self) -> Result<()> {
+            let Some(window) = self.window else {
+                return Ok(());
+            };
+            let destroyed = unsafe { DestroyWindow(window) };
+            if destroyed.is_ok() {
+                self.window = None;
+            }
+            let unregistered = unsafe { UnregisterClassW(CLASS, Some(self.instance)) };
+            destroyed.and(unregistered)
         }
     }
 
     impl Drop for TrayWindow {
         fn drop(&mut self) {
+            let Some(window) = self.window.take() else {
+                return;
+            };
             unsafe {
-                let _ = DestroyWindow(self.window);
+                let _ = DestroyWindow(window);
                 let _ = UnregisterClassW(CLASS, Some(self.instance));
             }
         }
@@ -5105,8 +5168,101 @@ $form.Controls.Add($edit)
     #[test]
     fn command_and_wizard_keep_their_default_buttons_alongside_another_window() -> Result<()> {
         let _stop = stop_test();
-        let _other = TrayWindow::open()?;
-        default_buttons()
+        let other = TrayWindow::open()?;
+        default_buttons()?;
+        other.close()
+    }
+
+    /// A tray window that fails to open gives its class back, so the next owner can
+    /// register it and start.
+    #[test]
+    fn tray_fixture_creation_failure_releases_its_class() -> Result<()> {
+        unsafe extern "system" fn veto(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code == HCBT_CREATEWND as i32 {
+                return LRESULT(1);
+            }
+            unsafe { CallNextHookEx(None, code, w, l) }
+        }
+        let _stop = stop_test();
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let registered =
+                || GetClassInfoW(Some(instance), CLASS, &mut WNDCLASSW::default()).is_ok();
+            // A normal open and close leaves nothing behind.
+            drop(TrayWindow::open()?);
+            assert!(!registered());
+            let thread = ::windows::Win32::System::Threading::GetCurrentThreadId();
+            let hook = SetWindowsHookExW(WH_CBT, Some(veto), None, thread)?;
+            let failed = TrayWindow::open();
+            UnhookWindowsHookEx(hook)?;
+            assert!(failed.is_err(), "the veto rejects the window");
+            // Under the same guard, a real tray can start now.
+            let app = App::new(LaunchOptions {
+                open_setup: false,
+                setup_step: None,
+            });
+            if app.is_err() {
+                let _ = UnregisterClassW(CLASS, Some(instance));
+            }
+            drop(app?);
+        }
+        Ok(())
+    }
+
+    /// A window that cannot be destroyed is a failed cleanup, not a silent success:
+    /// each fixture reports it, and its drop releases what the first attempt could not.
+    #[test]
+    fn failed_fixture_cleanup_is_reported() -> Result<()> {
+        static VETOED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn veto(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code == HCBT_DESTROYWND as i32 {
+                // Only the fixtures' own windows: their buttons and IME windows go too.
+                let mut class = [0u16; 64];
+                let length =
+                    unsafe { GetClassNameW(HWND(w.0 as *mut _), &mut class) }.max(0) as usize;
+                let class = String::from_utf16_lossy(&class[..length]);
+                let tray = unsafe { CLASS.to_string() }.unwrap_or_default();
+                let ours = class.starts_with(DEFAULT_BUTTONS_CLASS) || class == tray;
+                let mut vetoed = VETOED.lock().unwrap_or_else(PoisonError::into_inner);
+                if ours && !vetoed.contains(&w.0) {
+                    vetoed.push(w.0);
+                    return LRESULT(1);
+                }
+            }
+            unsafe { CallNextHookEx(None, code, w, l) }
+        }
+        let _stop = stop_test();
+        unsafe {
+            let thread = ::windows::Win32::System::Threading::GetCurrentThreadId();
+            let hook = SetWindowsHookExW(WH_CBT, Some(veto), None, thread)?;
+            let buttons = default_buttons();
+            let tray = TrayWindow::open().and_then(TrayWindow::close);
+            UnhookWindowsHookEx(hook)?;
+            assert_eq!(
+                VETOED.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                3,
+                "each of the three windows was refused once"
+            );
+            assert!(
+                buttons.is_err(),
+                "the command box's cleanup failure must reach the test"
+            );
+            assert!(
+                tray.is_err(),
+                "the tray window's cleanup failure must reach the test"
+            );
+            // Nothing was left registered, so the next owner can take the class.
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                lpszClassName: CLASS,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            UnregisterClassW(CLASS, Some(instance))?;
+        }
+        Ok(())
     }
 
     #[test]
