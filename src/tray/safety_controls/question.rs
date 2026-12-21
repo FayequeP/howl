@@ -206,10 +206,22 @@ pub enum Key {
 /// The dialog's answer state. No is focused at the start; Enter and Esc always mean
 /// No, even when Yes has the focus; Space presses the focused button; the countdown
 /// running out or a Stop cancels it as No. The first answer stands.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dialog {
     focused: Button,
     answer: Option<bool>,
+    /// Whether the action can be shown in full before it is approved.
+    reviewable: bool,
+}
+
+impl Default for Dialog {
+    fn default() -> Self {
+        Self {
+            focused: Button::No,
+            answer: None,
+            reviewable: true,
+        }
+    }
 }
 
 impl Dialog {
@@ -248,6 +260,20 @@ impl Dialog {
         self.decide(false)
     }
 
+    /// A dialog whose action cannot be shown in full: no key, click or other input
+    /// approves it, so it fails closed instead of asking for blind consent.
+    pub fn unreviewable() -> Self {
+        Self {
+            reviewable: false,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the action can be shown in full before it is approved.
+    pub fn reviewable(&self) -> bool {
+        self.reviewable
+    }
+
     /// Moves the focus to one button: the window keeps it on the button that really
     /// has the OS focus, so the painted ring and the answer agree.
     pub fn focus(&mut self, button: Button) {
@@ -256,61 +282,35 @@ impl Dialog {
 
     fn decide(&mut self, yes: bool) -> Option<bool> {
         if self.answer.is_none() {
-            self.answer = Some(yes);
+            self.answer = Some(yes && self.reviewable);
         }
         self.answer
     }
 }
 
-/// The action as the dialog can show it: hard-wrapped at `columns` so no word runs
-/// off the edge, and when it needs more than `lines`, the middle is left out so the
-/// start and the end - what tells two actions apart - both stay readable.
-pub fn fit_action(action: &str, columns: usize, lines: usize) -> String {
-    let columns = columns.max(8);
-    let lines = lines.max(2);
-    let mut wrapped: Vec<String> = Vec::new();
+/// The action hard-wrapped at `columns` characters, keeping every character: a
+/// long word breaks at the edge, and runs of spaces stay as they are, so the lines
+/// read back as the exact action.
+pub fn wrap_action(action: &str, columns: usize) -> Vec<String> {
+    let columns = columns.max(1);
+    let mut lines = Vec::new();
     let mut line = String::new();
-    for word in action.split_whitespace() {
-        let mut rest = word;
-        loop {
-            let room = columns.saturating_sub(line.chars().count() + usize::from(!line.is_empty()));
-            if rest.chars().count() <= room {
-                if !line.is_empty() {
-                    line.push(' ');
-                }
-                line.push_str(rest);
-                break;
-            }
-            if !line.is_empty() {
-                wrapped.push(std::mem::take(&mut line));
-                continue;
-            }
-            let head: String = rest.chars().take(columns).collect();
-            let taken = head.len();
-            wrapped.push(head);
-            rest = &rest[taken..];
-            if rest.is_empty() {
-                break;
-            }
+    let mut count = 0;
+    for ch in action.chars() {
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut line));
+            count = 0;
+            continue;
         }
+        if count == columns {
+            lines.push(std::mem::take(&mut line));
+            count = 0;
+        }
+        line.push(ch);
+        count += 1;
     }
-    if !line.is_empty() {
-        wrapped.push(line);
-    }
-    if wrapped.len() <= lines {
-        return wrapped.join("\n");
-    }
-    let mut kept: Vec<String> = wrapped[..lines - 1].to_vec();
-    let tail: String = action
-        .chars()
-        .rev()
-        .take(columns.saturating_sub(2))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    kept.push(format!("… {tail}"));
-    kept.join("\n")
+    lines.push(line);
+    lines
 }
 
 /// Whether a question that started at `started` with `limit` to answer is out of
@@ -510,28 +510,61 @@ mod tests {
     }
 
     #[test]
-    fn a_long_action_keeps_the_end_that_tells_two_apart() {
-        let prefix = format!("Delete {}", "annual report ".repeat(48));
-        let draft = fit_action(&format!("{prefix}Draft"), 60, 6);
-        let final_ = fit_action(&format!("{prefix}Final"), 60, 6);
-        assert_ne!(draft, final_, "two targets are distinguishable");
-        assert!(draft.contains("Draft"), "{draft}");
-        assert!(final_.contains("Final"), "{final_}");
-        for line in draft.lines() {
+    fn distinct_spaces_in_delete_targets_do_not_collapse() {
+        let long = "annual report ".repeat(48);
+        let one = wrap_action(&format!("Delete {long}a b"), 20);
+        let two = wrap_action(&format!("Delete {long}a  b"), 20);
+        assert_ne!(one, two, "one space and two are different actions");
+        assert_eq!(
+            two.join(""),
+            format!("Delete {long}a  b"),
+            "every character is kept"
+        );
+        assert_eq!(one.join(""), format!("Delete {long}a b"));
+    }
+
+    #[test]
+    fn every_wrapped_line_fits_and_reads_back_whole() {
+        let action = format!("Delete {} Draft.pdf", "annual report ".repeat(48));
+        let lines = wrap_action(&action, 60);
+        assert_eq!(lines.join(""), action, "nothing is dropped");
+        for line in &lines {
             assert!(line.chars().count() <= 60, "{line:?}");
         }
-        assert_eq!(draft.lines().count(), 6, "{draft}");
-        assert_eq!(
-            fit_action("Click \"Send\" (button) in \"Inbox - Mail\"", 60, 6),
-            "Click \"Send\" (button) in \"Inbox - Mail\"",
-            "a short action is kept whole"
-        );
         let unbroken = "x".repeat(500);
-        let shown = fit_action(&unbroken, 40, 3);
-        assert_eq!(shown.lines().count(), 3, "{shown}");
-        for line in shown.lines() {
-            assert!(line.chars().count() <= 40, "{line:?}");
-        }
+        let lines = wrap_action(&unbroken, 40);
+        assert_eq!(lines.join(""), unbroken);
+        assert!(lines.iter().all(|line| line.chars().count() <= 40));
+        assert_eq!(
+            wrap_action("Click \"Send\" (button) in \"Inbox - Mail\"", 60),
+            ["Click \"Send\" (button) in \"Inbox - Mail\""],
+            "a short action is one line"
+        );
+    }
+
+    #[test]
+    fn an_unreviewable_dialog_never_approves() {
+        let mut dialog = Dialog::unreviewable();
+        assert!(!dialog.reviewable());
+        assert_eq!(
+            dialog.click(Button::Yes),
+            Some(false),
+            "a click on Yes is No"
+        );
+        assert_eq!(dialog.key(Key::Space), Some(false), "Space is No too");
+        assert_eq!(dialog.answer(), Some(false), "the first answer stands");
+        let mut dialog = Dialog::unreviewable();
+        assert_eq!(dialog.key(Key::Enter), Some(false));
+        assert_eq!(dialog.key(Key::Escape), Some(false));
+        assert!(
+            Dialog::default().reviewable(),
+            "a normal dialog is reviewable"
+        );
+        assert_eq!(
+            Dialog::default().click(Button::Yes),
+            Some(true),
+            "and a click on Yes approves"
+        );
     }
 
     #[test]

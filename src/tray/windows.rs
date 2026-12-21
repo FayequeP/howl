@@ -3853,7 +3853,10 @@ unsafe fn confirm(
     }
 }
 
-fn confirmation_question(window_title: &str, prompt: &ConfirmationDetail) -> Option<Shown> {
+pub(crate) fn confirmation_question(
+    window_title: &str,
+    prompt: &ConfirmationDetail,
+) -> Option<Shown> {
     let target = &prompt.target;
     let kind = Kind::of_product(prompt.impact);
     if let Some(approval) = &prompt.gesture {

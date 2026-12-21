@@ -9,7 +9,7 @@
 
 use super::{
     StopCheck, confirm_caption,
-    question::{Button, Dialog, Key, Metrics, Question, expired, fit_action},
+    question::{Button, Dialog, Key, Metrics, Question, expired, wrap_action},
     question_help, seconds_left,
 };
 use std::{
@@ -89,6 +89,10 @@ const PRESSED_LIGHT: u32 = 0xe8e4df;
 
 /// The line under the risk: the same words for every question.
 const RISK_TAIL: &str = "Howl will not do it unless you say so.";
+
+/// What the action box says when the whole action cannot be shown: the question
+/// then offers no consent at all.
+const REFUSED: &str = "This action is too long to show in full, so Howl will not run it.";
 
 /// An `0xRRGGBB` colour as GDI's `0x00BBGGRR`.
 fn color(rgb: u32) -> u32 {
@@ -182,19 +186,52 @@ struct Layout {
     no: RECT,
     yes: RECT,
     height: i32,
+    /// Whether the whole action fits on screen before it is approved.
+    reviewable: bool,
+    /// The work area's height, which the dialog never grows past.
+    room: i32,
 }
 
 impl Layout {
+    /// The layout for the whole action when it fits, and for the refusal when it
+    /// cannot be shown in full.
     fn measure(
         metrics: &Metrics,
         fonts: &Fonts,
         question: &Question,
         limit: Option<Duration>,
         activates: bool,
+        action: &[String],
+        dc: HDC,
+    ) -> Self {
+        let mut layout = Self::build(metrics, fonts, question, limit, activates, action, dc);
+        if layout.height == layout.room {
+            layout = Self::build(
+                metrics,
+                fonts,
+                question,
+                limit,
+                activates,
+                &[REFUSED.to_owned()],
+                dc,
+            );
+            layout.reviewable = false;
+        }
+        layout
+    }
+
+    fn build(
+        metrics: &Metrics,
+        fonts: &Fonts,
+        question: &Question,
+        limit: Option<Duration>,
+        activates: bool,
+        action: &[String],
         dc: HDC,
     ) -> Self {
         unsafe {
             let mut layout = Self {
+                reviewable: true,
                 caption: RECT {
                     right: metrics.width,
                     bottom: metrics.caption,
@@ -228,10 +265,8 @@ impl Layout {
                 bottom: y + title_height,
             };
             y += title_height + metrics.gap;
-            if let Some(action) = &question.action {
-                let shown = shown_action(dc, fonts, metrics, action);
-                let height = measure(dc, fonts.mono, metrics.action_width(), &shown)
-                    .clamp(metrics.mono_line, 6 * metrics.mono_line);
+            if question.action.is_some() {
+                let height = action.len().max(1) as i32 * metrics.mono_line;
                 layout.action = RECT {
                     left: metrics.pad,
                     top: y,
@@ -287,14 +322,9 @@ impl Layout {
                 bottom: y + height,
             };
             y += height + metrics.pad;
-            let mut work = RECT::default();
-            let _ = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some((&mut work as *mut RECT).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-            let room = (work.bottom - work.top).max(metrics.buttons_height() + metrics.caption);
+            let room = work_area().bottom - work_area().top;
+            let room = room.max(metrics.buttons_height() + metrics.caption);
+            layout.room = room;
             let height = (y + metrics.buttons_height()).min(room);
             layout.buttons = RECT {
                 top: height - metrics.buttons_height(),
@@ -589,12 +619,24 @@ pub unsafe fn open(
         let metrics = Metrics::at_dpi(dpi as u32);
         let fonts = Fonts::create(&metrics);
         let screen = GetDC(None);
-        let layout = Layout::measure(&metrics, &fonts, question, limit, activates, screen);
+        let columns = action_columns(screen, &fonts, &metrics);
+        let action: Vec<String> = question
+            .action
+            .as_deref()
+            .map(|action| wrap_action(action, columns))
+            .unwrap_or_default();
+        let layout = Layout::measure(
+            &metrics, &fonts, question, limit, activates, &action, screen,
+        );
         ReleaseDC(None, screen);
         let mut state = Box::new(State {
             question: question.clone(),
             metrics,
-            dialog: Dialog::default(),
+            dialog: if layout.reviewable {
+                Dialog::default()
+            } else {
+                Dialog::unreviewable()
+            },
             started: Instant::now(),
             limit,
             left: limit.map_or(0, |limit| seconds_left(Duration::ZERO, limit)),
@@ -630,19 +672,20 @@ pub unsafe fn open(
         let buttons = (|| {
             state.no_button = button(window, instance, layout.no, question.kind.no(), NO_ID)?;
             state.yes_button = button(window, instance, layout.yes, question.kind.yes(), YES_ID)?;
+            if !state.dialog.reviewable() {
+                let _ = EnableWindow(state.yes_button, false);
+            }
             if !activates {
                 state.close_button = button(window, instance, layout.close, "Close", CANCEL_ID)?;
             }
             let help = help(&state.question, limit, activates);
-            let screen = GetDC(None);
-            let action = state
-                .question
-                .action
-                .as_deref()
-                .map(|action| shown_action(screen, &state.fonts, &metrics, action));
-            ReleaseDC(None, screen);
+            let action = if layout.reviewable {
+                action.join("\r\n")
+            } else {
+                REFUSED.to_owned()
+            };
             for (id, rect, value) in [
-                (ACTION_ID, layout.action_text, action),
+                (ACTION_ID, layout.action_text, Some(action)),
                 (REASON_ID, layout.reason, state.question.reason.clone()),
                 (RISK_ID, layout.risk, Some(RISK_TAIL.to_owned())),
                 (NOTE_ID, layout.note, state.question.note.clone()),
@@ -1087,11 +1130,12 @@ unsafe fn paint_window(window: HWND, dc: HDC) {
     }
 }
 
-/// The action as it is shown: wrapped to the mono box's columns, its end kept.
-fn shown_action(dc: HDC, fonts: &Fonts, metrics: &Metrics, action: &str) -> String {
-    let sample = unsafe { text_extent(dc, fonts.mono, "0000000000") }.max(1) as usize / 10;
-    let columns = (metrics.action_width().max(1) as usize / sample.max(1)).max(8);
-    fit_action(action, columns, 6)
+/// How many characters of the mono font fit in the action box, rounded down so a
+/// hard-wrapped line never wraps again inside the control.
+fn action_columns(dc: HDC, fonts: &Fonts, metrics: &Metrics) -> usize {
+    let sample = unsafe { text_extent(dc, fonts.mono, "0000000000") }.max(1) as usize;
+    let widest = sample.div_ceil(10);
+    (metrics.action_width().max(1) as usize / widest.max(1)).max(8)
 }
 
 /// How wide `value` is drawn in `font`.
@@ -1106,6 +1150,20 @@ unsafe fn text_extent(dc: HDC, font: HFONT, value: &str) -> i32 {
         SelectObject(dc, old);
         size.cx
     }
+}
+
+/// The work area of the primary screen.
+fn work_area() -> RECT {
+    let mut work = RECT::default();
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    work
 }
 
 unsafe fn measure(dc: HDC, font: HFONT, width: i32, value: &str) -> i32 {
@@ -1835,6 +1893,160 @@ mod tests {
                     "the No button keeps its name: {names:?}"
                 );
             }
+        }
+    }
+
+    /// Opens `asked` for real: the native action text must be the whole action, every
+    /// line must be inside its control, and a Yes click must approve. Returns the
+    /// native text and whether it did.
+    fn review(asked: &Question) -> (String, bool) {
+        unsafe {
+            let asking = open(None, asked, Some(CONFIRM_TIMEOUT), &quiet(), true, true)
+                .expect("the question opens");
+            assert!(
+                asking.state.dialog.reviewable(),
+                "the whole action fits: {:?}",
+                asked.action
+            );
+            let control = GetDlgItem(Some(asking.window()), ACTION_ID).expect("the action control");
+            let mut text = vec![0u16; 64 * 1024];
+            let length = GetWindowTextW(control, &mut text);
+            let native = String::from_utf16_lossy(&text[..length as usize]);
+            let expected = asked.action.clone().expect("an action");
+            assert_eq!(
+                native.replace("\r\n", ""),
+                expected,
+                "the native text is the whole action"
+            );
+            let mut rect = RECT::default();
+            GetClientRect(control, &mut rect).expect("the action control's size");
+            let dc = GetDC(None);
+            let measured = measure(
+                dc,
+                asking.state.fonts.mono,
+                asking.state.metrics.action_width(),
+                &native,
+            );
+            ReleaseDC(None, dc);
+            assert!(
+                rect.bottom >= measured,
+                "every line is inside the control: {} of {measured}",
+                rect.bottom
+            );
+            let _ = PostMessageW(
+                Some(asking.window()),
+                WM_COMMAND,
+                WPARAM(YES_ID as usize),
+                LPARAM(0),
+            );
+            asking.pump();
+            (native, asking.answer() == Some(true))
+        }
+    }
+
+    #[test]
+    fn deletion_targets_differing_in_the_middle_are_reviewable() {
+        use crate::{
+            activity_log::Typed, shell::ConfirmationDetail, skills_confirm::SavedStepQuestion,
+        };
+        use howlpc::{
+            actions::contract::Operation,
+            safety::contract::Impact,
+            skills::{replay::Confirmation, task::Description},
+            uia::contract::Role,
+        };
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let target = |mark: &str| {
+            format!(
+                "{} {mark} {}",
+                "quarterly report ".repeat(30),
+                "for the archive ".repeat(20)
+            )
+        };
+        let replay = |mark: &str| {
+            SavedStepQuestion {
+                task: "weekly invoices".into(),
+                request: Confirmation {
+                    step: 0,
+                    description: Description::default().words(format!("Delete {}", target(mark))),
+                    impact: Impact::Delete,
+                    value: None,
+                },
+                typed: Typed::default(),
+                reply: std::sync::mpsc::channel().0,
+            }
+            .dialog()
+        };
+        let foreground = |mark: &str| {
+            crate::windows::confirmation_question(
+                "Inbox - Mail",
+                &ConfirmationDetail {
+                    earlier: Default::default(),
+                    impact: Impact::Delete,
+                    target: target(mark),
+                    role: Role::Button,
+                    operation: Operation::Invoke,
+                    clause: String::new(),
+                    remaining: String::new(),
+                    clarification: None,
+                    gesture: None,
+                    typed: Typed::default(),
+                },
+            )
+            .expect("the foreground question")
+        };
+        let check = |path: &str, left: &str, right: &str, build: &dyn Fn(&str) -> Question| {
+            let (left_text, left_ok) = review(&build(left));
+            let (right_text, right_ok) = review(&build(right));
+            assert_ne!(left_text, right_text, "{path}: {left} vs {right}");
+            assert!(
+                left_ok && right_ok,
+                "{path}: both are reviewable and take a Yes"
+            );
+        };
+        for (left, right) in [
+            ("staging", "production"),
+            ("LEGAL HOLD", "OLD EXPORT"),
+            ("a b", "a  b"),
+        ] {
+            check("replay", left, right, &replay);
+            check("foreground", left, right, &foreground);
+        }
+    }
+
+    #[test]
+    fn an_unreviewable_action_cannot_be_approved() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let asked = Question::of(Kind::Delete).action("x".repeat(200_000));
+        unsafe {
+            let asking = open(None, &asked, Some(CONFIRM_TIMEOUT), &quiet(), true, true)
+                .expect("the question opens");
+            assert!(
+                !asking.state.dialog.reviewable(),
+                "it cannot be shown in full"
+            );
+            let control = GetDlgItem(Some(asking.window()), ACTION_ID).expect("the action control");
+            let mut text = [0u16; 256];
+            let length = GetWindowTextW(control, &mut text);
+            assert_eq!(
+                String::from_utf16_lossy(&text[..length as usize]),
+                REFUSED,
+                "it says why"
+            );
+            assert!(
+                !IsWindowEnabled(asking.state.yes_button).as_bool(),
+                "Yes is not offered"
+            );
+            let _ = PostMessageW(
+                Some(asking.window()),
+                WM_COMMAND,
+                WPARAM(YES_ID as usize),
+                LPARAM(0),
+            );
+            asking.pump();
+            assert_eq!(asking.answer(), Some(false), "nothing approves it");
+            assert!(!asking.is_open());
         }
     }
 
