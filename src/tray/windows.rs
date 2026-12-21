@@ -10,6 +10,7 @@ use crate::{
     listen::{HandsFree, Heard},
     live::{self, TargetWindow},
     live_session::{self, Live, Questions, Session},
+    log_view::{self, Command as SectionCommand},
     models_window, notes_window,
     open_mic::{self, OpenMic, ReplyMute},
     planner,
@@ -3003,6 +3004,12 @@ impl App {
                 id if id >= saved::MENU_FIRST => self.saved_task(id),
                 _ => {}
             }
+            if matches!(
+                id,
+                PREVIEW_FIRST | DRIVE_MODE | OPEN_MIC | SPEAK_REPLIES | LIVE
+            ) {
+                self.app_refresh();
+            }
         }
     }
 
@@ -3032,7 +3039,8 @@ impl App {
             Some(window) => window,
             None => {
                 let dpi = unsafe { GetDpiForSystem() } as i32;
-                let made = AppWindow::create(self.app_events.clone(), dpi);
+                let log = self.controls.log.path().map(std::path::Path::to_path_buf);
+                let made = AppWindow::create(self.app_events.clone(), dpi, log);
                 self.app_window = made;
                 match made {
                     Some(window) => window,
@@ -3059,7 +3067,29 @@ impl App {
                 AppEvent::Run(text) => self.run_from_app(&text),
                 AppEvent::Talk => self.start_voice(HoldMode::Button),
                 AppEvent::Recapture(previous) => self.recapture_target(previous),
+                AppEvent::Command(command) => {
+                    let id = Self::section_command_id(command);
+                    unsafe { self.control_event(id, 0) };
+                    // The sections show what the command changed.
+                    if let Some(window) = self.app_window {
+                        window.set_options(self.app_options());
+                    }
+                }
             }
+        }
+    }
+
+    /// The tray menu item a section command is: the section runs the same code.
+    fn section_command_id(command: SectionCommand) -> usize {
+        match command {
+            SectionCommand::PreviewFirst => PREVIEW_FIRST,
+            SectionCommand::DriveMode => DRIVE_MODE,
+            SectionCommand::HandsFreeMic => OPEN_MIC,
+            SectionCommand::SpeakReplies => SPEAK_REPLIES,
+            SectionCommand::Live => LIVE,
+            SectionCommand::ClearLog => CLEAR_LOG,
+            SectionCommand::OpenLog => ACTIVITY_LOG,
+            SectionCommand::Notes => NOTES,
         }
     }
 
@@ -3107,6 +3137,18 @@ impl App {
     fn app_refresh(&self) {
         if let Some(window) = self.app_window {
             window.set_status(self.app_status());
+            window.set_options(self.app_options());
+        }
+    }
+
+    /// The Settings switches' states, from the same fields the tray menu reads.
+    fn app_options(&self) -> log_view::Options {
+        log_view::Options {
+            preview_first: self.preview_first,
+            drive_mode: self.drive_mode,
+            hands_free: self.mic.enabled(),
+            speak_replies: self.speech.enabled(),
+            live: self.live.is_on(),
         }
     }
 
@@ -5737,6 +5779,103 @@ $form.Controls.Add($edit)
         assert!(!is_speaking(1), "SPRS_DONE: the reply has finished");
         assert!(is_speaking(2), "SPRS_IS_SPEAKING");
         assert!(is_speaking(3), "speaking while the last words finish");
+    }
+
+    #[test]
+    fn a_section_command_is_the_tray_menus_own_id() {
+        use crate::log_view::Command;
+        let table = [
+            (Command::PreviewFirst, PREVIEW_FIRST),
+            (Command::DriveMode, DRIVE_MODE),
+            (Command::HandsFreeMic, OPEN_MIC),
+            (Command::SpeakReplies, SPEAK_REPLIES),
+            (Command::Live, LIVE),
+            (Command::ClearLog, CLEAR_LOG),
+            (Command::OpenLog, ACTIVITY_LOG),
+            (Command::Notes, NOTES),
+        ];
+        for (command, id) in table {
+            assert_eq!(App::section_command_id(command), id, "{command:?}");
+        }
+        // No two section commands run the same menu item.
+        let ids: std::collections::HashSet<_> = table.iter().map(|(_, id)| *id).collect();
+        assert_eq!(ids.len(), table.len());
+    }
+
+    /// A click in the middle of `rect`, as the mouse sends it.
+    fn press(window: HWND, rect: crate::models_picker::Rect) {
+        let x = (rect.left + rect.right) / 2;
+        let y = (rect.top + rect.bottom) / 2;
+        let packed = ((y as isize) << 16) | (x as isize & 0xffff);
+        unsafe {
+            SendMessageW(
+                window,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed)),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_settings_toggle_matches_the_tray_menu_both_ways() {
+        use crate::log_view::{Row, Toggle};
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(window.hwnd(), &mut client) };
+        let home = crate::app_window::layout(
+            client.right,
+            client.bottom,
+            96,
+            crate::app_window::Section::Home,
+        );
+        press(window.hwnd(), home.nav[3].1);
+        for toggle in Toggle::ALL {
+            let before = app.app_options().get(toggle);
+            // The section's own click flips it, through the menu's setter.
+            let page = crate::app_window::layout(
+                client.right,
+                client.bottom,
+                96,
+                crate::app_window::Section::Settings,
+            )
+            .content;
+            let rows = crate::log_view::settings_layout(page, 96, Default::default());
+            let row = rows
+                .rows
+                .iter()
+                .find(|row| row.row == Row::Toggle(toggle))
+                .expect("its row");
+            press(window.hwnd(), row.rect);
+            app.drain_app_events();
+            assert_eq!(
+                app.app_options().get(toggle),
+                !before,
+                "{toggle:?} changed in the tray"
+            );
+            assert_eq!(
+                window.options().expect("the switches").get(toggle),
+                !before,
+                "{toggle:?} is shown changed"
+            );
+            // And the menu's own id flips it back, as using the menu does.
+            unsafe { app.control_event(App::section_command_id(toggle.command()), 0) };
+            assert_eq!(
+                app.app_options().get(toggle),
+                before,
+                "{toggle:?} back from the menu"
+            );
+            assert_eq!(
+                window.options().expect("the switches").get(toggle),
+                before,
+                "{toggle:?} is shown back"
+            );
+        }
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
     }
 
     #[test]
