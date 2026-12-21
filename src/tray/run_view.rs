@@ -94,9 +94,10 @@ fn state_of(entry: &Entry) -> StepState {
     }
     match entry.result.as_str() {
         "waiting for your approval" => StepState::Waiting,
-        "will run" | "done" | "sent, no change confirmed" | "shown, nothing was run" => {
-            StepState::Done
-        }
+        // The user's yes: the step it was asked about runs next and logs its
+        // own result, so the answer is only a note beside it.
+        "will run" => StepState::Note,
+        "done" | "sent, no change confirmed" | "shown, nothing was run" => StepState::Done,
         "canceled, nothing was run"
         | "skipped by you in preview, nothing was run"
         | "stopped before acting" => StepState::Skipped,
@@ -316,13 +317,16 @@ impl RunLog {
             Some(rest) => rest.split_once(": ").map_or(text, |(_, action)| action),
             None => text,
         };
-        // The same step shown again - before and after an approval - stays one row.
-        if let Some(last) = run.steps.last_mut()
-            && last.state == StepState::Running
-        {
-            last.action = action.to_owned();
-        } else {
-            run.steps.push(Step::new(action, StepState::Running));
+        let action = &kept_preview(action);
+        // The same step shown again - before and after an approval or a Go - stays
+        // one row, even with notes in between.
+        let step = run
+            .steps
+            .iter()
+            .rposition(|step| step.state != StepState::Note);
+        match step.map(|index| &mut run.steps[index]) {
+            Some(last) if last.state == StepState::Running => last.action = action.to_owned(),
+            _ => run.steps.push(Step::new(action, StepState::Running)),
         }
         self.touch();
     }
@@ -353,6 +357,37 @@ impl RunLog {
             _ => run.steps.push(Step::of(entry)),
         }
         self.touch();
+    }
+
+    /// Start the run for `id` if it has none yet: a push-to-talk command is heard
+    /// before its first preview, and its finished request must still have a run.
+    pub fn ensure(
+        &mut self,
+        id: u64,
+        request: &str,
+        target: Option<&str>,
+        at: SystemTime,
+        now: Instant,
+    ) {
+        if self.runs.iter().any(|run| run.id == id) {
+            return;
+        }
+        self.begin(id, request, target, at, now);
+    }
+
+    /// The same request goes on under its new id: an approved action continues
+    /// the run it was asked about, so the run view counts it once.
+    pub fn continue_as(&mut self, id: u64) {
+        let Some(current) = self.current else {
+            return;
+        };
+        if let Some(run) = self.runs.iter_mut().find(|run| run.id == current) {
+            run.id = id;
+            run.waiting = false;
+            self.current = Some(id);
+            self.shown = Some(id);
+            self.touch();
+        }
     }
 
     /// An approval question opened or closed.
@@ -511,6 +546,24 @@ fn boxed(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
     }
 }
 
+/// The pill's preview as the run view may keep it: the value a step is about to
+/// type or add is dropped, because it has not been sent and so no masker knows
+/// it. The rest of the line still says what will happen, and where.
+fn kept_preview(text: &str) -> String {
+    for verb in ["Typing", "Adding"] {
+        let Some(rest) = text.strip_prefix(verb) else {
+            continue;
+        };
+        let mut parts = rest.splitn(3, '"');
+        let before = parts.next().unwrap_or_default();
+        // The value: everything up to its closing quote.
+        let _value = parts.next();
+        let after = parts.next().unwrap_or_default();
+        return format!("{verb} {}", format!("{before}{after}").trim());
+    }
+    text.to_owned()
+}
+
 /// The meta line's two parts: the state and target on the left, the clock and
 /// progress on the right in their own fixed-width rect, so a long target never
 /// crowds them out.
@@ -640,7 +693,6 @@ pub use ui::Panel;
 #[allow(unsafe_code)]
 mod ui {
     use super::*;
-    use crate::app_window::Events;
     use std::{cell::RefCell, mem::size_of, sync::Arc};
     use windows::{
         Win32::{
@@ -699,9 +751,10 @@ mod ui {
 
     // The named DrawText flags: 0x4000 is DT_PATH_ELLIPSIS, which drops the start
     // of prose, and DT_END_ELLIPSIS is 0x8000.
+    #[cfg(test)]
+    use windows::Win32::Graphics::Gdi::DT_PATH_ELLIPSIS;
     use windows::Win32::Graphics::Gdi::{
-        DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE,
-        DT_VCENTER,
+        DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     };
     const CENTER: u32 = DT_CENTER.0;
     const RIGHT: u32 = DT_RIGHT.0;
@@ -784,7 +837,6 @@ mod ui {
     struct State {
         window: HWND,
         dpi: i32,
-        events: Events,
         runs: Arc<Runs>,
         fonts: Fonts,
         reply: HWND,
@@ -1329,13 +1381,7 @@ mod ui {
 
     impl Panel {
         /// Make the panel inside `parent` at `rect`, at `dpi`.
-        pub fn create(
-            parent: HWND,
-            rect: Rect,
-            dpi: i32,
-            events: Events,
-            runs: Arc<Runs>,
-        ) -> Option<Self> {
+        pub fn create(parent: HWND, rect: Rect, dpi: i32, runs: Arc<Runs>) -> Option<Self> {
             unsafe {
                 let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
                 let class = WNDCLASSEXW {
@@ -1351,7 +1397,6 @@ mod ui {
                 let state = Box::new(RefCell::new(State {
                     window: HWND::default(),
                     dpi,
-                    events,
                     runs,
                     fonts: Fonts::new(dpi),
                     reply: HWND::default(),
@@ -1459,6 +1504,7 @@ mod ui {
                 .unwrap_or(0)
         }
 
+        #[cfg_attr(not(test), allow(dead_code))]
         pub fn reply(self) -> HWND {
             state_of(self.window)
                 .and_then(|holder| holder.try_borrow().ok().map(|state| state.reply))
@@ -1615,17 +1661,15 @@ mod ui {
                 WM_COMMAND => {
                     let id = wparam.0 & 0xffff;
                     let code = (wparam.0 >> 16) as u32;
-                    if id == STOP_ID
-                        && code == BN_CLICKED
-                        && let Some(holder) = state_of(hwnd)
-                        && let Ok(state) = holder.try_borrow()
-                    {
-                        // The tray runs it: the Stop is the user's, as Esc twice is.
-                        state.events.stop();
+                    if id == STOP_ID && code == BN_CLICKED {
+                        // The same as Esc twice, posted so an open approval box's
+                        // loop answers it too.
+                        crate::windows::stop_now();
                     }
                 }
                 WM_LBUTTONDOWN => {
                     let (x, y) = point(lparam);
+                    let mut picked = false;
                     if let Some(holder) = state_of(hwnd)
                         && let Ok(state) = holder.try_borrow_mut()
                     {
@@ -1647,8 +1691,13 @@ mod ui {
                             .map(|(_, id)| id);
                         if let Some(id) = id {
                             state.runs.lock().show(id);
-                            let _ = InvalidateRect(Some(hwnd), None, false);
+                            picked = true;
                         }
+                    }
+                    // The reply edit's text is child state: refresh it once the
+                    // click's borrow is gone, or a box's loop would see it stale.
+                    if picked {
+                        Panel { window: hwnd }.refresh();
                     }
                 }
                 WM_MOUSEMOVE => {
@@ -2004,6 +2053,42 @@ mod ui_tests {
     }
 
     #[test]
+    fn a_recent_run_click_switches_the_reply_without_a_new_task() {
+        let runs = Arc::new(Runs::default());
+        let (window, panel) = open(96, &runs);
+        for (id, msg) in [(1, "first"), (2, "second")] {
+            let mut log = runs.lock();
+            log.begin(id, msg, None, at(), now());
+            log.end(
+                id,
+                Ending {
+                    reply: Some(msg),
+                    ..Ending::of(End::Done, msg)
+                },
+                now(),
+            );
+        }
+        panel.refresh();
+        assert_eq!(text(panel.reply()), "second");
+        let (width, height) = client(panel.hwnd());
+        click(panel.hwnd(), layout(width, height, 96, 2).recent[1]);
+        unsafe {
+            let _ = RedrawWindow(
+                Some(window.hwnd()),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+        }
+        assert_eq!(runs.lock().shown().expect("a shown run").id, 1);
+        assert_eq!(
+            text(panel.reply()),
+            "first",
+            "the header and the edit must both switch"
+        );
+    }
+
+    #[test]
     fn recent_runs_list_the_last_ten_and_open_one() {
         let runs = Arc::new(Runs::default());
         let (window, panel) = open(96, &runs);
@@ -2030,27 +2115,29 @@ mod ui_tests {
     }
 
     #[test]
-    fn stop_in_the_run_view_presses_the_stop_button() {
+    fn stop_shows_only_while_the_run_runs() {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
         let runs = Arc::new(Runs::default());
-        let events = Events::default();
-        let window =
-            AppWindow::create(events.clone(), 96, Arc::clone(&runs)).expect("the app window");
-        window.open();
-        let panel = window.run_view().expect("the run view");
+        let (window, panel) = open(96, &runs);
+        panel.refresh();
+        let stop = unsafe { GetDlgItem(Some(panel.hwnd()), STOP_ID as i32) }.expect("Stop");
+        assert!(
+            !unsafe { IsWindowVisible(stop) }.as_bool(),
+            "no Stop when nothing runs"
+        );
         {
             let mut log = runs.lock();
             log.begin(5, "open the report", None, at(), now());
         }
         panel.refresh();
-        let stop = unsafe { GetDlgItem(Some(panel.hwnd()), STOP_ID as i32) }.expect("Stop");
+        assert!(
+            unsafe { IsWindowVisible(stop) }.as_bool(),
+            "Stop shows while the run runs"
+        );
+        // It posts the tray's own stop; with no tray window there is nothing to
+        // post to, and the click must not fail either.
         unsafe { SendMessageW(stop, BM_CLICK, None, None) };
-        let asked: Vec<_> = events
-            .take()
-            .into_iter()
-            .filter(|event| matches!(event, crate::app_window::Event::Stop))
-            .collect();
         close(window);
-        assert_eq!(asked, [crate::app_window::Event::Stop]);
     }
 
     #[test]
@@ -2440,6 +2527,78 @@ mod tests {
                 panel.steps
             );
         }
+    }
+
+    #[test]
+    fn an_approved_step_counts_once_and_only_after_it_runs() {
+        use crate::activity_log::Answer;
+        let now = Instant::now();
+        let mut log = RunLog::default();
+        log.begin(2, "fill in the form", Some("Form"), SystemTime::now(), now);
+        log.waiting(true);
+        log.waiting(false);
+        log.entry(&Entry::answered(
+            "fill in the form".into(),
+            "Name (edit)".into(),
+            "type".into(),
+            Answer::Approved,
+            30,
+        ));
+        let before = log.shown().expect("the run").done_steps();
+        log.preview("Step 1 of 1: Typing into Name");
+        log.entry(&Entry::window_step(
+            "fill in the form".into(),
+            "Name (edit)".into(),
+            "type".into(),
+            StepOutcome::Completed(Verification::Verified),
+            true,
+        ));
+        let run = log.shown().expect("the run");
+        assert_eq!(
+            (before, run.done_steps(), run.step_count()),
+            (0, 1, 1),
+            "a yes is not a done step, and the step it approved counts once: {:#?}",
+            run.steps
+        );
+    }
+
+    #[test]
+    fn a_live_preview_never_shows_the_value_it_will_type() {
+        let now = Instant::now();
+        let mut log = RunLog::default();
+        log.begin(1, "type the secret", None, at(), now);
+        // The pill's own previews, as the planner sends them.
+        log.preview("Step 1 of 2: Typing \"SECRET-7731\" into \"Name\"");
+        let row = &log.shown().expect("a shown run").steps[0];
+        assert!(!row.action.contains("SECRET-7731"), "{row:?}");
+        assert!(row.action.contains("Name"), "the target stays: {row:?}");
+        log.preview("Step 2 of 2: Adding \"SECRET-7731\" to \"Subject\"");
+        let row = &log.shown().expect("a shown run").steps[0];
+        assert!(!row.action.contains("SECRET-7731"), "{row:?}");
+        assert!(row.action.contains("Subject"), "{row:?}");
+        // A preview with no value is kept whole.
+        log.preview("Step 3 of 3: Clicking \"Send\"");
+        let row = &log.shown().expect("a shown run").steps[0];
+        assert_eq!(row.action, "Clicking \"Send\"");
+    }
+
+    #[test]
+    fn a_go_after_a_preview_keeps_one_step() {
+        let now = Instant::now();
+        let mut log = RunLog::default();
+        log.begin(1, "click Save", None, at(), now);
+        log.preview("Step 1: Clicking Save - Go, Skip or Stop?");
+        log.entry(&Entry::preview_go());
+        log.preview("Step 1: Clicking Save");
+        log.entry(&step_entry(StepOutcome::Completed(Verification::Verified)));
+        log.end(1, Ending::of(End::Done, "Saved"), now);
+        let run = log.shown().expect("the run");
+        assert_eq!(
+            run.step_count(),
+            1,
+            "one action, not a skipped twin: {:#?}",
+            run.steps
+        );
     }
 
     #[test]

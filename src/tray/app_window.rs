@@ -598,8 +598,6 @@ mod ui {
         /// The user came back to this window: the window that was in front
         /// before it (0 when none is known) is the target now.
         Recapture(isize),
-        /// The run view's Stop: the user's Stop, as Esc twice is.
-        Stop,
     }
 
     /// The queue between the app window and the tray, on the one UI thread.
@@ -616,11 +614,6 @@ mod ui {
 
         fn push(&self, event: Event) {
             self.queue.borrow_mut().push(event);
-        }
-
-        /// The run view's Stop, from its Stop button.
-        pub fn stop(&self) {
-            self.push(Event::Stop);
         }
     }
 
@@ -757,6 +750,15 @@ mod ui {
                 {
                     let _ = SetFocus(Some(app.command));
                 }
+            }
+        }
+
+        /// Show the Home page, where the runs are: Details asks for one.
+        pub fn show_home(self) {
+            if let Some(app) = app_of(self.window)
+                && let Ok(mut app) = app.try_borrow_mut()
+            {
+                app.set_section(Section::Home);
             }
         }
 
@@ -1543,7 +1545,6 @@ mod ui {
                             hwnd,
                             layout.content,
                             app.dpi,
-                            state.events.clone(),
                             app.runs.clone(),
                         );
                         app.layout_children();

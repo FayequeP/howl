@@ -123,6 +123,8 @@ pub(super) struct Update {
 pub(super) enum UpdateKind {
     CaptureStarted,
     Released,
+    /// The words a command was accepted with, for the app window's run view.
+    Accepted(String),
     Preview(Preview),
     /// What a saved-task replay is doing, with the wolf to show.
     Wolf(WolfState, String),
@@ -906,6 +908,10 @@ fn work(
                             .unwrap_or(early::Found::Nothing);
                         drop(opened);
                         let text = previewed(&heard, &mut presenter);
+                        // The run view hears the words too, before the first step.
+                        if !text.trim().is_empty() {
+                            post(UpdateKind::Accepted(text.to_owned()));
+                        }
                         let finished = instruct(
                             text,
                             true,
@@ -978,9 +984,12 @@ fn finish_replay(
     if let Some(note) = tasks.take_note() {
         log(Entry::note(&note));
     }
+    let facts = tasks.take_run();
     Finished {
         wolf: ran.finished.wolf.filter(|_| !result.executed_any),
-        ..Finished::from_task(target, result, question).with_speech(tasks.take_reply())
+        ..Finished::from_task(target, result, question)
+            .with_speech(tasks.take_reply())
+            .with_run(facts)
     }
 }
 
