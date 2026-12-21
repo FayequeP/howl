@@ -550,16 +550,13 @@ fn boxed(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
 /// type or add is dropped, because it has not been sent and so no masker knows
 /// it. The rest of the line still says what will happen, and where.
 fn kept_preview(text: &str) -> String {
+    // A line that types or adds something is reduced to that: the value, and
+    // whatever follows it, may be anything at all, and prose cannot be told
+    // apart safely. The target is named again by the step's own log line.
     for verb in ["Typing", "Adding"] {
-        let Some(rest) = text.strip_prefix(verb) else {
-            continue;
-        };
-        let mut parts = rest.splitn(3, '"');
-        let before = parts.next().unwrap_or_default();
-        // The value: everything up to its closing quote.
-        let _value = parts.next();
-        let after = parts.next().unwrap_or_default();
-        return format!("{verb} {}", format!("{before}{after}").trim());
+        if text.starts_with(verb) {
+            return format!("{verb} into a control");
+        }
     }
     text.to_owned()
 }
@@ -2571,11 +2568,17 @@ mod tests {
         log.preview("Step 1 of 2: Typing \"SECRET-7731\" into \"Name\"");
         let row = &log.shown().expect("a shown run").steps[0];
         assert!(!row.action.contains("SECRET-7731"), "{row:?}");
-        assert!(row.action.contains("Name"), "the target stays: {row:?}");
+        assert!(
+            !row.action.contains("Name"),
+            "no prose after the value: {row:?}"
+        );
         log.preview("Step 2 of 2: Adding \"SECRET-7731\" to \"Subject\"");
         let row = &log.shown().expect("a shown run").steps[0];
         assert!(!row.action.contains("SECRET-7731"), "{row:?}");
-        assert!(row.action.contains("Subject"), "{row:?}");
+        // A value with a quote of its own cannot leak its tail.
+        log.preview("Step 2 of 2: Typing \"a \"b\" c\" into \"Subject\"");
+        let row = &log.shown().expect("a shown run").steps[0];
+        assert_eq!(row.action, "Typing into a control", "{row:?}");
         // A preview with no value is kept whole.
         log.preview("Step 3 of 3: Clicking \"Send\"");
         let row = &log.shown().expect("a shown run").steps[0];
