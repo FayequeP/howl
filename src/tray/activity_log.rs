@@ -1552,6 +1552,11 @@ impl ActivityLog {
     }
 
     /// `%LOCALAPPDATA%\HowlPC\activity.log`.
+    /// The file this log writes, when there is one.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn default_path() -> Option<PathBuf> {
         std::env::var_os("LOCALAPPDATA")
             .map(|root| PathBuf::from(root).join("HowlPC").join("activity.log"))
@@ -3354,6 +3359,176 @@ mod tests {
                 "{lines:#?}"
             );
             assert_eq!(lines.len(), 5, "{lines:#?}");
+        }
+
+        /// The approval answer is not an execution: alone in its row it is
+        /// never Done, whether the step later runs or is skipped.
+        #[test]
+        fn saved_replay_approval_alone_never_appears_in_done() {
+            use crate::log_view::{Ending, Filter, requests, visible};
+            let done = Filter {
+                ending: Some(Ending::Done),
+                query: String::new(),
+            };
+            let approval_row = |lines: &[String]| {
+                let rows = requests(&lines.join("\n"));
+                let answer = rows
+                    .iter()
+                    .position(|row| row.lines.iter().any(|line| line.result == "will run"))
+                    .expect("an approval row");
+                assert_eq!(
+                    rows[answer].lines.len(),
+                    1,
+                    "the approval is its own row: {lines:#?}"
+                );
+                assert_eq!(
+                    rows[answer].ending(),
+                    Ending::NeedsYou,
+                    "approval alone is not Done: {lines:#?}"
+                );
+                assert!(
+                    !visible(&rows, &done).contains(&answer),
+                    "the approval row is under Done: {lines:#?}"
+                );
+                assert!(
+                    !visible(
+                        &rows,
+                        &Filter {
+                            ending: Some(Ending::Done),
+                            query: "Delete draft".into(),
+                        }
+                    )
+                    .contains(&answer),
+                    "the approval row is under Done for its own words: {lines:#?}"
+                );
+            };
+            // Cut at the approval, and the whole run: the executed step is a
+            // separate row, since its instruction differs.
+            let lines = replay_logged(
+                "approval-alone",
+                &task("Delete draft"),
+                Answer::Approved,
+                None,
+            );
+            let answered = lines
+                .iter()
+                .position(|line| line.contains(" | result: will run | approval: approved by you"))
+                .expect("the approval line");
+            approval_row(&lines[..=answered]);
+            approval_row(&lines);
+            // Approved, then skipped in preview: nothing ran.
+            let lines = logged("approval-skip", |desk, person| {
+                person.answer = Answer::Approved;
+                person.skip_at = Some("Delete draft");
+                replay(
+                    &task("Delete draft"),
+                    desk,
+                    person,
+                    &FixedPolicy,
+                    Duration::from_millis(50),
+                );
+            });
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("skipped by you in preview, nothing was run")),
+                "{lines:#?}"
+            );
+            approval_row(&lines);
+        }
+
+        /// The ending is the worst of every line, so a note after a stopped or
+        /// failed run never turns it into a done one.
+        #[test]
+        fn a_blocked_or_declined_or_unstarted_run_is_never_shown_as_done() {
+            use crate::log_view::{Ending, Filter, requests, visible};
+            let with_steps = |steps: Vec<TaskStep>| Task {
+                name: TASK.into(),
+                home: None,
+                steps,
+            };
+            let admin = TaskStep::Control {
+                anchor: Anchor {
+                    role: Role::Button,
+                    name: "Save".into(),
+                },
+                operation: TaskOperation::Invoke,
+                impact: Impact::AdminOrUac,
+            };
+            let rows = [
+                (
+                    "blocked",
+                    replay_logged(
+                        "d4-blocked",
+                        &with_steps(vec![open("notepad"), admin]),
+                        Answer::Approved,
+                        None,
+                    ),
+                ),
+                (
+                    "declined",
+                    replay_logged("d4-declined", &task("Delete draft"), Answer::Declined, None),
+                ),
+                (
+                    "not started",
+                    replay_logged(
+                        "d4-unstarted",
+                        &with_steps(vec![control(
+                            Role::Edit,
+                            "Text editor",
+                            TaskOperation::Set(Template::parameter("note")),
+                        )]),
+                        Answer::Approved,
+                        None,
+                    ),
+                ),
+                (
+                    "failed, then a note",
+                    logged("d4-failed-note", |desk, person| {
+                        let missing = with_steps(vec![
+                            open("notepad"),
+                            control(Role::Button, "Invest", TaskOperation::Invoke),
+                        ]);
+                        replay(
+                            &missing,
+                            desk,
+                            person,
+                            &FixedPolicy,
+                            Duration::from_millis(50),
+                        );
+                        person
+                            .log
+                            .record(Entry::note(crate::live_session::LIVE_OFF));
+                    }),
+                ),
+                (
+                    "a clean run",
+                    replay_logged("d4-done", &task("Save"), Answer::Approved, None),
+                ),
+            ];
+            for (name, lines) in &rows {
+                let entries = requests(&lines.join("\n"));
+                let last = entries.len() - 1;
+                let ending = entries[last].ending();
+                let done = visible(
+                    &entries,
+                    &Filter {
+                        ending: Some(Ending::Done),
+                        query: String::new(),
+                    },
+                );
+                let clean = *name == "a clean run";
+                assert_eq!(
+                    ending == Ending::Done,
+                    clean,
+                    "{name}: {ending:?}: {lines:#?}"
+                );
+                assert_eq!(
+                    done.contains(&last),
+                    clean,
+                    "{name} in the Done filter: {lines:#?}"
+                );
+            }
         }
     }
 

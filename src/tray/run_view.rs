@@ -1813,8 +1813,8 @@ mod ui_tests {
     }
 
     fn open(dpi: i32, runs: &Arc<Runs>) -> (AppWindow, Panel) {
-        let window =
-            AppWindow::create(Events::default(), dpi, Arc::clone(runs)).expect("the app window");
+        let window = AppWindow::create(Events::default(), dpi, None, Arc::clone(runs))
+            .expect("the app window");
         window.open();
         let panel = window.run_view().expect("the Home page's run view");
         (window, panel)
