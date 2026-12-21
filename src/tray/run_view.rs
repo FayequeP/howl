@@ -566,6 +566,8 @@ pub struct Content {
     pub steps: usize,
     /// Whether the shown run has an ending line.
     pub ending: bool,
+    /// No run is shown, so the steps area holds the hint.
+    pub hint: bool,
 }
 
 /// Lay the run view out for a `width` by `height` panel at `dpi`, with `recent`
@@ -607,7 +609,7 @@ pub fn layout(width: i32, height: i32, dpi: i32, content: Content) -> PanelLayou
     // The reply never gives up its last readable line: a live or waiting row
     // comes next when there is one, and the ending line takes what is left.
     let line = s(REPLY_LINE);
-    let step_room = if content.steps > 0 {
+    let step_room = if content.steps > 0 || content.hint {
         s(STEP_ROW) + s(4)
     } else {
         0
@@ -871,6 +873,7 @@ mod ui {
                 recent: log.recent().count().min(RECENT_LIMIT),
                 steps: shown.map_or(0, |run| run.steps.len()),
                 ending: shown.is_some_and(|run| !run.ending.is_empty()),
+                hint: shown.is_none(),
             }
         }
 
@@ -2148,6 +2151,7 @@ mod ui_tests {
                 recent: 1,
                 steps: 3,
                 ending: false,
+                hint: false,
             },
         )
         .rows
@@ -2329,6 +2333,7 @@ mod ui_tests {
                     recent: RECENT_LIMIT,
                     steps: 1,
                     ending: true,
+                    hint: false,
                 },
             );
             {
@@ -2472,6 +2477,7 @@ mod ui_tests {
                         recent: RECENT_LIMIT,
                         steps: 2,
                         ending: true,
+                        hint: false,
                     },
                 )
             };
@@ -2554,6 +2560,22 @@ mod ui_tests {
         let (window, panel) = open(144, &runs);
         let home = crate::app_window::layout(1008, 681, 144, crate::app_window::Section::Home);
         panel.place(home.content);
+        // With nothing shown, the hint keeps a readable area of its own.
+        let (width, height) = client(panel.hwnd());
+        let hint = layout(
+            width,
+            height,
+            144,
+            Content {
+                hint: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            hint.steps.height() > crate::models_picker::scale(144, REPLY_LINE),
+            "the hint is squeezed into {:?}",
+            hint.steps
+        );
         let reply = "A full reply should be readable in this area even on the small desktop, from its first line to its last, and the rest scrolls.";
         {
             let mut log = runs.lock();
@@ -2993,6 +3015,7 @@ mod tests {
                     recent: RECENT_LIMIT,
                     steps: 1,
                     ending: false,
+                    hint: false,
                 },
             );
             assert!(
