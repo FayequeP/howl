@@ -855,6 +855,9 @@ mod ui {
         scroll: usize,
         /// The first recent row shown when the column cannot hold them all.
         recent_scroll: usize,
+        /// The wheel delta not yet a row, kept apart for the steps and Recent.
+        wheel_rest: i32,
+        recent_wheel_rest: i32,
         /// A recent row under the mouse.
         hover: Option<u64>,
         leaving: bool,
@@ -1475,6 +1478,8 @@ mod ui {
                     shown_reply: String::new(),
                     scroll: 0,
                     recent_scroll: 0,
+                    wheel_rest: 0,
+                    recent_wheel_rest: 0,
                     hover: None,
                     leaving: false,
                 }));
@@ -1886,20 +1891,31 @@ mod ui {
                         let _ = ScreenToClient(hwnd, &mut at);
                         let layout = state.layout(client);
                         // One row a notch: a page-sized jump can skip a row that
-                        // never shows.
-                        let notch = -delta / crate::models_picker::WHEEL_NOTCH;
+                        // never shows. A touchpad sends less than a notch at a
+                        // time, so what is left over waits for the next event,
+                        // in its own region's count.
                         if at.x >= layout.recent_title.left {
+                            let rows = crate::models_picker::wheel_lines(
+                                delta,
+                                &mut state.recent_wheel_rest,
+                                1,
+                            );
                             let count = state.runs.lock().recent().count().min(RECENT_LIMIT);
                             let most = count.saturating_sub(layout.recent.len());
                             let next =
-                                (state.recent_scroll as i32 + notch).clamp(0, most as i32) as usize;
+                                (state.recent_scroll as i32 - rows).clamp(0, most as i32) as usize;
                             if next != state.recent_scroll {
                                 state.recent_scroll = next;
                                 let _ = InvalidateRect(Some(hwnd), None, false);
                             }
                         } else {
                             let stride = layout.rows.len().clamp(1, 2) as i32;
-                            state.scroll_by(notch * stride);
+                            let rows = crate::models_picker::wheel_lines(
+                                delta,
+                                &mut state.wheel_rest,
+                                stride,
+                            );
+                            state.scroll_by(-rows);
                         }
                     }
                     return LRESULT(0);
@@ -2541,6 +2557,84 @@ mod ui_tests {
             assert_eq!(
                 steps_after, step_scroll,
                 "{width}x{height} at {dpi} dpi: the wheel over Recent moved the steps"
+            );
+        }
+    }
+
+    #[test]
+    fn fractional_wheel_reaches_all_ten_recent_runs() {
+        for (width, height, dpi) in [(1008, 681, 144), (720, 480, 96)] {
+            let runs = Arc::new(Runs::default());
+            let (window, panel) = open(dpi, &runs);
+            let home =
+                crate::app_window::layout(width, height, dpi, crate::app_window::Section::Home);
+            panel.place(home.content);
+            {
+                let mut log = runs.lock();
+                for n in 1..=10u64 {
+                    log.begin(n, None, at(), now());
+                    log.end(n, Ending::of(End::Done, "Fixture finished."), now());
+                }
+            }
+            panel.refresh();
+            let (panel_width, panel_height) = client(panel.hwnd());
+            let layout = layout(
+                panel_width,
+                panel_height,
+                dpi,
+                Content {
+                    recent: RECENT_LIMIT,
+                    ending: true,
+                    ..Default::default()
+                },
+            );
+            let row = *layout.recent.last().expect("a recent row");
+            let (x, y) = ((row.left + row.right) / 2, (row.top + row.bottom) / 2);
+            let mut seen = std::collections::BTreeSet::new();
+            // A high-resolution wheel: forty quarter-notches are ten rows.
+            for _ in 0..40 {
+                wheel(panel.hwnd(), x, y, -30);
+                for row in &layout.recent {
+                    click(panel.hwnd(), *row);
+                    seen.insert(runs.lock().shown().expect("a selected run").id);
+                }
+            }
+            // Each region keeps its own remainder: a partial notch over one
+            // never moves the other.
+            let step_scroll = panel.scroll();
+            let recent_scroll = panel.recent_scroll();
+            wheel(panel.hwnd(), x, y, 30);
+            assert_eq!(
+                panel.scroll(),
+                step_scroll,
+                "{width}x{height} at {dpi} dpi: a partial notch over Recent moved the steps"
+            );
+            let steps = layout.steps;
+            wheel(
+                panel.hwnd(),
+                (steps.left + steps.right) / 2,
+                (steps.top + steps.bottom) / 2,
+                -30,
+            );
+            assert_eq!(
+                panel.recent_scroll(),
+                recent_scroll,
+                "{width}x{height} at {dpi} dpi: a partial notch over the steps moved Recent"
+            );
+            // And back up: ten notches over Recent return to the newest run.
+            for _ in 0..10 {
+                wheel(panel.hwnd(), x, y, 120);
+            }
+            let back = panel.recent_scroll();
+            close(window);
+            assert_eq!(
+                seen.len(),
+                RECENT_LIMIT,
+                "{width}x{height} at {dpi} dpi: only {seen:?} reached with 40 x -30"
+            );
+            assert_eq!(
+                back, 0,
+                "{width}x{height} at {dpi} dpi: the wheel up does not return"
             );
         }
     }

@@ -1669,7 +1669,12 @@ impl State<'_, '_> {
                     }
                     *approved = Some(impact);
                 }
-                let shown = self.show(format!("Opening \"{}\"", shell::brief(app, 28)));
+                // The preview names the open as the log does, never a mail
+                // draft's recipient or body; the real operand still opens.
+                let shown = self.show(format!(
+                    "Opening \"{}\"",
+                    shell::brief(&open::for_log(app), 28)
+                ));
                 if let Some(held_back) = held_back(shown) {
                     return held_back;
                 }
@@ -2092,12 +2097,13 @@ impl Operator for TaskOperator<'_, '_> {
                 CONFIRM_TIMEOUT.as_secs(),
             ));
         }
+        // The question above keeps the full target; the ending keeps none of
+        // the value a refused write proposed, which no masker knows.
+        let kept = kept_description(&self.action.op, &self.table);
         self.halt = match answer {
             Some(Answer::Approved) => None,
-            Some(Answer::TimedOut) => Some(Halt::NoAnswer(self.description.clone())),
-            Some(Answer::Declined | Answer::Stopped) | None => {
-                Some(Halt::Declined(self.description.clone()))
-            }
+            Some(Answer::TimedOut) => Some(Halt::NoAnswer(kept)),
+            Some(Answer::Declined | Answer::Stopped) | None => Some(Halt::Declined(kept)),
         };
         answer == Some(Answer::Approved)
     }
@@ -15550,6 +15556,162 @@ mod tests {
             "type 4417 into the name box, open it and copy the code",
         );
         assert_hidden(&lines, "4417");
+    }
+
+    /// A user-supplied replacement for an occupied field is refused or times out
+    /// through the ordinary confirmation: no part of the value reaches the ending,
+    /// the reopened reply, the header or the log.
+    #[test]
+    fn explicit_long_overwrite_refusal_keeps_value_out_of_reopened_reply() {
+        use crate::run_view::{End, Ending, RunLog};
+        let mut failures = Vec::new();
+        for value in [
+            "PRIVATE-".repeat(10),
+            format!("{}x", "PRIVATE-".repeat(10)),
+            format!("PRIVATE-{}", "longer value ".repeat(12)),
+            "PRIVATE-multiline\nmore".to_owned(),
+        ] {
+            let prefix: String = value.chars().take(8).collect();
+            for explicit in [false, true] {
+                for answer in [Answer::Declined, Answer::TimedOut] {
+                    let mut rig = Rig::new();
+                    let notepad = &mut rig.desk.windows[1];
+                    notepad.texts = vec![(notepad.controls[0].0, "Dear Sam,".into())];
+                    let replacement = format!("Replace the contents of Notepad with {value}");
+                    let mut planned = task(if explicit { &replacement } else { "write it" });
+                    let text = value.replace('\n', "\\n");
+                    let mut model = model(&[
+                        &[
+                            r#"{"step":1,"goal":"Notepad is open"}"#,
+                            r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                        ],
+                        &[
+                            r#"{"step":2,"goal":"The list is written"}"#,
+                            &format!(
+                                r#"{{"act":2,"step":2,"do":"type","control":5,"text":"{text}"}}"#
+                            ),
+                        ],
+                    ]);
+                    let ended = rig.run_answering(&mut planned, &mut model, answer, usize::MAX);
+                    assert_eq!(rig.questions.len(), 1, "one question, {explicit}");
+                    // Nothing was written to the occupied field.
+                    assert_eq!(
+                        rig.desk.windows[1].texts[0].1, "Dear Sam,",
+                        "a refused write changed the field"
+                    );
+                    let says = if answer == Answer::Declined {
+                        "declined"
+                    } else {
+                        "no answer"
+                    };
+                    assert!(
+                        ended.result.message.contains(says),
+                        "{:?} does not say {says}",
+                        ended.result.message
+                    );
+                    assert!(
+                        ended
+                            .note
+                            .as_ref()
+                            .is_none_or(|note| !note.contains(&prefix)),
+                        "{:?}",
+                        ended.note
+                    );
+                    let mut log = RunLog::default();
+                    let now = std::time::Instant::now();
+                    log.begin(1, None, std::time::SystemTime::now(), now);
+                    log.end(
+                        1,
+                        Ending {
+                            end: End::Stopped,
+                            request: &ended.request,
+                            ending: &ended.ending,
+                            reply: ended.answer.as_deref(),
+                        },
+                        now,
+                    );
+                    log.begin(2, None, std::time::SystemTime::now(), now);
+                    log.show(1);
+                    let reopened = log.shown().expect("the reopened run");
+                    assert_eq!(reopened.id, 1);
+                    let recent = log.recent().nth(1).expect("the ended run");
+                    let shown = [
+                        ("reply", recent.shown_reply().to_owned()),
+                        ("ending", recent.ending.clone()),
+                        ("request", recent.request.clone()),
+                        ("reopened reply", reopened.shown_reply().to_owned()),
+                        ("reopened request", reopened.request.clone()),
+                    ];
+                    for (where_, text) in &shown {
+                        if text.contains(&prefix) {
+                            failures.push((explicit, answer, value.len(), *where_));
+                        }
+                    }
+                    if rig.log_lines().join(" ").contains(&prefix) {
+                        failures.push((explicit, answer, value.len(), "log"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "leaked: {failures:?}");
+    }
+
+    /// The planner's own Open preview (not quick open) is masked like the log
+    /// before it is shown, and nothing is opened when the user stops at it.
+    #[test]
+    fn stopped_planner_mail_preview_never_shows_draft() {
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Open a draft"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"mailto:?body=ReviewCanary"}"#,
+        ]]);
+        let ended = rig.run(
+            &mut task("Draft a note with ReviewCanary"),
+            &mut model,
+            false,
+            1,
+        );
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert_eq!(rig.previews.len(), 1, "{:?}", rig.previews);
+        assert!(
+            rig.actions().is_empty(),
+            "nothing was opened: {:?}",
+            rig.actions()
+        );
+        // The live row, read before any log entry can replace it.
+        let mut runs = crate::run_view::RunLog::default();
+        let now = std::time::Instant::now();
+        runs.begin(1, None, std::time::SystemTime::now(), now);
+        runs.preview(&rig.previews[0]);
+        let live = runs.shown().unwrap().steps[0].action.clone();
+        assert!(
+            !live.contains("ReviewCanary"),
+            "the live row shows the draft: {live}"
+        );
+        // The retained row, after the log's masked entries.
+        for entry in rig.logged.borrow().iter() {
+            runs.entry(entry);
+        }
+        runs.end(
+            1,
+            crate::run_view::Ending {
+                end: crate::run_view::End::Stopped,
+                request: &ended.request,
+                ending: &ended.ending,
+                reply: ended.answer.as_deref(),
+            },
+            now,
+        );
+        runs.begin(2, None, std::time::SystemTime::now(), now);
+        runs.show(1);
+        let kept = runs.shown().unwrap().steps.clone();
+        assert!(
+            kept.iter()
+                .all(|step| !step.action.contains("ReviewCanary")),
+            "the retained row keeps it: {kept:?}"
+        );
+        assert!(!rig.log_lines().join(" ").contains("ReviewCanary"));
+        assert!(!ended.request.contains("ReviewCanary"));
     }
 
     /// A refused or unanswered write keeps no part of its value in the reply or the
