@@ -6890,9 +6890,16 @@ $form.Height = 320
             )
         };
         let mut msg = MSG::default();
-        let posted =
-            unsafe { PeekMessageW(&mut msg, Some(app.command), STOP_EVENT, STOP_EVENT, PM_REMOVE) }
-                .as_bool();
+        let posted = unsafe {
+            PeekMessageW(
+                &mut msg,
+                Some(app.command),
+                STOP_EVENT,
+                STOP_EVENT,
+                PM_REMOVE,
+            )
+        }
+        .as_bool();
         assert!(posted, "the Stop posts the tray's stop message");
         unsafe { DispatchMessageW(&msg) };
         let user_stop = app.controls.stop_check(id).stopped_by_user();

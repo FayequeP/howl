@@ -697,15 +697,17 @@ mod ui {
             UI::{
                 Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE},
                 Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+                Shell::{DefSubclassProc, SetWindowSubclass},
                 WindowsAndMessaging::{
-                    BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreateWindowExW, DefWindowProcW,
-                    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect,
-                    GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MoveWindow, RegisterClassExW,
-                    SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-                    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND,
-                    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
-                    WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-                    WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+                    BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreateWindowExW, DLGC_WANTALLKEYS,
+                    DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, ES_AUTOVSCROLL, ES_MULTILINE,
+                    ES_READONLY, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW,
+                    LoadCursorW, MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW,
+                    SetWindowLongPtrW, SetWindowTextW, ShowWindow, WM_COMMAND, WM_CREATE,
+                    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETDLGCODE, WM_LBUTTONDOWN,
+                    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE,
+                    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_TABSTOP,
+                    WS_VISIBLE, WS_VSCROLL,
                 },
             },
         },
@@ -1513,6 +1515,30 @@ mod ui {
         unsafe { pointer.as_ref() }
     }
 
+    /// The reply is a multiline edit, and one of those takes Tab as text even
+    /// when it is read-only, so the dialog manager never moves off it. It says
+    /// it wants no Tab: the arrows and the characters it does want stay.
+    unsafe extern "system" fn reply_subclass(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        unsafe {
+            let answer = DefSubclassProc(hwnd, message, wparam, lparam);
+            if message == WM_GETDLGCODE {
+                let code = answer.0;
+                return LRESULT(
+                    (code & !(DLGC_WANTALLKEYS as isize))
+                        | (DLGC_WANTARROWS | DLGC_WANTCHARS) as isize,
+                );
+            }
+            answer
+        }
+    }
+
     unsafe extern "system" fn window_proc(
         hwnd: HWND,
         message: u32,
@@ -1558,6 +1584,7 @@ mod ui {
                             Some(WPARAM(state.fonts.body.0 as usize)),
                             Some(LPARAM(1)),
                         );
+                        let _ = SetWindowSubclass(state.reply, Some(reply_subclass), 0, 0);
                         state.stop = CreateWindowExW(
                             Default::default(),
                             w!("BUTTON"),
