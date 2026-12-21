@@ -618,7 +618,6 @@ pub unsafe fn open(
             .action
             .as_deref()
             .map(|action| {
-                let _ = width;
                 let measure_text = |text: &str| text_extent(screen, fonts.mono, text);
                 wrap_action(action, &measure_text, width).join("\r\n")
             })
@@ -2144,6 +2143,49 @@ mod tests {
             backup_pair(&format!("{prefix}us.bak"), &format!("{prefix}eu.bak")),
             "the backup's own name is reviewable"
         );
+    }
+
+    /// A separator at the end of a measured line is carried onto the next line, so
+    /// two targets that differ only by it paint differently - or neither approves.
+    #[test]
+    fn wrap_boundary_space_stays_visible_or_approval_is_refused() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            backup_pair("Delete us.bak", "Delete eu.bak"),
+            "a short pair is reviewable"
+        );
+        let metrics = Metrics::at_dpi(unsafe { GetDpiForSystem() });
+        let fonts = Fonts::create(&metrics);
+        let dc = unsafe { GetDC(None) };
+        let width = metrics.action_width();
+        let fits = |text: &str| unsafe { text_extent(dc, fonts.mono, text) } <= width;
+        // The run length at which the separator fits at the end of the line but
+        // the glyph after it does not: without carrying the space, the two
+        // targets below paint identically.
+        let boundary = |fill: char, next: &str| {
+            (1..200).find(|n| {
+                let run = fill.to_string().repeat(*n);
+                fits(&format!("Delete {run} ")) && !fits(&format!("Delete {run} {next}"))
+            })
+        };
+        let ascii = boundary('W', "A");
+        let wide = boundary('営', "年");
+        unsafe { ReleaseDC(None, dc) };
+        assert!(
+            wide.is_some(),
+            "a wide glyph is wider than a space at some run length"
+        );
+        for (fill, next, n) in [('W', "A", ascii), ('営', "年", wide)] {
+            let Some(n) = n else { continue };
+            let run = fill.to_string().repeat(n);
+            assert!(
+                backup_pair(
+                    &format!("Delete {run}{next}.pdf"),
+                    &format!("Delete {run} {next}.pdf")
+                ),
+                "{fill} at {n}: the separator is painted or the approval is refused"
+            );
+        }
     }
 
     #[test]

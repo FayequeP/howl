@@ -320,6 +320,17 @@ pub fn wrap_action(action: &str, measure: &dyn Fn(&str) -> i32, width: i32) -> V
                 high = middle - 1;
             }
         }
+        // A run of spaces at the end of the line paints nothing, so two actions
+        // that differ only by that separator would look the same. Leave the run
+        // for the next line, where it indents the glyph it separates; a run that
+        // is the whole line stays, so every line still advances.
+        let mut run = best;
+        while run > start && chars[run - 1] == ' ' {
+            run -= 1;
+        }
+        if run > start && run < best && best < paragraph {
+            best = run;
+        }
         lines.push(chars[start..best].iter().collect());
         start = best;
     }
@@ -537,6 +548,33 @@ mod tests {
         assert_ne!(one, two, "one space and two are different actions");
         assert_eq!(two.join(""), format!("Delete {long}a  b"));
         assert_eq!(one.join(""), format!("Delete {long}a b"));
+    }
+
+    /// Every character is ten pixels, so six fit in sixty exactly.
+    fn ten_each(text: &str) -> i32 {
+        text.chars().count() as i32 * 10
+    }
+
+    #[test]
+    fn a_space_at_the_wrap_boundary_starts_the_next_line() {
+        // "abcde " fits exactly; the space moves down so it still paints.
+        assert_eq!(wrap_action("abcde f", &ten_each, 60), ["abcde", " f"]);
+        // A run moves together.
+        assert_eq!(wrap_action("abcde  f", &ten_each, 60), ["abcde", "  f"]);
+        // Nothing to move when no space ends the line.
+        assert_eq!(wrap_action("abcdef", &ten_each, 60), ["abcdef"]);
+        // A run that fills the line stays, so every line advances, and every
+        // character survives even when almost nothing fits.
+        for input in ["         f", "abcdef", "a", "  ", "a b"] {
+            for width in [1, 10, 60] {
+                let lines = wrap_action(input, &ten_each, width);
+                assert_eq!(lines.join(""), input, "{input:?} at {width}");
+                assert!(
+                    lines.iter().all(|line| !line.is_empty()),
+                    "{input:?} at {width}: {lines:?}"
+                );
+            }
+        }
     }
 
     #[test]
