@@ -71,9 +71,13 @@ impl Request {
             .unwrap_or("-")
     }
 
-    /// How the request ended, from its last line.
+    /// How the request ended: the worst of its lines, so a note written after a
+    /// stopped or failed run never turns it into a done one.
     pub fn ending(&self) -> Ending {
-        self.lines.last().map_or(Ending::Done, ending_of)
+        self.lines
+            .iter()
+            .map(ending_of)
+            .fold(Ending::Done, Ending::worst)
     }
 
     /// The request's first time, as the file wrote it: `19:09:12 UTC`.
@@ -98,9 +102,11 @@ fn ending_of(line: &Line) -> Ending {
     let result = line.result.as_str();
     let approval = line.approval.as_str();
     if result.starts_with("failed")
+        || result.starts_with("blocked")
+        || result.starts_with("not started")
         || matches!(
             result,
-            "could not act" | "blocked" | "no matching control" | "the window could not be read"
+            "could not act" | "no matching control" | "the window could not be read"
         )
         || result.starts_with("refused")
         || result == "did not finish"
@@ -118,6 +124,7 @@ fn ending_of(line: &Line) -> Ending {
     }
     if result.contains("stopped")
         || result.starts_with("canceled")
+        || result.starts_with("declined")
         || result.contains("skipped")
         || approval.contains("stopped by you")
         || result.starts_with("paused")
@@ -150,6 +157,26 @@ impl Ending {
             Ending::Stopped => "Stopped",
             Ending::NeedsYou => "Needs you",
             Ending::Failed => "Failed",
+        }
+    }
+
+    /// How bad the ending is, for [`Ending::worst`]: Failed over Stopped over
+    /// Needs you over Done.
+    fn rank(self) -> u8 {
+        match self {
+            Ending::Done => 0,
+            Ending::NeedsYou => 1,
+            Ending::Stopped => 2,
+            Ending::Failed => 3,
+        }
+    }
+
+    /// The worse of two endings.
+    fn worst(self, other: Ending) -> Ending {
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
         }
     }
 }

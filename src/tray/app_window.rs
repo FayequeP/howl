@@ -5,7 +5,7 @@
 //! The model and layout here are plain data and arithmetic, so they are tested
 //! on every platform; the window itself is in [`ui`].
 
-use crate::models_picker::{Rect, View, scale};
+use crate::models_picker::{Rect, View, scale, wrapped_lines};
 use howlpc::overlay::contract::WolfState;
 
 /// The window's size at 96 dpi when it first opens.
@@ -23,6 +23,8 @@ const NAV_GAP: i32 = 2;
 const FOOTER: i32 = 96;
 const HEADING: i32 = 28;
 const LEAD: i32 = 20;
+/// One line of the lead at 96 dpi.
+const LEAD_LINE: i32 = 18;
 const COMMAND_ROW: i32 = 36;
 const RUN_WIDTH: i32 = 84;
 const TALK_WIDTH: i32 = 132;
@@ -242,7 +244,15 @@ pub fn layout(width: i32, height: i32, dpi: i32, section: Section) -> Layout {
         bottom: (main.bottom - s(PAGE_PAD)).max(main.top + s(PAGE_PAD)),
     };
     let heading = row(page.left, page.top, page.right, s(HEADING));
-    let lead = row(page.left, heading.bottom, page.right, s(LEAD));
+    // The lead is drawn wrapped, so its room follows from the words it holds:
+    // one line, plus a line for each the text needs at this width and DPI.
+    let lead_lines = wrapped_lines(dpi, page.width(), section.lead()).max(1);
+    let lead = row(
+        page.left,
+        heading.bottom,
+        page.right,
+        s(LEAD) + (lead_lines - 1) * s(LEAD_LINE),
+    );
     let command_top = lead.bottom + s(12);
     let talk = row(
         (page.right - s(TALK_WIDTH)).max(page.left),
@@ -402,6 +412,34 @@ mod tests {
     }
 
     #[test]
+    fn the_activity_privacy_line_shows_in_full_at_each_scale() {
+        let lead = Section::ActivityLog.lead();
+        for dpi in [96, 120, 144] {
+            let window = layout(
+                scale(dpi, WINDOW_WIDTH),
+                scale(dpi, WINDOW_HEIGHT),
+                dpi,
+                Section::ActivityLog,
+            );
+            let width = window.lead.width();
+            let lines = wrapped_lines(dpi, width, lead);
+            assert!(lines > 1, "one line of {width} px holds it at {dpi} dpi");
+            assert!(
+                lines * scale(dpi, LEAD_LINE) <= window.lead.height(),
+                "{lines} lines do not fit {:?} at {dpi} dpi",
+                window.lead
+            );
+            // Every word is narrower than a line, so wrapping never cuts one.
+            let per_line = (width / scale(dpi, 8)).max(1) as usize;
+            assert!(
+                lead.split_whitespace()
+                    .all(|word| word.chars().count() <= per_line),
+                "a word is cut at {dpi} dpi"
+            );
+        }
+    }
+
+    #[test]
     fn a_short_window_keeps_the_footer_below_the_rows() {
         // A window shorter than the sidebar wants: rows and footer may not overlap.
         let layout = layout(720, 300, 96, Section::Home);
@@ -512,37 +550,35 @@ mod ui {
                 Arc, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
                 CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
                 CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject,
-                DrawTextW, Ellipse, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW,
-                GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect,
-                LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, MoveToEx,
-                NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RestoreDC,
-                RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-                WHITE_BRUSH,
+                DrawTextW, Ellipse, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetDC,
+                GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect,
+                InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+                MoveToEx, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+                ReleaseDC, RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode,
+                SetTextColor, TRANSPARENT, WHITE_BRUSH,
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
-                Controls::{
-                    DRAWITEMSTRUCT, EM_LIMITTEXT, EM_SETCUEBANNER, ODS_FOCUS, ODS_SELECTED,
-                    WM_MOUSELEAVE,
-                },
+                Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE},
                 Input::KeyboardAndMouse::{
                     GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
                 },
                 WindowsAndMessaging::{
-                    BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreateWindowExW, DC_HASDEFID,
-                    DM_GETDEFID, DefWindowProcW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS,
-                    ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect,
-                    GetSystemMetrics, GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
-                    IDCANCEL, IDI_APPLICATION, IDOK, IsIconic, IsWindowVisible, KillTimer,
-                    LoadCursorW, LoadIconW, MINMAXINFO, MSG, MoveWindow, RegisterClassExW,
-                    SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
-                    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-                    WA_ACTIVE, WA_CLICKACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-                    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DRAWITEM, WM_ERASEBKGND,
-                    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-                    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT,
-                    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-                    WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+                    BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CallWindowProcW, CreateWindowExW,
+                    DC_HASDEFID, DM_GETDEFID, DefWindowProcW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS,
+                    ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor,
+                    GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+                    ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDCANCEL, IDI_APPLICATION, IDOK,
+                    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, MSG,
+                    MoveWindow, RegisterClassExW, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE,
+                    SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+                    SetWindowTextW, ShowWindow, WA_ACTIVE, WA_CLICKACTIVE, WINDOW_EX_STYLE,
+                    WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+                    WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_GETMINMAXINFO, WM_KEYDOWN,
+                    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+                    WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SETFOCUS,
+                    WM_SETICON, WM_SETTEXT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION,
+                    WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
                     WS_THICKFRAME, WS_VISIBLE,
                 },
             },
@@ -588,7 +624,10 @@ mod ui {
     const WORD_BREAK: u32 = 0x10;
     const SINGLE: u32 = 0x20;
     const NO_PREFIX: u32 = 0x800;
-    const END_ELLIPSIS: u32 = 0x4000;
+    /// `DT_END_ELLIPSIS`: the text ends in "…" where it was cut. (0x4000 is
+    /// `DT_PATH_ELLIPSIS`, which cuts a path in the middle and leaves plain text
+    /// clipped mid-letter.)
+    const END_ELLIPSIS: u32 = 0x8000;
 
     /// What the app window tells the tray.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -752,7 +791,7 @@ mod ui {
                     && let Ok(mut app) = app.try_borrow_mut()
                 {
                     app.opened();
-                    let _ = SetFocus(Some(app.command));
+                    app.focus_section();
                 }
             }
         }
@@ -963,6 +1002,7 @@ mod ui {
             self.section = section;
             self.layout_children();
             self.section_changed();
+            self.focus_section();
             unsafe {
                 let _ = InvalidateRect(Some(self.window), None, true);
             }
@@ -1316,7 +1356,7 @@ mod ui {
                 INK_2,
                 layout.lead,
                 self.section.lead(),
-                SINGLE | END_ELLIPSIS,
+                WORD_BREAK,
             );
             match self.section {
                 Section::ActivityLog => self.paint_activity(hdc),
@@ -1646,8 +1686,15 @@ mod ui {
                     return LRESULT(1);
                 }
                 DM_GETDEFID => {
-                    // Enter in the box is the Run button's, as in the small box.
-                    return LRESULT(((DC_HASDEFID as isize) << 16) | RUN_ID as isize);
+                    // Enter in the box is the Run button's, as in the small box -
+                    // but only while Home's command row shows. Elsewhere Enter
+                    // gets no default button, so it can run nothing hidden.
+                    let home = state_of(hwnd)
+                        .and_then(|state| state.app.try_borrow().ok())
+                        .is_some_and(|app| app.section == Section::Home);
+                    if home {
+                        return LRESULT(((DC_HASDEFID as isize) << 16) | RUN_ID as isize);
+                    }
                 }
                 WM_COMMAND => {
                     let id = wparam.0 & 0xffff;
@@ -1659,7 +1706,13 @@ mod ui {
                             if let Ok(mut app) = state.app.try_borrow_mut() {
                                 app.search_changed();
                             }
-                        } else if (id == RUN_ID || id == IDOK.0 as usize) && code == BN_CLICKED {
+                        } else if (id == RUN_ID || id == IDOK.0 as usize)
+                            && code == BN_CLICKED
+                            && state
+                                .app
+                                .try_borrow()
+                                .is_ok_and(|app| app.section == Section::Home)
+                        {
                             let text = text_of(state).trim().to_owned();
                             if !text.is_empty() {
                                 state.events.push(Event::Run(text));
@@ -1700,7 +1753,7 @@ mod ui {
                             let focus = GetFocus();
                             let inside = !focus.is_invalid() && GetAncestor(focus, GA_ROOT) == hwnd;
                             if !inside {
-                                let _ = SetFocus(Some(app.command));
+                                app.focus_section();
                             }
                         }
                     }
@@ -1972,6 +2025,19 @@ mod ui {
             let _ = DeleteObject(HGDIOBJ(pen.0));
         }
     }
+
+    #[cfg(test)]
+    mod ellipsis {
+        #[test]
+        fn a_label_that_does_not_fit_ends_in_an_ellipsis() {
+            // 0x4000 is DT_PATH_ELLIPSIS: it shortens a path and leaves plain
+            // text clipped mid-letter, with no "…". The end ellipsis is 0x8000.
+            assert_eq!(
+                super::END_ELLIPSIS,
+                windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS.0
+            );
+        }
+    }
 }
 
 #[cfg(all(windows, test))]
@@ -2139,6 +2205,78 @@ mod ui_tests {
             runs,
             vec![Event::Run("hello".into())],
             "Enter runs the command, as Run does"
+        );
+    }
+
+    #[test]
+    fn enter_in_settings_does_not_run_the_hidden_command() {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{GetFocus, VK_RETURN},
+            WindowsAndMessaging::{IsDialogMessageW, MSG, SetWindowTextW},
+        };
+        let events = Events::default();
+        let window = AppWindow::create(events.clone(), 96, None).expect("the app window");
+        window.open();
+        // A command the user ran earlier stays in the box.
+        unsafe {
+            let _ = SetWindowTextW(
+                window.command(),
+                windows::core::w!("delete the old invoices"),
+            );
+        }
+        let (width, height) = client(window);
+        click(window, layout(width, height, 96, Section::Home).nav[3].1);
+        pump();
+        let _ = events.take();
+        let enter = MSG {
+            hwnd: unsafe { GetFocus() },
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_RETURN.0 as usize),
+            lParam: LPARAM(0),
+            ..Default::default()
+        };
+        unsafe {
+            let _ =
+                window.dialog_message(&enter) || IsDialogMessageW(window.hwnd(), &enter).as_bool();
+        }
+        pump();
+        let runs: Vec<Event> = events
+            .take()
+            .into_iter()
+            .filter(|event| matches!(event, Event::Run(_)))
+            .collect();
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert!(
+            runs.is_empty(),
+            "Enter on Settings ran the hidden command box: {runs:?}"
+        );
+    }
+
+    #[test]
+    fn reopening_on_activity_does_not_focus_the_hidden_command_box() {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::IsWindowVisible,
+        };
+        let window = open(96);
+        let (width, height) = client(window);
+        click(window, layout(width, height, 96, Section::Home).nav[1].1);
+        pump();
+        window.hide();
+        pump();
+        window.open();
+        pump();
+        let focus = unsafe { GetFocus() };
+        let visible = unsafe { IsWindowVisible(focus) }.as_bool();
+        let is_command = focus == window.command();
+        let search = window.search();
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert!(
+            visible,
+            "the caret is in a hidden control (command box: {is_command})"
+        );
+        assert_eq!(
+            focus, search,
+            "reopening on Activity puts the caret in the search box"
         );
     }
 

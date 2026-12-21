@@ -42,13 +42,10 @@ impl App {
                 Some(WPARAM(self.fonts.body.0 as usize)),
                 Some(LPARAM(1)),
             );
-            // "Search" waits in the empty box, even while it has the caret.
-            SendMessageW(
-                self.search,
-                EM_SETCUEBANNER,
-                Some(WPARAM(1)),
-                Some(LPARAM(wide(SEARCH_HINT).as_ptr() as isize)),
-            );
+            // "Search" waits in the empty box, drawn by the box itself:
+            // EM_SETCUEBANNER does nothing without a comctl32 v6 manifest.
+            let old = SetWindowLongPtrW(self.search, GWLP_WNDPROC, search_proc as *const () as isize);
+            SetWindowLongPtrW(self.search, GWLP_USERDATA, old);
         }
     }
 
@@ -472,6 +469,26 @@ impl App {
         self.arm_timer();
     }
 
+    /// Where the caret goes when a section opens or is entered: the section's
+    /// own control, never one that is hidden. Settings' switches are painted,
+    /// so their page keeps the caret on the window itself.
+    pub(super) fn focus_section(&self) {
+        let target = match self.section {
+            Section::Home => self.command,
+            Section::ActivityLog => self.search,
+            Section::Models => self.picker,
+            Section::Settings => self.window,
+        };
+        let target = if target.is_invalid() {
+            self.window
+        } else {
+            target
+        };
+        unsafe {
+            let _ = SetFocus(Some(target));
+        }
+    }
+
     /// The Activity section was entered, or left: its timer runs only there.
     pub(super) fn section_changed(&mut self) {
         if self.section == Section::ActivityLog {
@@ -506,6 +523,60 @@ impl App {
                 let _ = InvalidateRect(Some(self.window), None, false);
             }
         }
+    }
+}
+
+/// The search box's own procedure, chained over the edit's: it draws the
+/// "Search" hint itself, since EM_SETCUEBANNER does nothing without a
+/// comctl32 v6 manifest. The edit's own procedure is kept in its user data.
+unsafe extern "system" fn search_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let old = std::mem::transmute::<isize, WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        let result = CallWindowProcW(old, hwnd, message, wparam, lparam);
+        match message {
+            WM_PAINT => {
+                let hdc = GetDC(Some(hwnd));
+                search_cue(hwnd, hdc);
+                let _ = ReleaseDC(Some(hwnd), hdc);
+            }
+            WM_PRINTCLIENT => search_cue(hwnd, HDC(wparam.0 as *mut _)),
+            // The hint comes and goes with the text and the caret.
+            WM_SETFOCUS | WM_KILLFOCUS | WM_SETTEXT => {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            _ => {}
+        }
+        result
+    }
+}
+
+/// Draw the hint in the box while it is empty and has no caret.
+unsafe fn search_cue(hwnd: HWND, hdc: HDC) {
+    unsafe {
+        if GetWindowTextLengthW(hwnd) != 0 || GetFocus() == hwnd {
+            return;
+        }
+        let mut rect = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rect);
+        let font = HFONT(SendMessageW(hwnd, WM_GETFONT, None, None).0 as *mut _);
+        draw(
+            hdc,
+            font,
+            INK_3,
+            Rect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            },
+            SEARCH_HINT,
+            SINGLE | V_CENTER,
+        );
     }
 }
 
@@ -565,6 +636,98 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    /// How many pixels of the box's own paint are not its background.
+    fn ink_pixels(edit: HWND) -> usize {
+        use windows::Win32::{
+            Graphics::Gdi::{
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+                DIB_RGB_COLORS, GetDIBits,
+            },
+            UI::WindowsAndMessaging::PRF_CLIENT,
+        };
+        unsafe {
+            let mut rect = RECT::default();
+            let _ = GetClientRect(edit, &mut rect);
+            let (width, height) = (rect.right.max(1), rect.bottom.max(1));
+            let screen = GetDC(Some(edit));
+            let memory = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, width, height);
+            let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+            let _ = SendMessageW(
+                edit,
+                WM_PRINTCLIENT,
+                Some(WPARAM(memory.0 as usize)),
+                Some(LPARAM(PRF_CLIENT as isize)),
+            );
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pixels = vec![0u8; (width * height * 4) as usize];
+            let lines = GetDIBits(
+                memory,
+                bitmap,
+                0,
+                height as u32,
+                Some(pixels.as_mut_ptr() as *mut _),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            SelectObject(memory, old);
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            let _ = DeleteDC(memory);
+            ReleaseDC(Some(edit), screen);
+            assert_eq!(lines, height, "the box's bitmap was not read");
+            // The background is the commonest colour; every other pixel is ink.
+            let mut counts = std::collections::HashMap::new();
+            for pixel in pixels.chunks(4) {
+                *counts.entry([pixel[0], pixel[1], pixel[2]]).or_insert(0) += 1;
+            }
+            let background = counts
+                .iter()
+                .max_by_key(|(_, count)| **count)
+                .map(|(color, _)| *color)
+                .unwrap_or_default();
+            pixels
+                .chunks(4)
+                .filter(|pixel| [pixel[0], pixel[1], pixel[2]] != background)
+                .count()
+        }
+    }
+
+    #[test]
+    fn the_search_box_shows_a_visible_cue_when_empty() {
+        let window = AppWindow::create(Events::default(), 96, None).expect("the app window");
+        window.open();
+        let (width, height) = client(window);
+        click(window, layout(width, height, 96, Section::Home).nav[1].1);
+        pump();
+        let edit = window.search();
+        // The box's own paint, as the window shows it: the hint is ink.
+        let ink = || ink_pixels(edit);
+        unsafe {
+            let _ = SetFocus(Some(window.hwnd()));
+        }
+        let unfocused = ink();
+        unsafe {
+            let _ = SetFocus(Some(edit));
+        }
+        let focused = ink();
+        let query = with_app(window, |app| app.sections.filter.query.clone());
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert!(unfocused > 0, "the empty box shows no hint");
+        assert_eq!(focused, 0, "the hint stays while the box has the caret");
+        assert!(query.is_empty(), "the hint is not the query: {query:?}");
+    }
 
     #[test]
     fn the_search_box_sends_enter_to_itself_not_to_run() {

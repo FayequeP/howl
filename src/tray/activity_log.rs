@@ -3269,6 +3269,100 @@ mod tests {
             );
             assert_eq!(lines.len(), 5, "{lines:#?}");
         }
+
+        /// The ending is the worst of every line, so a note after a stopped or
+        /// failed run never turns it into a done one.
+        #[test]
+        fn a_blocked_or_declined_or_unstarted_run_is_never_shown_as_done() {
+            use crate::log_view::{Ending, Filter, requests, visible};
+            let with_steps = |steps: Vec<TaskStep>| Task {
+                name: TASK.into(),
+                home: None,
+                steps,
+            };
+            let admin = TaskStep::Control {
+                anchor: Anchor {
+                    role: Role::Button,
+                    name: "Save".into(),
+                },
+                operation: TaskOperation::Invoke,
+                impact: Impact::AdminOrUac,
+            };
+            let rows = [
+                (
+                    "blocked",
+                    replay_logged(
+                        "d4-blocked",
+                        &with_steps(vec![open("notepad"), admin]),
+                        Answer::Approved,
+                        None,
+                    ),
+                ),
+                (
+                    "declined",
+                    replay_logged("d4-declined", &task("Delete draft"), Answer::Declined, None),
+                ),
+                (
+                    "not started",
+                    replay_logged(
+                        "d4-unstarted",
+                        &with_steps(vec![control(
+                            Role::Edit,
+                            "Text editor",
+                            TaskOperation::Set(Template::parameter("note")),
+                        )]),
+                        Answer::Approved,
+                        None,
+                    ),
+                ),
+                (
+                    "failed, then a note",
+                    logged("d4-failed-note", |desk, person| {
+                        let missing = with_steps(vec![
+                            open("notepad"),
+                            control(Role::Button, "Invest", TaskOperation::Invoke),
+                        ]);
+                        replay(
+                            &missing,
+                            desk,
+                            person,
+                            &FixedPolicy,
+                            Duration::from_millis(50),
+                        );
+                        person
+                            .log
+                            .record(Entry::note(crate::live_session::LIVE_OFF));
+                    }),
+                ),
+                (
+                    "a clean run",
+                    replay_logged("d4-done", &task("Save"), Answer::Approved, None),
+                ),
+            ];
+            for (name, lines) in &rows {
+                let entries = requests(&lines.join("\n"));
+                let last = entries.len() - 1;
+                let ending = entries[last].ending();
+                let done = visible(
+                    &entries,
+                    &Filter {
+                        ending: Some(Ending::Done),
+                        query: String::new(),
+                    },
+                );
+                let clean = *name == "a clean run";
+                assert_eq!(
+                    ending == Ending::Done,
+                    clean,
+                    "{name}: {ending:?}: {lines:#?}"
+                );
+                assert_eq!(
+                    done.contains(&last),
+                    clean,
+                    "{name} in the Done filter: {lines:#?}"
+                );
+            }
+        }
     }
 
     /// The line a correction writes holds none of its words: it can quote a secret the
