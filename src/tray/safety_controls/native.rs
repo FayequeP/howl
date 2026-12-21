@@ -1165,11 +1165,49 @@ mod tests {
             }
             3 => SEEN_STOPPED.store(controls.is_stopped(7), Ordering::SeqCst),
             _ => {
-                if let Some(dialog) = unsafe { question_window::find_open(window.0 as isize) } {
-                    post_cancel(dialog);
+                if let Some(box_) = unsafe { find_message_box(window.0 as isize) } {
+                    post_cancel(box_);
                 }
             }
         }
+    }
+
+    /// The message box on this thread owned by `owner`, for the one test that still
+    /// opens a real one.
+    unsafe fn find_message_box(owner: isize) -> Option<HWND> {
+        use windows::{
+            Win32::{
+                System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::EnumThreadWindows,
+            },
+            core::BOOL,
+        };
+        struct Search {
+            owner: isize,
+            found: Option<HWND>,
+        }
+        unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+            unsafe {
+                let search = &mut *(param.0 as *mut Search);
+                let mut class = [0u16; 16];
+                let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
+                let owned =
+                    GetWindow(hwnd, GW_OWNER).is_ok_and(|parent| parent.0 as isize == search.owner);
+                if owned && String::from_utf16_lossy(&class[..length]) == "#32770" {
+                    search.found = Some(hwnd);
+                    return BOOL(0);
+                }
+                BOOL(1)
+            }
+        }
+        let mut search = Search { owner, found: None };
+        unsafe {
+            let _ = EnumThreadWindows(
+                GetCurrentThreadId(),
+                Some(visit),
+                LPARAM(&mut search as *mut Search as isize),
+            );
+        }
+        search.found
     }
 
     fn post_cancel(dialog: HWND) {
