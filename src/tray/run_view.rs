@@ -526,6 +526,8 @@ const STEP_ROW: i32 = 44;
 const ENDING_H: i32 = 22;
 const REPLY_LABEL_H: i32 = 18;
 const REPLY_MIN: i32 = 72;
+/// One readable reply line at 96 dpi.
+const REPLY_LINE: i32 = 18;
 const REPLY_MAX: i32 = 200;
 const RECENT_ROW: i32 = 32;
 const RECENT_TITLE_H: i32 = 24;
@@ -555,10 +557,22 @@ fn kept_preview(text: &str) -> String {
     text.to_owned()
 }
 
+/// What the run view has to show, so the layout reserves only the room it needs.
+#[derive(Clone, Copy, Default)]
+pub struct Content {
+    /// The kept runs in the recent column.
+    pub recent: usize,
+    /// The step rows of the shown run.
+    pub steps: usize,
+    /// Whether the shown run has an ending line.
+    pub ending: bool,
+}
+
 /// Lay the run view out for a `width` by `height` panel at `dpi`, with `recent`
 /// runs listed.
-pub fn layout(width: i32, height: i32, dpi: i32, recent: usize) -> PanelLayout {
+pub fn layout(width: i32, height: i32, dpi: i32, content: Content) -> PanelLayout {
     let s = |value: i32| crate::models_picker::scale(dpi, value);
+    let recent = content.recent;
     let recent_left = (width - s(RECENT_W)).max(0);
     let run_right = (recent_left - s(GAP)).max(0);
     let header = boxed(0, 0, run_right, s(HEADER_H).min(height));
@@ -590,13 +604,20 @@ pub fn layout(width: i32, height: i32, dpi: i32, recent: usize) -> PanelLayout {
     );
     let steps_top = header.bottom + s(8);
     let rest = (height - steps_top).max(0);
-    // A live or waiting row comes first: the reply block takes what is left
-    // after room for one row and the two lines under it, so the smallest Home
-    // still shows the task.
-    let reserved = s(STEP_ROW) + s(4) + s(ENDING_H) + s(REPLY_LABEL_H);
+    // The reply never gives up its last readable line: a live or waiting row
+    // comes next when there is one, and the ending line takes what is left.
+    let line = s(REPLY_LINE);
+    let step_room = if content.steps > 0 {
+        s(STEP_ROW) + s(4)
+    } else {
+        0
+    };
+    let ending_room = (if content.ending { s(ENDING_H) } else { 0 })
+        .min((rest - s(REPLY_LABEL_H) - line - step_room).max(0));
+    let reserved = step_room + ending_room + s(REPLY_LABEL_H);
     let reply_h = (rest * 55 / 100)
         .clamp(s(REPLY_MIN), s(REPLY_MAX))
-        .min((rest - reserved).max(0));
+        .min((rest - reserved).max(line.min(rest)));
     let reply = boxed(0, height - reply_h, run_right, height);
     let reply_label = boxed(
         0,
@@ -606,7 +627,7 @@ pub fn layout(width: i32, height: i32, dpi: i32, recent: usize) -> PanelLayout {
     );
     let ending = boxed(
         0,
-        (reply_label.top - s(ENDING_H)).max(steps_top),
+        (reply_label.top - ending_room).max(steps_top),
         run_right,
         reply_label.top,
     );
@@ -676,30 +697,30 @@ mod ui {
     use std::{cell::RefCell, mem::size_of, sync::Arc};
     use windows::{
         Win32::{
-            Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+            Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
             Graphics::Gdi::{
                 BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
                 CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
                 DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect,
                 GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS,
-                PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-                WHITE_BRUSH,
+                PAINTSTRUCT, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+                TRANSPARENT, WHITE_BRUSH,
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
                 Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE},
-                Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+                Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_TAB},
                 Shell::{DefSubclassProc, SetWindowSubclass},
                 WindowsAndMessaging::{
                     BN_CLICKED, BS_OWNERDRAW, CREATESTRUCTW, CreateWindowExW, DLGC_WANTALLKEYS,
                     DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, ES_AUTOVSCROLL, ES_MULTILINE,
                     ES_READONLY, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW,
-                    LoadCursorW, MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW,
+                    LoadCursorW, MSG, MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW,
                     SetWindowLongPtrW, SetWindowTextW, ShowWindow, WM_COMMAND, WM_CREATE,
-                    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETDLGCODE, WM_LBUTTONDOWN,
-                    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE,
-                    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_TABSTOP,
-                    WS_VISIBLE, WS_VSCROLL,
+                    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
+                    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
+                    WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+                    WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
                 },
             },
         },
@@ -830,6 +851,8 @@ mod ui {
         shown_reply: String,
         /// The first step row shown.
         scroll: usize,
+        /// The first recent row shown when the column cannot hold them all.
+        recent_scroll: usize,
         /// A recent row under the mouse.
         hover: Option<u64>,
         leaving: bool,
@@ -837,8 +860,23 @@ mod ui {
 
     impl State {
         fn layout(&self, client: RECT) -> PanelLayout {
-            let recent = self.runs.lock().recent().count().min(RECENT_LIMIT);
-            layout(client.right, client.bottom, self.dpi, recent)
+            let log = self.runs.lock();
+            layout(client.right, client.bottom, self.dpi, self.content(&log))
+        }
+
+        /// What the shown run and the recent column have, for the layout.
+        fn content(&self, log: &RunLog) -> Content {
+            let shown = log.shown();
+            Content {
+                recent: log.recent().count().min(RECENT_LIMIT),
+                steps: shown.map_or(0, |run| run.steps.len()),
+                ending: shown.is_some_and(|run| !run.ending.is_empty()),
+            }
+        }
+
+        /// The first recent row shown: the scroll, held to what the column can hold.
+        fn recent_offset(&self, rows: usize, count: usize) -> usize {
+            self.recent_scroll.min(count.saturating_sub(rows))
         }
 
         fn layout_children(&self) {
@@ -1089,7 +1127,8 @@ mod ui {
                 SINGLE | V_CENTER,
             );
             let shown = log.shown().map(|run| run.id);
-            for (row, run) in layout.recent.iter().zip(log.recent()) {
+            let offset = self.recent_offset(layout.recent.len(), log.recent().count());
+            for (row, run) in layout.recent.iter().zip(log.recent().skip(offset)) {
                 if Some(run.id) == shown {
                     fill(hdc, *row, SUNK);
                 } else if self.hover == Some(run.id) {
@@ -1432,6 +1471,7 @@ mod ui {
                     stamp: (0, 0),
                     shown_reply: String::new(),
                     scroll: 0,
+                    recent_scroll: 0,
                     hover: None,
                     leaving: false,
                 }));
@@ -1531,6 +1571,14 @@ mod ui {
                 .unwrap_or(0)
         }
 
+        /// The first recent row shown, for tests.
+        #[cfg(test)]
+        pub fn recent_scroll(self) -> usize {
+            state_of(self.window)
+                .and_then(|holder| holder.try_borrow().ok().map(|state| state.recent_scroll))
+                .unwrap_or(0)
+        }
+
         #[cfg_attr(not(test), allow(dead_code))]
         pub fn reply(self) -> HWND {
             state_of(self.window)
@@ -1580,8 +1628,8 @@ mod ui {
     }
 
     /// The reply is a multiline edit, and one of those takes Tab as text even
-    /// when it is read-only, so the dialog manager never moves off it. It says
-    /// it wants no Tab: the arrows and the characters it does want stay.
+    /// when it is read-only, so the dialog manager never moves off it. It gives
+    /// up Tab alone: the arrows, the characters and Enter it does want stay.
     unsafe extern "system" fn reply_subclass(
         hwnd: HWND,
         message: u32,
@@ -1593,11 +1641,17 @@ mod ui {
         unsafe {
             let answer = DefSubclassProc(hwnd, message, wparam, lparam);
             if message == WM_GETDLGCODE {
-                let code = answer.0;
-                return LRESULT(
-                    (code & !(DLGC_WANTALLKEYS as isize))
-                        | (DLGC_WANTARROWS | DLGC_WANTCHARS) as isize,
-                );
+                let pending = lparam.0 as *const MSG;
+                let tab = !pending.is_null()
+                    && (*pending).message == WM_KEYDOWN
+                    && (*pending).wParam.0 == VK_TAB.0 as usize;
+                if tab {
+                    let code = answer.0;
+                    return LRESULT(
+                        (code & !(DLGC_WANTALLKEYS as isize))
+                            | (DLGC_WANTARROWS | DLGC_WANTCHARS) as isize,
+                    );
+                }
             }
             answer
         }
@@ -1755,17 +1809,12 @@ mod ui {
                         let mut client = RECT::default();
                         let _ = GetClientRect(hwnd, &mut client);
                         let layout = state.layout(client);
+                        let ids: Vec<u64> = state.runs.lock().recent().map(|run| run.id).collect();
+                        let offset = state.recent_offset(layout.recent.len(), ids.len());
                         let id = layout
                             .recent
                             .iter()
-                            .zip(
-                                state
-                                    .runs
-                                    .lock()
-                                    .recent()
-                                    .map(|run| run.id)
-                                    .collect::<Vec<_>>(),
-                            )
+                            .zip(ids.into_iter().skip(offset))
                             .find(|(row, _)| row.contains(x, y))
                             .map(|(_, id)| id);
                         if let Some(id) = id {
@@ -1788,10 +1837,11 @@ mod ui {
                         let _ = GetClientRect(hwnd, &mut client);
                         let layout = state.layout(client);
                         let ids: Vec<u64> = state.runs.lock().recent().map(|run| run.id).collect();
+                        let offset = state.recent_offset(layout.recent.len(), ids.len());
                         let hover = layout
                             .recent
                             .iter()
-                            .zip(ids)
+                            .zip(ids.into_iter().skip(offset))
                             .find(|(row, _)| row.contains(x, y))
                             .map(|(_, id)| id);
                         if state.hover != hover {
@@ -1824,15 +1874,30 @@ mod ui {
                     if let Some(holder) = state_of(hwnd)
                         && let Ok(mut state) = holder.try_borrow_mut()
                     {
+                        let mut client = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut client);
+                        // The wheel is in screen coordinates: where it is decides
+                        // whether the recent list or the steps scroll.
+                        let (x, y) = point(lparam);
+                        let mut at = POINT { x, y };
+                        let _ = ScreenToClient(hwnd, &mut at);
+                        let layout = state.layout(client);
                         // One row a notch: a page-sized jump can skip a row that
                         // never shows.
-                        let shown = {
-                            let mut client = RECT::default();
-                            let _ = GetClientRect(hwnd, &mut client);
-                            state.layout(client).rows.len().max(1) as i32
-                        };
-                        let stride = shown.min(2);
-                        state.scroll_by(-delta / crate::models_picker::WHEEL_NOTCH * stride);
+                        let notch = -delta / crate::models_picker::WHEEL_NOTCH;
+                        if at.x >= layout.recent_title.left {
+                            let count = state.runs.lock().recent().count().min(RECENT_LIMIT);
+                            let most = count.saturating_sub(layout.recent.len());
+                            let next =
+                                (state.recent_scroll as i32 + notch).clamp(0, most as i32) as usize;
+                            if next != state.recent_scroll {
+                                state.recent_scroll = next;
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        } else {
+                            let stride = layout.rows.len().clamp(1, 2) as i32;
+                            state.scroll_by(notch * stride);
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -2075,7 +2140,18 @@ mod ui_tests {
         running(&runs);
         panel.refresh();
         let (width, height) = client(panel.hwnd());
-        let shown = layout(width, height, 96, 1).rows.len();
+        let shown = layout(
+            width,
+            height,
+            96,
+            Content {
+                recent: 1,
+                steps: 3,
+                ending: false,
+            },
+        )
+        .rows
+        .len();
         if shown >= 3 {
             close(window);
             return;
@@ -2144,7 +2220,19 @@ mod ui_tests {
         panel.refresh();
         assert_eq!(text(panel.reply()), "second");
         let (width, height) = client(panel.hwnd());
-        click(panel.hwnd(), layout(width, height, 96, 2).recent[1]);
+        click(
+            panel.hwnd(),
+            layout(
+                width,
+                height,
+                96,
+                Content {
+                    recent: 2,
+                    ..Default::default()
+                },
+            )
+            .recent[1],
+        );
         unsafe {
             let _ = RedrawWindow(
                 Some(window.hwnd()),
@@ -2174,7 +2262,15 @@ mod ui_tests {
         }
         panel.refresh();
         let (width, height) = client(panel.hwnd());
-        let layout = layout(width, height, 96, RECENT_LIMIT);
+        let layout = layout(
+            width,
+            height,
+            96,
+            Content {
+                recent: RECENT_LIMIT,
+                ..Default::default()
+            },
+        );
         // The second row is run 11, the second newest of the ten kept.
         click(panel.hwnd(), layout.recent[1]);
         let shown = runs.lock().shown().map(|run| run.id);
@@ -2229,7 +2325,11 @@ mod ui_tests {
                 home.content.width(),
                 home.content.height(),
                 dpi,
-                RECENT_LIMIT,
+                Content {
+                    recent: RECENT_LIMIT,
+                    steps: 1,
+                    ending: true,
+                },
             );
             {
                 let mut log = runs.lock();
@@ -2321,6 +2421,180 @@ mod ui_tests {
             let size = std::fs::metadata(file).expect("a written PNG").len();
             assert!(size > 1000, "{} is {size} bytes", file.display());
         }
+    }
+    /// A wheel notch over a point, in the screen coordinates the message carries.
+    fn wheel(window: HWND, x: i32, y: i32, delta: i32) {
+        use windows::Win32::{
+            Foundation::POINT, Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::WM_MOUSEWHEEL,
+        };
+        let mut at = POINT { x, y };
+        unsafe {
+            let _ = ClientToScreen(window, &mut at);
+            SendMessageW(
+                window,
+                WM_MOUSEWHEEL,
+                Some(WPARAM((((delta as i16) as u16) as usize) << 16)),
+                Some(LPARAM(((at.y as isize) << 16) | (at.x as isize & 0xffff))),
+            );
+        }
+    }
+
+    #[test]
+    fn all_ten_recent_runs_are_selectable_at_clamped_dpi() {
+        for (width, height, dpi) in [(1008, 681, 144), (720, 480, 96)] {
+            let runs = Arc::new(Runs::default());
+            let (window, panel) = open(dpi, &runs);
+            let home =
+                crate::app_window::layout(width, height, dpi, crate::app_window::Section::Home);
+            panel.place(home.content);
+            {
+                let mut log = runs.lock();
+                for n in 1..=10u64 {
+                    log.begin(n, None, at(), now());
+                    log.preview("Step 1 of 2: click Save (button)");
+                    log.entry(&done_step("click Save", "Save"));
+                    log.end(
+                        n,
+                        Ending::of(End::Done, &format!("Finished task {n}.")),
+                        now(),
+                    );
+                }
+            }
+            panel.refresh();
+            let (panel_width, panel_height) = client(panel.hwnd());
+            let layout = || {
+                layout(
+                    panel_width,
+                    panel_height,
+                    dpi,
+                    Content {
+                        recent: RECENT_LIMIT,
+                        steps: 2,
+                        ending: true,
+                    },
+                )
+            };
+            let mut picked: Vec<u64> = Vec::new();
+            for _ in 0..RECENT_LIMIT {
+                for row in layout().recent {
+                    click(panel.hwnd(), row);
+                    if let Some(run) = runs.lock().shown()
+                        && !picked.contains(&run.id)
+                    {
+                        picked.push(run.id);
+                    }
+                }
+                if picked.len() == RECENT_LIMIT {
+                    break;
+                }
+                let last = *layout().recent.last().expect("a recent row");
+                wheel(
+                    panel.hwnd(),
+                    (last.left + last.right) / 2,
+                    (last.top + last.bottom) / 2,
+                    -120,
+                );
+                panel.refresh();
+            }
+            // The wheel over the steps still scrolls them, and each wheel leaves
+            // the other list's offset alone.
+            let recent_scroll = panel.recent_scroll();
+            let steps = layout().steps;
+            wheel(
+                panel.hwnd(),
+                (steps.left + steps.right) / 2,
+                (steps.top + steps.bottom) / 2,
+                -120,
+            );
+            let step_scroll = panel.scroll();
+            assert_eq!(
+                panel.recent_scroll(),
+                recent_scroll,
+                "{width}x{height} at {dpi} dpi: the wheel over the steps moved Recent"
+            );
+            let last = *layout().recent.last().expect("a recent row");
+            wheel(
+                panel.hwnd(),
+                (last.left + last.right) / 2,
+                (last.top + last.bottom) / 2,
+                -120,
+            );
+            let steps_after = panel.scroll();
+            let recent_after = panel.recent_scroll();
+            assert_eq!(
+                recent_after, recent_scroll,
+                "{width}x{height} at {dpi} dpi: the wheel over Recent moved past its end"
+            );
+            close(window);
+            assert_eq!(
+                picked.len(),
+                RECENT_LIMIT,
+                "{width}x{height} at {dpi} dpi: only {picked:?} of the ten runs are selectable"
+            );
+            assert_eq!(
+                steps_after, step_scroll,
+                "{width}x{height} at {dpi} dpi: the wheel over Recent moved the steps"
+            );
+        }
+    }
+
+    #[test]
+    fn a_completed_reply_shows_a_full_line_at_clamped_dpi() {
+        use windows::Win32::{
+            Graphics::Gdi::{
+                GetDC, GetTextMetricsW, HGDIOBJ, ReleaseDC, SelectObject, TEXTMETRICW,
+            },
+            UI::{
+                Controls::EM_GETFIRSTVISIBLELINE,
+                WindowsAndMessaging::{SB_LINEDOWN, WM_GETFONT, WM_SIZE, WM_VSCROLL},
+            },
+        };
+        let runs = Arc::new(Runs::default());
+        let (window, panel) = open(144, &runs);
+        let home = crate::app_window::layout(1008, 681, 144, crate::app_window::Section::Home);
+        panel.place(home.content);
+        let reply = "A full reply should be readable in this area even on the small desktop, from its first line to its last, and the rest scrolls.";
+        {
+            let mut log = runs.lock();
+            log.begin(1, None, at(), now());
+            log.end(
+                1,
+                Ending {
+                    reply: Some(reply),
+                    ..Ending::of(End::Done, "Done")
+                },
+                now(),
+            );
+        }
+        panel.refresh();
+        // The panel lays its children out on a resize, and the run changed what it shows.
+        unsafe { SendMessageW(panel.hwnd(), WM_SIZE, None, None) };
+        let edit = panel.reply();
+        assert_eq!(text(edit), reply, "the whole reply is in the edit");
+        let mut metrics = TEXTMETRICW::default();
+        unsafe {
+            let dc = GetDC(Some(edit));
+            let font = SendMessageW(edit, WM_GETFONT, None, None);
+            let old = SelectObject(dc, HGDIOBJ(font.0 as *mut _));
+            assert!(GetTextMetricsW(dc, &mut metrics).as_bool());
+            SelectObject(dc, old);
+            ReleaseDC(Some(edit), dc);
+        }
+        let first = unsafe { SendMessageW(edit, EM_GETFIRSTVISIBLELINE, None, None) }.0;
+        unsafe { SendMessageW(edit, WM_VSCROLL, Some(WPARAM(SB_LINEDOWN.0 as usize)), None) };
+        let after = unsafe { SendMessageW(edit, EM_GETFIRSTVISIBLELINE, None, None) }.0;
+        let (_, reply_height) = client(edit);
+        close(window);
+        assert!(
+            reply_height >= metrics.tmHeight,
+            "the reply is {reply_height}px high for a {}px line",
+            metrics.tmHeight
+        );
+        assert!(
+            after > first,
+            "the reply does not scroll: line {first} stays {after}"
+        );
     }
 }
 
@@ -2640,7 +2914,15 @@ mod tests {
         for dpi in [96, 120, 144] {
             for (width, height) in [(720, 300), (720, 480), (960, 600)] {
                 let (width, height) = (scale(dpi, width), scale(dpi, height));
-                let layout = layout(width, height, dpi, RECENT_LIMIT);
+                let layout = layout(
+                    width,
+                    height,
+                    dpi,
+                    Content {
+                        recent: RECENT_LIMIT,
+                        ..Default::default()
+                    },
+                );
                 let inside = |rect: Rect| {
                     rect.left >= 0
                         && rect.top >= 0
@@ -2707,7 +2989,11 @@ mod tests {
                 home.content.width(),
                 home.content.height(),
                 dpi,
-                RECENT_LIMIT,
+                Content {
+                    recent: RECENT_LIMIT,
+                    steps: 1,
+                    ending: false,
+                },
             );
             assert!(
                 !panel.rows.is_empty(),
@@ -2802,7 +3088,10 @@ mod tests {
             home.content.width(),
             home.content.height(),
             96,
-            RECENT_LIMIT,
+            Content {
+                recent: RECENT_LIMIT,
+                ..Default::default()
+            },
         );
         assert_eq!(
             panel.recent.len(),

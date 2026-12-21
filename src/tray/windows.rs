@@ -5940,7 +5940,16 @@ $form.Controls.Add($edit)
         let mut client = RECT::default();
         unsafe { GetClientRect(panel.hwnd(), &mut client).expect("the panel's size") };
         let dpi = unsafe { GetDpiForSystem() } as i32;
-        let row = crate::run_view::layout(client.right, client.bottom, dpi, 2).recent[1];
+        let row = crate::run_view::layout(
+            client.right,
+            client.bottom,
+            dpi,
+            crate::run_view::Content {
+                recent: 2,
+                ..Default::default()
+            },
+        )
+        .recent[1];
         let (x, y) = ((row.left + row.right) / 2, (row.top + row.bottom) / 2);
         let panel_hwnd = panel.hwnd().0 as isize;
         let edit_hwnd = panel.reply().0 as isize;
@@ -7494,6 +7503,67 @@ $form.Height = 320
         assert!(window.is_visible());
         assert_eq!(app.runs.lock().shown().map(|run| run.id), Some(7));
         unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+    }
+
+    /// Preview first holds the quick open until Go: the draft it would open is
+    /// never shown in Home, live or in the stopped run's skipped row.
+    #[test]
+    fn stopped_mail_preview_never_shows_draft() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.apply_speak_replies(false, false, false);
+        app.preview_first = true;
+        app.open_app_window();
+        app.target = None;
+        let draft = "open mailto:?body=ReviewCanary";
+        app.run_from_app(draft);
+        let id = app.active_request;
+        assert_ne!(id, 0);
+        settle(&mut app, "the real quick-open preview is present", |app| {
+            app.runs.lock().shown().is_some_and(|run| {
+                run.id == id
+                    && run
+                        .steps
+                        .iter()
+                        .any(|step| step.action.starts_with("Opening"))
+            })
+        });
+        assert!(
+            app.controls.step.is_waiting(),
+            "nothing is allowed to start before Go"
+        );
+        let live = app
+            .runs
+            .lock()
+            .shown()
+            .expect("live run")
+            .steps
+            .iter()
+            .find(|step| step.action.starts_with("Opening"))
+            .expect("quick open row")
+            .action
+            .clone();
+        app.stop_command();
+        settle(&mut app, "the unopened draft is canceled", |app| {
+            !app.voice_status.is_active()
+        });
+        app.open_app_window_on_run(id);
+        let kept = app.runs.lock().shown().expect("recent run").clone();
+        assert_eq!(
+            kept.end,
+            End::Stopped,
+            "the draft was never opened: {kept:?}"
+        );
+        assert!(kept.ending.contains("Nothing was opened"), "{kept:?}");
+        assert!(
+            !live.contains("ReviewCanary")
+                && kept
+                    .steps
+                    .iter()
+                    .all(|step| !step.action.contains("ReviewCanary")),
+            "Home exposes the draft body live ({live:?}) and keeps it after Stop: {:?}",
+            kept.steps
+        );
     }
 
     /// A Details click is for that run: it shows Home, even when the window was

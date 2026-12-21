@@ -1014,7 +1014,7 @@ impl Operator for TrayOperator<'_> {
     fn about_to_act(&mut self, planned: &Planned<'_>) -> Proceed {
         self.waited_at.get_or_insert_with(|| self.presenter.waits());
         self.presenter.about_to_act(&Preview {
-            text: planned_text(planned),
+            text: planned_text(planned, &planned.target.name),
             bounds: planned.bounds,
             approved: planned.approved,
         })
@@ -1254,10 +1254,10 @@ pub(crate) fn preview_text(target: &str, operation: &Operation) -> String {
 
 /// What the outline says about the action the loop is about to run: the gesture's own
 /// words for a gesture, else what the operation does to its target.
-pub(crate) fn planned_text(planned: &Planned<'_>) -> String {
+pub(crate) fn planned_text(planned: &Planned<'_>, target: &str) -> String {
     match planned.gesture {
-        Some(gesture) => gesture.doing(&brief(&planned.target.name, NAME_LIMIT)),
-        None => preview_text(&planned.target.name, planned.operation),
+        Some(gesture) => gesture.doing(&brief(target, NAME_LIMIT)),
+        None => preview_text(target, planned.operation),
     }
 }
 

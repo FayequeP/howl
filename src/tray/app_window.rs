@@ -2274,6 +2274,88 @@ mod ui_tests {
     }
 
     #[test]
+    fn enter_in_reply_never_submits_a_home_draft() {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_RETURN, VK_TAB},
+            WindowsAndMessaging::{IsDialogMessageW, MSG, SetWindowTextW},
+        };
+        let events = Events::default();
+        let runs = std::sync::Arc::new(crate::run_view::Runs::default());
+        let window =
+            AppWindow::create(events.clone(), 96, None, runs.clone()).expect("the app window");
+        window.open();
+        {
+            let now = std::time::Instant::now();
+            let mut log = runs.lock();
+            log.begin(1, None, std::time::SystemTime::now(), now);
+            log.end(
+                1,
+                crate::run_view::Ending::of(crate::run_view::End::Done, "A full reply."),
+                now,
+            );
+        }
+        window.note_runs();
+        let reply = window.run_view().expect("the run panel").reply();
+        // Opening queued its own events: only what the keys do is checked.
+        let _ = events.take();
+        let press = |hwnd, key: u16| {
+            let msg = MSG {
+                hwnd,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(key as usize),
+                ..Default::default()
+            };
+            unsafe {
+                let _ =
+                    window.dialog_message(&msg) || IsDialogMessageW(window.hwnd(), &msg).as_bool();
+            }
+            pump();
+        };
+        unsafe {
+            let _ = SetWindowTextW(window.command(), windows::core::w!("old fixture"));
+            let _ = SetFocus(Some(reply));
+            assert_eq!(GetFocus(), reply, "the read-only reply has the focus");
+        }
+        press(reply, VK_RETURN.0);
+        let queued = events.take();
+        assert!(
+            !queued.iter().any(|event| matches!(event, Event::Run(_))),
+            "Enter in the reply submitted the Home draft: {queued:?}"
+        );
+        // Tab still enters and leaves the reply.
+        unsafe {
+            let _ = SetFocus(Some(window.command()));
+        }
+        let mut reached = false;
+        for _ in 0..8 {
+            press(unsafe { GetFocus() }, VK_TAB.0);
+            reached |= unsafe { GetFocus() } == reply;
+            if reached {
+                break;
+            }
+        }
+        assert!(reached, "Tab reaches the reply");
+        press(reply, VK_TAB.0);
+        assert_ne!(unsafe { GetFocus() }, reply, "Tab leaves the reply");
+        // Enter in the command box still runs the draft, once.
+        unsafe {
+            let _ = SetFocus(Some(window.command()));
+        }
+        press(unsafe { GetFocus() }, VK_RETURN.0);
+        let runs: Vec<Event> = events
+            .take()
+            .into_iter()
+            .filter(|event| matches!(event, Event::Run(_)))
+            .collect();
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert_eq!(
+            runs,
+            vec![Event::Run("old fixture".into())],
+            "Enter in the command box runs the draft once"
+        );
+    }
+
+    #[test]
     fn enter_in_settings_does_not_run_the_hidden_command() {
         use windows::Win32::UI::{
             Input::KeyboardAndMouse::{GetFocus, VK_RETURN},
