@@ -4334,6 +4334,22 @@ fn with_step_limit<T>(limit: Duration, run: impl FnOnce() -> T) -> T {
     done
 }
 
+/// The one lock for tests that own the tray's process-global native state: its window
+/// class, the hooks' watch and the controls. A test that starts a tray window and a
+/// test that drives the hooks directly must never run inside each other.
+#[cfg(test)]
+fn native_state() -> &'static Mutex<()> {
+    &crate::safety_controls::native::hook_probe::SERIAL
+}
+
+/// Tries the lock a tray-window test takes, without waiting, so a test elsewhere in
+/// the tray can prove the state is still its own. Only `WouldBlock` proves that:
+/// taking it means it was free, and a poisoned lock proves nothing either way.
+#[cfg(test)]
+pub(crate) fn try_native_state() -> std::sync::TryLockResult<std::sync::MutexGuard<'static, ()>> {
+    native_state().try_lock()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4345,13 +4361,14 @@ mod tests {
         handsfree::{Listen, ListenEvent, StopDecoder, StopHearing},
     };
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
 
-    /// The Esc-twice hook reads process-wide state, so the tests that use it run one
-    /// at a time.
-    static STOP_TEST: Mutex<()> = Mutex::new(());
-
+    /// Keeps the tests that own the tray's process-global state - its window class,
+    /// the Esc-twice hook's stop window, the hooks' watch and the controls - apart.
     fn stop_test() -> std::sync::MutexGuard<'static, ()> {
-        STOP_TEST.lock().unwrap_or_else(PoisonError::into_inner)
+        native_state()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     #[test]
@@ -4924,19 +4941,17 @@ $form.Controls.Add($edit)
         assert_eq!(control_notification(WPARAM(RUN | change)), None);
     }
 
-    #[test]
-    fn command_box_and_wizard_advertise_their_default_buttons() -> Result<()> {
+    /// A command box and a wizard with their default buttons, as the tray opens them,
+    /// checking the default ids each advertises before and after its button exists.
+    /// Each run registers a class of its own, so it can run beside the tray's window.
+    fn default_buttons() -> Result<()> {
+        let mut fixture = Fixture::open()?;
         unsafe {
-            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(window_proc),
-                hInstance: instance,
-                lpszClassName: CLASS,
-                ..Default::default()
+            let layout = Layout {
+                instance: fixture.instance,
+                dpi: 96,
             };
-            assert_ne!(RegisterClassW(&class), 0);
-            let layout = Layout { instance, dpi: 96 };
-            let command = layout.window(w!("Howl test command"), 520, 100)?;
+            let command = fixture.window(w!("Howl test command"), 520, 100)?;
             let before = SendMessageW(command, DM_GETDEFID, None, None);
             layout.button(
                 command,
@@ -4948,7 +4963,7 @@ $form.Controls.Add($edit)
             )?;
             let after_command = SendMessageW(command, DM_GETDEFID, None, None);
 
-            let wizard = layout.window(w!("Howl test wizard"), 560, 100)?;
+            let wizard = fixture.window(w!("Howl test wizard"), 560, 100)?;
             layout.button(
                 wizard,
                 w!("&Next"),
@@ -4959,10 +4974,6 @@ $form.Controls.Add($edit)
             )?;
             let after_wizard = SendMessageW(wizard, DM_GETDEFID, None, None);
 
-            DestroyWindow(command)?;
-            DestroyWindow(wizard)?;
-            UnregisterClassW(CLASS, Some(instance))?;
-
             assert_eq!(before.0, 0);
             assert_eq!(after_command.0 & 0xffff, RUN as isize);
             assert_eq!(after_command.0 >> 16, DC_HASDEFID as isize);
@@ -4970,6 +4981,132 @@ $form.Controls.Add($edit)
             assert_eq!(after_wizard.0 >> 16, DC_HASDEFID as isize);
             Ok(())
         }
+    }
+
+    /// One run's own window class and windows, named for the run so it never collides
+    /// with the tray's class or with another run, and destroyed and unregistered
+    /// however the run ends.
+    struct Fixture {
+        instance: HINSTANCE,
+        name: Vec<u16>,
+        windows: Vec<HWND>,
+    }
+
+    impl Fixture {
+        fn open() -> Result<Self> {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let name: Vec<u16> = format!(
+                "HowlPCDefaultButtonsTest{}\0",
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )
+            .encode_utf16()
+            .collect();
+            unsafe {
+                let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(window_proc),
+                    hInstance: instance,
+                    lpszClassName: PCWSTR(name.as_ptr()),
+                    ..Default::default()
+                };
+                assert_ne!(RegisterClassW(&class), 0);
+                Ok(Self {
+                    instance,
+                    name,
+                    windows: Vec::new(),
+                })
+            }
+        }
+
+        unsafe fn window(&mut self, title: PCWSTR, width: i32, height: i32) -> Result<HWND> {
+            let window = unsafe {
+                CreateWindowExW(
+                    FRAME_EX,
+                    PCWSTR(self.name.as_ptr()),
+                    title,
+                    FRAME,
+                    0,
+                    0,
+                    width,
+                    height,
+                    None,
+                    None,
+                    Some(self.instance),
+                    None,
+                )
+            }?;
+            self.windows.push(window);
+            Ok(window)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            unsafe {
+                for window in self.windows.drain(..).rev() {
+                    let _ = DestroyWindow(window);
+                }
+                let _ = UnregisterClassW(PCWSTR(self.name.as_ptr()), Some(self.instance));
+            }
+        }
+    }
+
+    #[test]
+    fn command_box_and_wizard_advertise_their_default_buttons() -> Result<()> {
+        default_buttons()
+    }
+
+    /// A window of the tray's own class, open for as long as the value lives: what the
+    /// tray itself holds while any test that starts it runs.
+    struct TrayWindow {
+        instance: HINSTANCE,
+        window: HWND,
+    }
+
+    impl TrayWindow {
+        fn open() -> Result<Self> {
+            unsafe {
+                let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(window_proc),
+                    hInstance: instance,
+                    lpszClassName: CLASS,
+                    ..Default::default()
+                };
+                assert_ne!(RegisterClassW(&class), 0);
+                let window = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    CLASS,
+                    w!("Howl"),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(instance),
+                    None,
+                )?;
+                Ok(Self { instance, window })
+            }
+        }
+    }
+
+    impl Drop for TrayWindow {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.window);
+                let _ = UnregisterClassW(CLASS, Some(self.instance));
+            }
+        }
+    }
+
+    #[test]
+    fn command_and_wizard_keep_their_default_buttons_alongside_another_window() -> Result<()> {
+        let _stop = stop_test();
+        let _other = TrayWindow::open()?;
+        default_buttons()
     }
 
     #[test]

@@ -1090,6 +1090,38 @@ mod tests {
         );
     }
 
+    /// The drag owns the tray's native state - the hooks' watch, the controls and the
+    /// class its window is - so a tray-window test must wait for it, not run inside it.
+    /// Nothing here waits: the contender's answer comes from a try.
+    #[test]
+    fn no_tray_window_test_can_take_the_native_state_while_the_drag_runs() {
+        let (ended, released_at) = drag_through_the_tray(|_, now| {
+            if now == (-400, 385) {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let answer = match crate::windows::try_native_state() {
+                        Ok(guard) => {
+                            drop(guard);
+                            "took it"
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => "waited",
+                        Err(std::sync::TryLockError::Poisoned(_)) => "a poisoned lock",
+                    };
+                    let _ = sender.send(answer);
+                });
+                assert_eq!(
+                    receiver.recv().expect("the contender answers"),
+                    "waited",
+                    "the drag owns the tray's native state until it ends"
+                );
+            }
+            Vec::new()
+        });
+        // The ordinary drag, with nothing interrupted, still completes.
+        assert_eq!(ended, Ok(()));
+        assert_eq!(released_at, Some((-400, 385)));
+    }
+
     #[test]
     fn a_drag_echoed_over_remote_desktop_drops_on_its_target_in_the_tray() {
         // Windows echoes each point after Howl moved on, and the last one in the hold.
