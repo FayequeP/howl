@@ -11,8 +11,9 @@
 
 use super::{
     Held, HeldInputs, Input, InputWatch, MouseButton, PAUSED_TEXT, PREVIEW_TEXT, PauseLatch,
-    StopCheck, TaskControls, VK_ESCAPE, ask_timed, bar_origin, confirm_caption, confirm_note,
-    from_pen_or_touch, howl_input, seconds_left,
+    StopCheck, TaskControls, VK_ESCAPE, ask_timed, bar_origin, from_pen_or_touch, howl_input,
+    question::{Kind, Question},
+    question_window,
 };
 use crate::activity_log::Answer;
 use howlpc::actions::{SYNTHETIC_INPUT_TAG, is_synthetic_input};
@@ -30,14 +31,10 @@ use windows::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW, DEFAULT_CHARSET,
-            DEFAULT_PITCH, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW,
-            FW_NORMAL, FW_SEMIBOLD, GetDC, GetSysColorBrush, HFONT, OUT_DEFAULT_PRECIS, ReleaseDC,
-            SelectObject,
+            DEFAULT_PITCH, DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetSysColorBrush, HFONT,
+            OUT_DEFAULT_PRECIS,
         },
-        System::{
-            LibraryLoader::GetModuleHandleW,
-            Threading::{GetCurrentProcessId, GetCurrentThreadId},
-        },
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
         UI::{
             HiDpi::GetDpiForSystem,
             Input::KeyboardAndMouse::{
@@ -50,7 +47,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, PCWSTR, w},
+    core::{PCWSTR, w},
 };
 
 /// Posted to the owner window when the user touched the mouse or keyboard.
@@ -71,11 +68,11 @@ const STOP_ID: usize = 2;
 const GO_ID: usize = 3;
 const SKIP_ID: usize = 4;
 /// The bar's size and margin at 96 DPI.
-const BAR_SIZE: (i32, i32) = (440, 40);
-const BAR_MARGIN: i32 = 12;
+pub(super) const BAR_SIZE: (i32, i32) = (440, 40);
+pub(super) const BAR_MARGIN: i32 = 12;
 const SS_CENTERIMAGE: u32 = 0x0200;
 const SS_ENDELLIPSIS: u32 = 0x4000;
-const CONFIRM_TICK_MS: u32 = 250;
+pub(super) const CONFIRM_TICK_MS: u32 = 250;
 
 static OWNER: AtomicIsize = AtomicIsize::new(0);
 static STOP_MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -87,7 +84,6 @@ static PAUSE_POSTED: AtomicBool = AtomicBool::new(false);
 /// pointer to the box and answering it is not a touch. A click or key elsewhere still is.
 static ASKING: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
-static CONFIRMING: Mutex<Option<Confirming>> = Mutex::new(None);
 static CONTROLS: Mutex<Option<Arc<TaskControls>>> = Mutex::new(None);
 /// Stop, pause and Continue that took effect and still need the tray to show them.
 static PENDING: AtomicU8 = AtomicU8::new(0);
@@ -330,7 +326,7 @@ impl SafetyControls {
     /// before the question still holds the step after it, until Continue or Stop.
     pub unsafe fn confirm_replay_step(
         &mut self,
-        question: &str,
+        question: &Question,
         limit: Duration,
         pause: &PauseLatch,
         stop: &StopCheck,
@@ -998,111 +994,43 @@ unsafe extern "system" fn bar_proc(
     }
 }
 
-struct Confirming {
-    owner: isize,
-    started: Instant,
-    limit: Duration,
-    timer: usize,
-    stop: StopCheck,
-    /// The button id the timer sends to close the box: Cancel, or No.
-    close: usize,
-}
-
-/// Show a timed box whose caption counts down, and return whether its first button was
-/// clicked and how long it was open. When `limit` passes with no answer, or `stop` is
-/// stopped, the timer presses the button `close` itself.
-unsafe fn timed_box(
-    owner: HWND,
-    question: &str,
-    limit: Duration,
-    stop: &StopCheck,
-    style: MESSAGEBOX_STYLE,
-    close: usize,
-    first: MESSAGEBOX_RESULT,
-) -> (bool, Duration) {
-    unsafe {
-        let text: Vec<u16> = format!("{question}\r\n\r\n{}", confirm_note(limit))
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let caption: Vec<u16> = confirm_caption(seconds_left(Duration::ZERO, limit))
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let started = Instant::now();
-        ASKING.store(true, Ordering::SeqCst);
-        let timer = SetTimer(None, 0, CONFIRM_TICK_MS, Some(confirm_tick));
-        *CONFIRMING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Confirming {
-            owner: owner.0 as isize,
-            started,
-            limit,
-            timer,
-            stop: stop.clone(),
-            close,
-        });
-        let result = MessageBoxW(
-            Some(owner),
-            PCWSTR(text.as_ptr()),
-            PCWSTR(caption.as_ptr()),
-            style,
-        );
-        let waited = started.elapsed();
-        CONFIRMING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if timer != 0 {
-            let _ = KillTimer(None, timer);
-        }
-        end_asking();
-        (result == first, waited)
-    }
-}
-
-/// Ask with OK and Cancel, Cancel the default. The caption counts down; when `limit`
-/// passes with no answer, or the request `stop` follows is stopped, the box presses
-/// Cancel itself. Only OK clicked in time, before any Stop, approves; a stopped request
-/// opens no box. `settle` runs after a close without OK, as in [`ask_timed`].
+/// Ask with the Howl dialog: No is the default and focused, Enter and Esc mean No,
+/// and the caption counts down. When `limit` passes with no answer, or the request
+/// `stop` follows is stopped, the dialog closes itself as No. Only Yes clicked or
+/// pressed in time, before any Stop, approves; a stopped request opens no dialog.
+/// `settle` runs after a close without Yes, as in [`ask_timed`].
 pub unsafe fn confirm_timed(
     owner: HWND,
-    question: &str,
+    question: &Question,
     limit: Duration,
     stop: &StopCheck,
     settle: impl FnOnce(),
 ) -> Answer {
-    let show = || unsafe {
-        timed_box(
-            owner,
-            question,
-            limit,
-            stop,
-            MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-            IDCANCEL.0 as usize,
-            IDOK,
-        )
+    let show = || {
+        ASKING.store(true, Ordering::SeqCst);
+        let shown =
+            unsafe { question_window::ask(Some(owner), question, Some(limit), stop, true, true) };
+        end_asking();
+        shown
     };
     ask_timed(stop, limit, show, settle)
 }
 
-/// Ask with Yes and No, No the default, and the same countdown and stop check as
-/// [`confirm_timed`]: when `stop` is stopped while the box is open, it presses No.
-/// True only for Yes clicked in time, before any Stop.
+/// Ask with the dialog, No the default, and the same countdown and stop check as
+/// [`confirm_timed`]: when `stop` is stopped while it is open, it closes as No.
+/// True only for Yes in time, before any Stop.
 pub unsafe fn confirm_yes_no(
     owner: HWND,
-    question: &str,
+    question: &Question,
     limit: Duration,
     stop: &StopCheck,
 ) -> bool {
-    let show = || unsafe {
-        timed_box(
-            owner,
-            question,
-            limit,
-            stop,
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-            IDNO.0 as usize,
-            IDYES,
-        )
+    let show = || {
+        ASKING.store(true, Ordering::SeqCst);
+        let shown =
+            unsafe { question_window::ask(Some(owner), question, Some(limit), stop, true, true) };
+        end_asking();
+        shown
     };
     ask_timed(stop, limit, show, || {}) == Answer::Approved
 }
@@ -1120,376 +1048,36 @@ fn end_asking() {
     ASKING.store(false, Ordering::SeqCst);
 }
 
-unsafe extern "system" fn confirm_tick(_: HWND, _: u32, _: usize, _: u32) {
-    unsafe {
-        let (owner, left, timer, stopped, close) = {
-            let confirming = CONFIRMING.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(confirming) = confirming.as_ref() else {
-                return;
-            };
-            (
-                confirming.owner,
-                seconds_left(confirming.started.elapsed(), confirming.limit),
-                confirming.timer,
-                confirming.stop.stopped(),
-                confirming.close,
-            )
-        };
-        let Some(dialog) = find_box(owner) else {
-            return;
-        };
-        if left == 0 || stopped {
-            let _ = KillTimer(None, timer);
-            let _ = PostMessageW(Some(dialog), WM_COMMAND, WPARAM(close), LPARAM(0));
-        } else {
-            let caption: Vec<u16> = confirm_caption(left).encode_utf16().chain([0]).collect();
-            let _ = SetWindowTextW(dialog, PCWSTR(caption.as_ptr()));
-        }
-    }
-}
-
-/// The message box on this thread owned by `owner`.
-unsafe fn find_box(owner: isize) -> Option<HWND> {
-    struct Search {
-        owner: isize,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
-        unsafe {
-            let search = &mut *(param.0 as *mut Search);
-            let mut class = [0u16; 16];
-            let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
-            let owned =
-                GetWindow(hwnd, GW_OWNER).is_ok_and(|parent| parent.0 as isize == search.owner);
-            if owned && String::from_utf16_lossy(&class[..length]) == "#32770" {
-                search.found = Some(hwnd);
-                return BOOL(0);
-            }
-            BOOL(1)
-        }
-    }
-    let mut search = Search { owner, found: None };
-    unsafe {
-        let _ = EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(visit),
-            LPARAM(&mut search as *mut Search as isize),
-        );
-    }
-    search.found
-}
-
-const QUESTION_CLASS: PCWSTR = w!("HowlPCJobQuestion");
-/// The question window's width and spacing at 96 DPI.
-const QUESTION_WIDTH: i32 = 380;
-const QUESTION_PAD: i32 = 12;
-const QUESTION_BUTTON: (i32, i32) = (80, 28);
-const SS_NOPREFIX: u32 = 0x0080;
-
-/// The open job question on this thread: the question runs its own loop on its own
-/// thread, so each thread has at most one.
-struct Questioning {
-    started: Instant,
-    limit: Duration,
-    stop: StopCheck,
-    clicked_ok: bool,
-}
-
-thread_local! {
-    static QUESTION: std::cell::RefCell<Option<Questioning>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Ask a background job's question with OK and Cancel, Cancel the default, in a
-/// small window that never takes the focus: the user keeps typing where they are, and a
-/// click on it does not activate it, like the Stop bar. The caption counts down; when
-/// `limit` passes with no answer, or the job `stop` follows is stopped, it closes as no.
-/// Only OK clicked in time, before any Stop, approves, and a window that cannot open is
-/// a no. It runs its own message loop on the calling thread, so call it off the tray's
-/// loop, which then keeps running while the question waits.
-pub fn ask_without_focus(question: &str, limit: Duration, stop: &StopCheck) -> Answer {
+/// Ask a background job's question in the same dialog, in a window that never takes
+/// the focus: the user keeps typing where they are, and a click on it does not
+/// activate it, like the Stop bar. The caption counts down; when `limit` passes with
+/// no answer, or the job `stop` follows is stopped, it closes as No. Only Yes clicked
+/// in time, before any Stop, approves, and a window that cannot open is a no. It runs
+/// its own message loop on the calling thread, so call it off the tray's loop, which
+/// then keeps running while the question waits.
+pub fn ask_without_focus(question: &Question, limit: Duration, stop: &StopCheck) -> Answer {
     ask_timed(
         stop,
         limit,
-        || unsafe { show_question(question, limit, stop) },
+        || unsafe { question_window::ask(None, question, Some(limit), stop, false, false) },
         || {},
     )
 }
 
-unsafe fn show_question(question: &str, limit: Duration, stop: &StopCheck) -> (bool, Duration) {
-    let started = Instant::now();
-    QUESTION.with(|open| {
-        *open.borrow_mut() = Some(Questioning {
-            started,
-            limit,
-            stop: stop.clone(),
-            clicked_ok: false,
-        })
-    });
-    unsafe {
-        if let Some((window, font)) = create_question(question, limit) {
-            let mut message = MSG::default();
-            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-            if IsWindow(Some(window)).as_bool() {
-                let _ = DestroyWindow(window);
-            }
-            let _ = DeleteObject(font.into());
-        }
-    }
-    let clicked_ok = QUESTION.with(|open| {
-        open.borrow_mut()
-            .take()
-            .is_some_and(|question| question.clicked_ok)
-    });
-    (clicked_ok, started.elapsed())
-}
-
-/// The question window, shown without activation above the Stop bar's corner.
-unsafe fn create_question(question: &str, limit: Duration) -> Option<(HWND, HFONT)> {
-    unsafe {
-        let instance = HINSTANCE(GetModuleHandleW(None).ok()?.0);
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(question_proc),
-            hInstance: instance,
-            hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
-            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
-            lpszClassName: QUESTION_CLASS,
-            ..Default::default()
-        };
-        // A second registration fails harmlessly when another question opens.
-        RegisterClassW(&class);
-        let dpi = GetDpiForSystem() as i32;
-        let scale = |value: i32| (value * dpi + 48) / 96;
-        let font = CreateFontW(
-            -scale(14),
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH.0.into(),
-            w!("Segoe UI"),
-        );
-        let mut text: Vec<u16> = format!("{question}\r\n\r\n{}", confirm_note(limit))
-            .encode_utf16()
-            .collect();
-        let text_width = scale(QUESTION_WIDTH - 2 * QUESTION_PAD);
-        let mut measured = RECT {
-            right: text_width,
-            ..Default::default()
-        };
-        let screen = GetDC(None);
-        let previous = SelectObject(screen, font.into());
-        DrawTextW(
-            screen,
-            &mut text,
-            &mut measured,
-            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
-        );
-        SelectObject(screen, previous);
-        ReleaseDC(None, screen);
-        text.push(0);
-        let text_height = measured.bottom.max(scale(20));
-        let pad = scale(QUESTION_PAD);
-        let (button_width, button_height) = (scale(QUESTION_BUTTON.0), scale(QUESTION_BUTTON.1));
-        let client = (
-            scale(QUESTION_WIDTH),
-            pad + text_height + pad + button_height + pad,
-        );
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let mut frame = RECT {
-            right: client.0,
-            bottom: client.1,
-            ..Default::default()
-        };
-        let _ = AdjustWindowRectEx(&mut frame, style, false, ex_style);
-        let size = (frame.right - frame.left, frame.bottom - frame.top);
-        let caption: Vec<u16> = confirm_caption(seconds_left(Duration::ZERO, limit))
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let window = CreateWindowExW(
-            ex_style,
-            QUESTION_CLASS,
-            PCWSTR(caption.as_ptr()),
-            style,
-            0,
-            0,
-            size.0,
-            size.1,
-            None,
-            None,
-            Some(instance),
-            None,
-        );
-        let Ok(window) = window else {
-            let _ = DeleteObject(font.into());
-            return None;
-        };
-        let child = |class: PCWSTR, text: PCWSTR, style: u32, rect: [i32; 4], id: i32| {
-            let [x, y, width, height] = rect;
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                class,
-                text,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(style),
-                x,
-                y,
-                width,
-                height,
-                Some(window),
-                Some(HMENU(id as isize as *mut _)),
-                Some(instance),
-                None,
-            )
-            .ok()?;
-            SendMessageW(
-                hwnd,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
-            Some(hwnd)
-        };
-        let buttons_y = pad + text_height + pad;
-        let cancel_x = client.0 - pad - button_width;
-        let built = child(
-            w!("STATIC"),
-            PCWSTR(text.as_ptr()),
-            SS_NOPREFIX,
-            [pad, pad, text_width, text_height],
-            0,
-        )
-        .and(child(
-            w!("BUTTON"),
-            w!("Cancel"),
-            BS_DEFPUSHBUTTON as u32,
-            [cancel_x, buttons_y, button_width, button_height],
-            IDCANCEL.0,
-        ))
-        .and(child(
-            w!("BUTTON"),
-            w!("OK"),
-            BS_PUSHBUTTON as u32,
-            [
-                cancel_x - scale(8) - button_width,
-                buttons_y,
-                button_width,
-                button_height,
-            ],
-            IDOK.0,
-        ));
-        if built.is_none() || SetTimer(Some(window), 1, CONFIRM_TICK_MS, None) == 0 {
-            let _ = DestroyWindow(window);
-            let _ = DeleteObject(font.into());
-            return None;
-        }
-        let mut work = RECT::default();
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&mut work as *mut RECT).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-        // Above the Stop bar's place, so the two never cover each other.
-        let above_bar = work.bottom - scale(BAR_SIZE.1 + BAR_MARGIN);
-        let (x, y) = bar_origin(
-            [work.left, work.top, work.right, above_bar],
-            size,
-            scale(BAR_MARGIN),
-        );
-        let _ = SetWindowPos(
-            window,
-            Some(HWND_TOP),
-            x,
-            y,
-            size.0,
-            size.1,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        Some((window, font))
-    }
-}
-
-unsafe extern "system" fn question_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        match message {
-            // A click on the question must not take focus from where the user works.
-            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            WM_COMMAND => {
-                let id = (wparam.0 & 0xffff) as i32;
-                if id == IDOK.0 || id == IDCANCEL.0 {
-                    QUESTION.with(|open| {
-                        if let Some(question) = open.borrow_mut().as_mut() {
-                            question.clicked_ok = id == IDOK.0;
-                        }
-                    });
-                    let _ = DestroyWindow(hwnd);
-                }
-                LRESULT(0)
-            }
-            WM_TIMER => {
-                let state = QUESTION.with(|open| {
-                    open.borrow().as_ref().map(|question| {
-                        (
-                            seconds_left(question.started.elapsed(), question.limit),
-                            question.stop.stopped(),
-                        )
-                    })
-                });
-                match state {
-                    Some((left, false)) if left > 0 => {
-                        let caption: Vec<u16> =
-                            confirm_caption(left).encode_utf16().chain([0]).collect();
-                        let _ = SetWindowTextW(hwnd, PCWSTR(caption.as_ptr()));
-                    }
-                    _ => {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                }
-                LRESULT(0)
-            }
-            // The close button is a Cancel.
-            WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                let _ = KillTimer(Some(hwnd), 1);
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, message, wparam, lparam),
-        }
-    }
-}
-
 /// Ask before clearing the log: it is the user's record and cannot be brought back.
+/// Like every other approval it has CONFIRM_TIMEOUT to answer; no answer, or a click
+/// after that, keeps the log.
 pub unsafe fn confirm_clear(owner: HWND) -> bool {
+    let question = Question::of(Kind::Clear);
+    let stop = StopCheck::never();
+    let limit = crate::safety_controls::CONFIRM_TIMEOUT;
     unsafe {
-        MessageBoxW(
-            Some(owner),
-            w!(
-                "Clear the activity log? Every entry is removed from this PC and cannot be brought back."
-            ),
-            w!("Howl · Clear activity log"),
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_SETFOREGROUND,
-        ) == IDYES
+        ask_timed(
+            &stop,
+            limit,
+            || question_window::ask(Some(owner), &question, Some(limit), &stop, true, false),
+            || {},
+        ) == Answer::Approved
     }
 }
 
@@ -1578,11 +1166,49 @@ mod tests {
             }
             3 => SEEN_STOPPED.store(controls.is_stopped(7), Ordering::SeqCst),
             _ => {
-                if let Some(dialog) = unsafe { find_box(window.0 as isize) } {
-                    post_cancel(dialog);
+                if let Some(box_) = unsafe { find_message_box(window.0 as isize) } {
+                    post_cancel(box_);
                 }
             }
         }
+    }
+
+    /// The message box on this thread owned by `owner`, for the one test that still
+    /// opens a real one.
+    unsafe fn find_message_box(owner: isize) -> Option<HWND> {
+        use windows::{
+            Win32::{
+                System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::EnumThreadWindows,
+            },
+            core::BOOL,
+        };
+        struct Search {
+            owner: isize,
+            found: Option<HWND>,
+        }
+        unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+            unsafe {
+                let search = &mut *(param.0 as *mut Search);
+                let mut class = [0u16; 16];
+                let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
+                let owned =
+                    GetWindow(hwnd, GW_OWNER).is_ok_and(|parent| parent.0 as isize == search.owner);
+                if owned && String::from_utf16_lossy(&class[..length]) == "#32770" {
+                    search.found = Some(hwnd);
+                    return BOOL(0);
+                }
+                BOOL(1)
+            }
+        }
+        let mut search = Search { owner, found: None };
+        unsafe {
+            let _ = EnumThreadWindows(
+                GetCurrentThreadId(),
+                Some(visit),
+                LPARAM(&mut search as *mut Search as isize),
+            );
+        }
+        search.found
     }
 
     fn post_cancel(dialog: HWND) {
@@ -2066,7 +1692,7 @@ mod tests {
                 POSTED_FOR_ELSEWHERE.store(PAUSE_POSTED.load(Ordering::SeqCst), Ordering::SeqCst);
             }
             _ => {
-                if let Some(dialog) = unsafe { find_box(window) } {
+                if let Some(dialog) = unsafe { question_window::find_open(window) } {
                     post_cancel(dialog);
                 }
             }
@@ -2074,7 +1700,9 @@ mod tests {
     }
 
     unsafe extern "system" fn cancel_tick(_: HWND, _: u32, _: usize, _: u32) {
-        if let Some(dialog) = unsafe { find_box(TEST_WINDOW.load(Ordering::SeqCst)) } {
+        if let Some(dialog) =
+            unsafe { question_window::find_open(TEST_WINDOW.load(Ordering::SeqCst)) }
+        {
             post_cancel(dialog);
         }
     }
@@ -2093,7 +1721,7 @@ mod tests {
             let timer = SetTimer(None, 0, 60, Some(cancel_tick));
             assert_ne!(timer, 0);
             let answer = safety.confirm_replay_step(
-                "Press delete?",
+                &Question::titled(Kind::Delete, "Press delete?"),
                 Duration::from_secs(5),
                 &controls.pause,
                 &controls.stop_check(4),
@@ -2132,7 +1760,7 @@ mod tests {
             assert_ne!(timer, 0);
             confirm_timed(
                 window,
-                "Press delete?",
+                &Question::titled(Kind::Delete, "Press delete?"),
                 Duration::from_secs(5),
                 &controls.stop_check(3),
                 || {},
@@ -2222,7 +1850,7 @@ mod tests {
             let started = Instant::now();
             let answer = confirm_timed(
                 window,
-                "Closes on Stop.",
+                &Question::titled(Kind::Routine, "Closes on Stop."),
                 crate::safety_controls::CONFIRM_TIMEOUT,
                 &stop,
                 || {},

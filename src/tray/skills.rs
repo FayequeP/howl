@@ -9,7 +9,11 @@ use crate::{
     activity_log::{ActivityLog, Entry, Typed},
     planner::{PlanTask, finish_replay},
     reply_speech,
-    safety_controls::{CONFIRM_TIMEOUT, StopCheck, native::confirm_yes_no},
+    safety_controls::{
+        CONFIRM_TIMEOUT, StopCheck,
+        native::confirm_yes_no,
+        question::{Kind, Question},
+    },
     shell::{NAME_LIMIT, Presenter, Preview, brief, intent},
     skills_confirm::{ask_delete_through, ask_through},
     voice::{Finished, UpdateKind},
@@ -140,8 +144,11 @@ pub(super) fn delete_asking(
     stop: &StopCheck,
 ) -> SkillReply {
     delete_asking_with(name, say, &|question| unsafe {
-        let question = crate::live_session::prompt(question, hint);
-        confirm_yes_no(owner.unwrap_or_default(), &question, CONFIRM_TIMEOUT, stop)
+        let mut shown = Question::titled(Kind::Delete, question);
+        if let Some(hint) = hint {
+            shown.add_hint(hint);
+        }
+        confirm_yes_no(owner.unwrap_or_default(), &shown, CONFIRM_TIMEOUT, stop)
     })
 }
 
