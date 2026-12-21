@@ -2520,6 +2520,11 @@ pub fn task_within(instruction: &str, limits: Limits) -> PlanTask {
 /// approval given during the replay carries over, and every action asks at least as the
 /// saved steps left would. The saved steps are Howl's words, never the user's, and the
 /// window titles they name count as seen, so the activity log never names an open by one.
+/// A request a test plans offline, with no model or desktop: the planner answers
+/// it with its own masked facts (see `Tasks::plan`).
+#[cfg(test)]
+pub(crate) const OFFLINE_HANDOFF: &str = "OFFLINE_HANDOFF";
+
 pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
     PlanTask {
         task: Task::resume(
@@ -19040,6 +19045,21 @@ mod tray {
             status: &dyn Fn(&str),
             corrections: &CorrectionLine,
         ) -> (Option<TargetWindow>, StepResult, bool) {
+            // A test's offline handoff: real masked facts and a cut ending, with no
+            // model and no desktop, so the replay handoff can be checked on its own.
+            #[cfg(test)]
+            if task.request == OFFLINE_HANDOFF {
+                let summary = format!("Saved. {}END", "More. ".repeat(24));
+                let cut = shell::brief(&summary, 120);
+                self.run = Some(RunFacts {
+                    request: "finish the saved task".into(),
+                    ending: cut.clone(),
+                    reply: Some(summary),
+                });
+                let result =
+                    super::quick_result(StepOutcome::Completed(Verification::Verified), cut);
+                return (None, result, false);
+            }
             // While this task runs, the tray hands it what the user types or says. It
             // opens before the model loads, so a correction given meanwhile is kept.
             let _taking = corrections.taking();

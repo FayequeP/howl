@@ -14,6 +14,11 @@ use std::{
 /// How many runs of this session are kept.
 pub const RECENT_LIMIT: usize = 10;
 
+/// What a run's request says until its masked facts are known. The instruction
+/// itself is never kept here: it may hold text the user typed or a note's words,
+/// which only the planner can mask.
+pub const WORKING_REQUEST: &str = "Working…";
+
 /// What one step is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepState {
@@ -163,7 +168,8 @@ impl End {
 #[derive(Clone, Debug)]
 pub struct Run {
     pub id: u64,
-    /// The request, masked as the activity log masks it.
+    /// The request, masked as the activity log masks it: [`WORKING_REQUEST`]
+    /// until the planner's masked facts arrive.
     pub request: String,
     /// The app it acted in.
     pub target: Option<String>,
@@ -265,15 +271,9 @@ pub struct RunLog {
 }
 
 impl RunLog {
-    /// A request started: it becomes the shown run.
-    pub fn begin(
-        &mut self,
-        id: u64,
-        request: &str,
-        target: Option<&str>,
-        at: SystemTime,
-        now: Instant,
-    ) {
+    /// A request started: it becomes the shown run. Its request is the neutral
+    /// [`WORKING_REQUEST`] until the planner's masked facts arrive at [`end`].
+    pub fn begin(&mut self, id: u64, target: Option<&str>, at: SystemTime, now: Instant) {
         // One request starts only after the last finished; a run still open is
         // closed as stopped rather than left running for ever.
         if let Some(current) = self.current {
@@ -285,10 +285,7 @@ impl RunLog {
         }
         let run = Run {
             id,
-            request: crate::activity_log::remembered_instruction(
-                request,
-                &crate::activity_log::Typed::default(),
-            ),
+            request: WORKING_REQUEST.to_owned(),
             target: target.map(str::to_owned),
             started: at,
             since: now,
@@ -361,18 +358,12 @@ impl RunLog {
 
     /// Start the run for `id` if it has none yet: a push-to-talk command is heard
     /// before its first preview, and its finished request must still have a run.
-    pub fn ensure(
-        &mut self,
-        id: u64,
-        request: &str,
-        target: Option<&str>,
-        at: SystemTime,
-        now: Instant,
-    ) {
+    /// Like [`begin`], it keeps no instruction: the masked facts arrive at [`end`].
+    pub fn ensure(&mut self, id: u64, target: Option<&str>, at: SystemTime, now: Instant) {
         if self.runs.iter().any(|run| run.id == id) {
             return;
         }
-        self.begin(id, request, target, at, now);
+        self.begin(id, target, at, now);
     }
 
     /// The same request goes on under its new id: an approved action continues
@@ -1874,13 +1865,7 @@ mod ui_tests {
 
     fn running(runs: &Runs) {
         let mut log = runs.lock();
-        log.begin(
-            7,
-            "save this as notes-december in Documents",
-            Some("notes - Notepad"),
-            at(),
-            now(),
-        );
+        log.begin(7, Some("notes - Notepad"), at(), now());
         log.preview("Step 1 of 3: click File (menu)");
         log.entry(&done_step("click File", "File"));
         log.preview("Step 2 of 3: click Save as (menu item)");
@@ -1919,7 +1904,7 @@ mod ui_tests {
         let runs = Arc::new(Runs::default());
         let (window, panel) = open(96, &runs);
         let mut log = runs.lock();
-        log.begin(3, "send the draft", None, at(), now());
+        log.begin(3, None, at(), now());
         log.waiting(true);
         let shown = log.shown().cloned().expect("a shown run");
         drop(log);
@@ -1969,7 +1954,7 @@ mod ui_tests {
         let reply = mask_noted(&typed.hide(&summary), &noted);
         {
             let mut log = runs.lock();
-            log.begin(4, "save the note", None, at(), now());
+            log.begin(4, None, at(), now());
             log.end(
                 4,
                 Ending {
@@ -2029,7 +2014,7 @@ mod ui_tests {
         let (window, panel) = open(96, &runs);
         {
             let mut log = runs.lock();
-            log.begin(11, "what is the document title?", None, at(), now());
+            log.begin(11, None, at(), now());
             log.end(11, Ending::of(End::Done, "Annual report"), now());
         }
         panel.refresh();
@@ -2055,7 +2040,7 @@ mod ui_tests {
         let (window, panel) = open(96, &runs);
         for (id, msg) in [(1, "first"), (2, "second")] {
             let mut log = runs.lock();
-            log.begin(id, msg, None, at(), now());
+            log.begin(id, None, at(), now());
             log.end(
                 id,
                 Ending {
@@ -2092,7 +2077,7 @@ mod ui_tests {
         {
             let mut log = runs.lock();
             for n in 1..=12 {
-                log.begin(n, &format!("task {n}"), None, at(), now());
+                log.begin(n, None, at(), now());
                 log.end(n, Ending::of(End::Done, &format!("Done: task {n}.")), now());
             }
         }
@@ -2124,7 +2109,7 @@ mod ui_tests {
         );
         {
             let mut log = runs.lock();
-            log.begin(5, "open the report", None, at(), now());
+            log.begin(5, None, at(), now());
         }
         panel.refresh();
         assert!(
@@ -2157,13 +2142,7 @@ mod ui_tests {
             let (window, panel) = open(dpi, &runs);
             {
                 let mut log = runs.lock();
-                log.begin(
-                    id,
-                    "save this as notes-december in Documents",
-                    Some("notes - Notepad"),
-                    at(),
-                    now(),
-                );
+                log.begin(id, Some("notes - Notepad"), at(), now());
                 log.preview("Step 1 of 4: click File (menu)");
                 log.entry(&Entry::note("the File menu opened"));
                 log.preview("Step 2 of 4: click Save as (menu item)");
@@ -2251,8 +2230,15 @@ mod tests {
         let now = Instant::now();
         let mut log = RunLog::default();
         for n in 1..=12 {
-            log.begin(n, &format!("task {n}"), Some("notes - Notepad"), at(), now);
-            log.end(n, Ending::of(End::Done, &format!("Done: task {n}.")), now);
+            log.begin(n, Some("notes - Notepad"), at(), now);
+            log.end(
+                n,
+                Ending {
+                    request: &format!("task {n}"),
+                    ..Ending::of(End::Done, &format!("Done: task {n}."))
+                },
+                now,
+            );
         }
         assert_eq!(log.len(), RECENT_LIMIT, "only ten runs are kept");
         let ids: Vec<u64> = log.recent().map(|run| run.id).collect();
@@ -2274,13 +2260,7 @@ mod tests {
     fn the_run_view_shows_each_step_live() {
         let now = Instant::now();
         let mut log = RunLog::default();
-        log.begin(
-            7,
-            "save this as notes in Documents",
-            Some("notes - Notepad"),
-            at(),
-            now,
-        );
+        log.begin(7, Some("notes - Notepad"), at(), now);
         // The step in progress, as the pill shows it.
         log.preview("Step 1 of 2: click File (menu)");
         let shown = log.shown().expect("a shown run");
@@ -2326,7 +2306,7 @@ mod tests {
     fn an_approval_shows_as_waiting_not_as_a_control() {
         let now = Instant::now();
         let mut log = RunLog::default();
-        log.begin(3, "send the draft", None, at(), now);
+        log.begin(3, None, at(), now);
         log.waiting(true);
         let shown = log.shown().expect("a shown run");
         let row = shown.steps.last().expect("the waiting row");
@@ -2362,7 +2342,7 @@ mod tests {
             "the reply is longer than the cut"
         );
         let mut log = RunLog::default();
-        log.begin(4, "save the note", None, at(), now);
+        log.begin(4, None, at(), now);
         log.end(
             4,
             Ending {
@@ -2395,11 +2375,113 @@ mod tests {
         assert!(!shown.request.contains("SECRET-7731"), "{}", shown.request);
     }
 
+    /// The header and the recent list draw a run's `request`, so no run may hold
+    /// the instruction: it can carry a recipient, a typed value or a note's word
+    /// that only the planner can mask. It says "Working…" until those masked
+    /// facts arrive at the end.
+    #[test]
+    fn live_and_retained_requests_never_show_unmasked_words() {
+        use crate::activity_log::{HIDDEN_TEXT, NOTE_TEXT, mask_noted, remembered_instruction};
+        let now = Instant::now();
+        let recipient = "bob@example.com";
+        let secret = "SECRET-7731";
+        let place = "Wisteria Crescent";
+        let instruction = format!("send the draft to {recipient} and type {secret} at {place}");
+        // The maskers the planner ends a run with: both values were typed, and the
+        // place is a word of the user's notes.
+        let mut typed = Typed::default();
+        for value in [recipient, secret] {
+            typed.note(Some(&Operation::SetValue(value.into())));
+        }
+        let noted = [place.to_owned()];
+        let masked = mask_noted(&remembered_instruction(&instruction, &typed), &noted);
+        let safe = |request: &str| {
+            [recipient, secret, place]
+                .iter()
+                .all(|word| !request.contains(word))
+        };
+        let mut log = RunLog::default();
+        // What the tray does on dispatch, on the accepted words, and on the first
+        // preview of a typed request.
+        log.begin(7, Some("Compose"), at(), now);
+        log.ensure(7, Some("Compose"), at(), now);
+        log.preview(&format!("Step 1 of 2: Typing \"{secret}\" into \"Name\""));
+        // Immediately after dispatch: the live header and every retained row.
+        let shown = log.shown().expect("a run for the request");
+        assert_eq!(shown.request, WORKING_REQUEST, "the live header");
+        assert!(
+            safe(&shown.request),
+            "the live header shows a word: {shown:?}"
+        );
+        assert!(
+            shown.steps.iter().all(|step| !step.action.contains(secret)),
+            "a live row shows the value: {:?}",
+            shown.steps
+        );
+        assert!(
+            log.recent().all(|run| safe(&run.request)),
+            "a retained run shows a word"
+        );
+        // At the end, the planner's masked request is what the header and the
+        // recent list show.
+        log.end(
+            7,
+            Ending {
+                request: &masked,
+                ..Ending::of(End::Done, "Done: sent.")
+            },
+            now,
+        );
+        let shown = log.shown().expect("still shown");
+        assert_eq!(shown.request, masked, "the masked facts are shown");
+        assert!(safe(&shown.request), "{}", shown.request);
+        assert_ne!(shown.request, WORKING_REQUEST, "the facts replace it");
+        // A voice task's run starts on accepted words: it too keeps no words,
+        // and shows its masked facts when they come.
+        let spoken = "type PINEAPPLE-42 at Wisteria Crescent";
+        let mut typed = Typed::default();
+        typed.note(Some(&Operation::SetValue("PINEAPPLE-42".into())));
+        let masked = mask_noted(&remembered_instruction(spoken, &typed), &noted);
+        log.ensure(8, Some("Compose"), at(), now);
+        let shown = log.shown().expect("the voice run");
+        assert_eq!(shown.request, WORKING_REQUEST, "the accepted words");
+        assert!(
+            !shown.request.contains("PINEAPPLE-42") && !shown.request.contains(place),
+            "the accepted words are kept: {shown:?}"
+        );
+        log.end(
+            8,
+            Ending {
+                request: &masked,
+                ..Ending::of(End::Done, "Done: typed.")
+            },
+            now,
+        );
+        let shown = log.shown().expect("still shown");
+        assert_eq!(shown.request, masked);
+        assert!(shown.request.contains(HIDDEN_TEXT), "{}", shown.request);
+        assert!(shown.request.contains(NOTE_TEXT), "{}", shown.request);
+        // An ending with no facts keeps the neutral request, never the words.
+        log.ensure(9, Some("Compose"), at(), now);
+        log.end(
+            9,
+            Ending::of(End::Problem, "Howl could not start the command."),
+            now,
+        );
+        let shown = log.shown().expect("the run with no facts");
+        assert_eq!(shown.request, WORKING_REQUEST, "no facts, no request");
+        assert!(
+            log.recent()
+                .all(|run| safe(&run.request) && !run.request.contains("PINEAPPLE-42")),
+            "every retained request is safe"
+        );
+    }
+
     #[test]
     fn a_stop_after_the_end_does_not_change_the_run() {
         let now = Instant::now();
         let mut log = RunLog::default();
-        log.begin(9, "open the report", None, at(), now);
+        log.begin(9, None, at(), now);
         log.end(
             9,
             Ending {
@@ -2531,7 +2613,7 @@ mod tests {
         use crate::activity_log::Answer;
         let now = Instant::now();
         let mut log = RunLog::default();
-        log.begin(2, "fill in the form", Some("Form"), SystemTime::now(), now);
+        log.begin(2, Some("Form"), SystemTime::now(), now);
         log.waiting(true);
         log.waiting(false);
         log.entry(&Entry::answered(
@@ -2563,7 +2645,7 @@ mod tests {
     fn a_live_preview_never_shows_the_value_it_will_type() {
         let now = Instant::now();
         let mut log = RunLog::default();
-        log.begin(1, "type the secret", None, at(), now);
+        log.begin(1, None, at(), now);
         // The pill's own previews, as the planner sends them.
         log.preview("Step 1 of 2: Typing \"SECRET-7731\" into \"Name\"");
         let row = &log.shown().expect("a shown run").steps[0];
@@ -2589,7 +2671,7 @@ mod tests {
     fn a_go_after_a_preview_keeps_one_step() {
         let now = Instant::now();
         let mut log = RunLog::default();
-        log.begin(1, "click Save", None, at(), now);
+        log.begin(1, None, at(), now);
         log.preview("Step 1: Clicking Save - Go, Skip or Stop?");
         log.entry(&Entry::preview_go());
         log.preview("Step 1: Clicking Save");

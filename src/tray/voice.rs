@@ -124,7 +124,7 @@ pub(super) enum UpdateKind {
     CaptureStarted,
     Released,
     /// The words a command was accepted with, for the app window's run view.
-    Accepted(String),
+    Accepted,
     Preview(Preview),
     /// What a saved-task replay is doing, with the wolf to show.
     Wolf(WolfState, String),
@@ -910,7 +910,7 @@ fn work(
                         let text = previewed(&heard, &mut presenter);
                         // The run view hears the words too, before the first step.
                         if !text.trim().is_empty() {
-                            post(UpdateKind::Accepted(text.to_owned()));
+                            post(UpdateKind::Accepted);
                         }
                         let finished = instruct(
                             text,
@@ -1180,5 +1180,42 @@ mod tests {
             drive: false,
         };
         assert_eq!(presenter.about_to_act(&preview), Proceed::Stop);
+    }
+
+    /// A replay handoff returns the planner's masked facts, not just the cut
+    /// fallback: the full reply stays with the run it belongs to.
+    #[test]
+    fn opus_c_replay_handoff_keeps_planner_facts() {
+        let controls = TaskControls::new(crate::activity_log::ActivityLog::new(None));
+        let mut presenter = LivePresenter {
+            show: &|_| {},
+            stopped: &|| false,
+            controls: &controls,
+            preview: false,
+            drive: false,
+        };
+        let mut tasks = planner::Tasks::new(SharedModel::default());
+        let ran = skills::Ran {
+            finished: Finished::without_action(None, "could not find step"),
+            rest: Some(planner::task(planner::OFFLINE_HANDOFF)),
+        };
+        let finished = finish_replay(
+            ran,
+            &mut tasks,
+            &mut presenter,
+            &|_| {},
+            &mut |_| None,
+            &|_| {},
+            &|| false,
+            &|_| {},
+            &CorrectionLine::default(),
+        );
+        let reply = finished.run.as_ref().and_then(|run| run.reply.as_deref());
+        assert!(
+            reply.is_some_and(|text| text.ends_with("END")),
+            "run reply={reply:?}, fallback={:?}, left in planner={:?}",
+            finished.detail,
+            tasks.take_run()
+        );
     }
 }

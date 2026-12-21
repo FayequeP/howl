@@ -992,10 +992,11 @@ impl App {
         if matches!(job, Job::Approved(_)) {
             // The action the user approved continues the run they approved it in.
             self.runs.lock().continue_as(self.active_request);
-        } else if let Some(request) = job_request(&job) {
+        } else if starts_run(&job) {
+            // The request itself is never kept: it may hold text the user typed
+            // or a note's words. The planner's masked facts replace this later.
             self.runs.lock().begin(
                 self.active_request,
-                &request,
                 target.as_ref().map(|target| target.title.as_str()),
                 SystemTime::now(),
                 Instant::now(),
@@ -1563,15 +1564,12 @@ impl App {
                     }
                     self.open_for_live();
                 }
-                UpdateKind::Accepted(text) => {
-                    // The words are in: one run starts before the first step.
+                UpdateKind::Accepted => {
+                    // The words are in: one run starts before the first step. The
+                    // words themselves are not kept; the planner masks them later.
                     let target = self.target.as_ref().map(|target| target.title.clone());
                     self.runs.lock().ensure(
                         self.active_request,
-                        &crate::activity_log::remembered_instruction(
-                            &text,
-                            &crate::activity_log::Typed::default(),
-                        ),
                         target.as_deref(),
                         SystemTime::now(),
                         Instant::now(),
@@ -3165,11 +3163,10 @@ impl App {
         }
         let end = End::of(finished.outcome, finished.question);
         let facts = finished.run.clone().unwrap_or_default();
-        // Push-to-talk starts no run when it is sent: the words are its request,
-        // and it gets one run here, never a second.
+        // Push-to-talk starts no run when it is sent: it gets one run here, never a
+        // second. Its request is filled in by the ending below, already masked.
         self.runs.lock().ensure(
             id,
-            &facts.request,
             finished.target.as_ref().map(|target| target.title.as_str()),
             SystemTime::now(),
             Instant::now(),
@@ -4211,21 +4208,11 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-/// The request a job runs, as the run view shows it: none for a listen that has heard
-/// nothing yet, or a background job, which the tray menu lists.
-fn job_request(job: &Job) -> Option<String> {
-    match job {
-        Job::Typed(text) | Job::Heard(text) => Some(text.clone()),
-        Job::Approved(detail) => Some(crate::activity_log::remembered_instruction(
-            &detail.clause,
-            &detail.typed,
-        )),
-        Job::Replay(name) => Some(format!(
-            "Run the saved task \"{}\"",
-            howlpc::actions::open::for_log(name)
-        )),
-        Job::Listen(_) | Job::Background(_) | Job::Demo => None,
-    }
+/// Whether a job starts a run when it is sent: a listen that has heard nothing yet,
+/// a background job (the tray menu lists it) and an approved action (it continues
+/// the run it was approved in) do not.
+fn starts_run(job: &Job) -> bool {
+    matches!(job, Job::Typed(_) | Job::Heard(_) | Job::Replay(_))
 }
 
 /// The tray's own hidden command window, for a callback that has no App.
@@ -5447,7 +5434,7 @@ $form.Controls.Add($edit)
         app.controls.active.store(7, Ordering::SeqCst);
         app.runs
             .lock()
-            .begin(7, "click Send", None, SystemTime::now(), Instant::now());
+            .begin(7, None, SystemTime::now(), Instant::now());
         app.app_refresh();
     }
 
@@ -5554,6 +5541,86 @@ $form.Controls.Add($edit)
         );
     }
 
+    /// A recent run's row clicked inside an approval box's own loop switches
+    /// the header and the reply together, as a click does when idle: the box
+    /// keeps Home enabled, and its loop may be the only pump.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn recent_reply_updates_during_modal_approval() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        let panel = window.run_view().expect("the run view");
+        app.voice_status = Status::Working;
+        app.active_request = 2;
+        app.last_request = 2;
+        app.controls.active.store(2, Ordering::SeqCst);
+        {
+            let mut runs = app.runs.lock();
+            let (now, at) = (Instant::now(), SystemTime::now());
+            runs.begin(1, Some("Compose"), at, now);
+            runs.end(
+                1,
+                Ending {
+                    reply: Some("first reply"),
+                    ..Ending::of(End::Done, "first ended")
+                },
+                now,
+            );
+            runs.begin(2, Some("Compose"), at, now);
+        }
+        let mut client = RECT::default();
+        unsafe { GetClientRect(panel.hwnd(), &mut client).expect("the panel's size") };
+        let dpi = unsafe { GetDpiForSystem() } as i32;
+        let row = crate::run_view::layout(client.right, client.bottom, dpi, 2).recent[1];
+        let (x, y) = ((row.left + row.right) / 2, (row.top + row.bottom) / 2);
+        let panel_hwnd = panel.hwnd().0 as isize;
+        let edit_hwnd = panel.reply().0 as isize;
+        let command_hwnd = app.command.0 as isize;
+        let runs = app.runs.clone();
+        let watch = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let panel = HWND(panel_hwnd as *mut _);
+            let enabled = unsafe { IsWindowEnabled(panel).as_bool() };
+            unsafe {
+                PostMessageW(
+                    Some(panel),
+                    WM_LBUTTONDOWN,
+                    WPARAM(0),
+                    LPARAM(((y << 16) | x) as isize),
+                )
+                .expect("the click");
+            }
+            thread::sleep(Duration::from_millis(400));
+            let selected = runs.lock().shown().map(|run| run.id);
+            let mut buffer = [0u16; 32];
+            let len = unsafe { GetWindowTextW(HWND(edit_hwnd as *mut _), &mut buffer) } as usize;
+            let seen = String::from_utf16_lossy(&buffer[..len]);
+            unsafe {
+                PostMessageW(
+                    Some(HWND(command_hwnd as *mut _)),
+                    STOP_EVENT,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+                .expect("the stop");
+            }
+            (enabled, selected, seen)
+        });
+        let (ask, answer) = planner::Ask::for_test("Click Send?", "This may send something.");
+        with_step_limit(Duration::from_secs(4), || app.answer_step(ask));
+        assert_eq!(answer.try_recv(), Ok(Answer::Stopped));
+        let (enabled, selected, seen) = watch.join().expect("the watcher");
+        assert!(enabled, "Home is enabled during the approval");
+        assert_eq!(selected, Some(1), "the modal loop dispatched Home's click");
+        assert_eq!(
+            seen, "first reply",
+            "the header switched but the reply edit did not"
+        );
+    }
+
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_saved_step_approval_shows_waiting() {
@@ -5623,7 +5690,7 @@ $form.Controls.Add($edit)
         app.controls.active.store(7, Ordering::SeqCst);
         app.runs
             .lock()
-            .begin(7, "click Send", None, SystemTime::now(), Instant::now());
+            .begin(7, None, SystemTime::now(), Instant::now());
         app.app_refresh();
         let window = app.app_window.expect("the app window");
         window.hide();
@@ -6785,7 +6852,11 @@ $form.Height = 320
         unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
         assert_ne!(id, 0, "the request started");
         assert_eq!(shown.id, id);
-        assert_eq!(shown.request, "hello", "the masked request is the words");
+        assert_eq!(
+            shown.request,
+            crate::run_view::WORKING_REQUEST,
+            "the heard words are never kept, even while it runs"
+        );
         assert!(shown.is_running(), "it shows while it runs");
         assert_eq!(ended.id, id);
         assert!(!ended.is_running(), "and keeps the ending after");
@@ -6877,13 +6948,7 @@ $form.Height = 320
             let now = Instant::now();
             {
                 let mut runs = app.runs.lock();
-                runs.begin(
-                    9,
-                    "open the report",
-                    Some("notes - Notepad"),
-                    SystemTime::now(),
-                    now,
-                );
+                runs.begin(9, Some("notes - Notepad"), SystemTime::now(), now);
                 runs.preview("Step 1 of 2: click File (menu)");
                 runs.entry(&Entry::note("the menu opened"));
             }
@@ -6908,13 +6973,9 @@ $form.Height = 320
     #[ignore = "requires an interactive Windows desktop"]
     fn details_opens_the_app_window_on_that_run() {
         let mut app = test_app();
-        app.runs.lock().begin(
-            7,
-            "open the report",
-            None,
-            SystemTime::now(),
-            Instant::now(),
-        );
+        app.runs
+            .lock()
+            .begin(7, None, SystemTime::now(), Instant::now());
         details::open_run_details(7);
         let mut msg = MSG::default();
         let posted = unsafe {
@@ -6935,5 +6996,45 @@ $form.Height = 320
         assert!(window.is_visible());
         assert_eq!(app.runs.lock().shown().map(|run| run.id), Some(7));
         unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+    }
+
+    /// A Details click is for that run: it shows Home, even when the window was
+    /// left on another page, instead of reopening the remembered one.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn opus_c_details_from_models_reveals_run() {
+        let mut app = test_app();
+        running_app(&mut app);
+        app.runs
+            .lock()
+            .end(7, Ending::of(End::Done, "done"), Instant::now());
+        app.voice_status = Status::Done;
+        let window = app.app_window.expect("the app window");
+        let panel = window.run_view().expect("the run view");
+        let mut client = RECT::default();
+        unsafe { GetClientRect(window.hwnd(), &mut client).expect("the window's size") };
+        let row =
+            app_window::layout(client.right, client.bottom, 96, app_window::Section::Home).nav[2].1;
+        unsafe {
+            SendMessageW(
+                window.hwnd(),
+                WM_LBUTTONDOWN,
+                None,
+                Some(LPARAM((((row.top + 6) << 16) | (row.left + 8)) as isize)),
+            )
+        };
+        assert_eq!(
+            window.section(),
+            Some(app_window::Section::Models),
+            "the click opened Models"
+        );
+        window.hide();
+        app.open_app_window_on_run(7);
+        assert_eq!(window.section(), Some(app_window::Section::Home));
+        assert!(
+            unsafe { IsWindowVisible(panel.hwnd()).as_bool() },
+            "Details left the run panel hidden on {:?}",
+            window.section()
+        );
     }
 }
