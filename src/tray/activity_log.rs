@@ -3270,6 +3270,82 @@ mod tests {
             assert_eq!(lines.len(), 5, "{lines:#?}");
         }
 
+        /// The approval answer is not an execution: alone in its row it is
+        /// never Done, whether the step later runs or is skipped.
+        #[test]
+        fn saved_replay_approval_alone_never_appears_in_done() {
+            use crate::log_view::{Ending, Filter, requests, visible};
+            let done = Filter {
+                ending: Some(Ending::Done),
+                query: String::new(),
+            };
+            let approval_row = |lines: &[String]| {
+                let rows = requests(&lines.join("\n"));
+                let answer = rows
+                    .iter()
+                    .position(|row| row.lines.iter().any(|line| line.result == "will run"))
+                    .expect("an approval row");
+                assert_eq!(
+                    rows[answer].lines.len(),
+                    1,
+                    "the approval is its own row: {lines:#?}"
+                );
+                assert_eq!(
+                    rows[answer].ending(),
+                    Ending::NeedsYou,
+                    "approval alone is not Done: {lines:#?}"
+                );
+                assert!(
+                    !visible(&rows, &done).contains(&answer),
+                    "the approval row is under Done: {lines:#?}"
+                );
+                assert!(
+                    !visible(
+                        &rows,
+                        &Filter {
+                            ending: Some(Ending::Done),
+                            query: "Delete draft".into(),
+                        }
+                    )
+                    .contains(&answer),
+                    "the approval row is under Done for its own words: {lines:#?}"
+                );
+            };
+            // Cut at the approval, and the whole run: the executed step is a
+            // separate row, since its instruction differs.
+            let lines = replay_logged(
+                "approval-alone",
+                &task("Delete draft"),
+                Answer::Approved,
+                None,
+            );
+            let answered = lines
+                .iter()
+                .position(|line| line.contains(" | result: will run | approval: approved by you"))
+                .expect("the approval line");
+            approval_row(&lines[..=answered]);
+            approval_row(&lines);
+            // Approved, then skipped in preview: nothing ran.
+            let lines = logged("approval-skip", |desk, person| {
+                person.answer = Answer::Approved;
+                person.skip_at = Some("Delete draft");
+                replay(
+                    &task("Delete draft"),
+                    desk,
+                    person,
+                    &FixedPolicy,
+                    Duration::from_millis(50),
+                );
+            });
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("skipped by you in preview, nothing was run")),
+                "{lines:#?}"
+            );
+            approval_row(&lines);
+        }
+
         /// The ending is the worst of every line, so a note after a stopped or
         /// failed run never turns it into a done one.
         #[test]

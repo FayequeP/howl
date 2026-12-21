@@ -116,7 +116,7 @@ fn executed(line: &Line) -> bool {
         .instruction
         .as_deref()
         .is_some_and(|instruction| instruction != "-");
-    step && ending_of(line) != Ending::NeedsYou && line.result != "will run"
+    step && ending_of(line) != Ending::NeedsYou
 }
 
 /// How one line ended a request.
@@ -135,9 +135,12 @@ fn ending_of(line: &Line) -> Ending {
     {
         return Ending::Failed;
     }
+    // A wait, and the approval that answers it: approving is not running, so
+    // the answer is not an outcome either - only a later line settles it.
     if matches!(
         result,
         "waiting for your approval"
+            | "will run"
             | "more than one control matched, asked which"
             | "not run, it needs your screen"
             | "paused, needs your screen"
@@ -1205,6 +1208,24 @@ mod tests {
                 "approval alone is not execution",
                 &[ask, ("click delete draft", "will run", "approved by you")],
                 Ending::NeedsYou,
+            ),
+            (
+                "a bare approval is not execution",
+                &[("click delete draft", "will run", "approved by you")],
+                Ending::NeedsYou,
+            ),
+            (
+                "approved then skipped",
+                &[
+                    ask,
+                    ("click delete draft", "will run", "approved by you"),
+                    (
+                        "click delete draft",
+                        "skipped by you in preview, nothing was run",
+                        "not needed",
+                    ),
+                ],
+                Ending::Stopped,
             ),
             (
                 "approved and done",
