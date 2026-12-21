@@ -201,20 +201,12 @@ impl Layout {
         question: &Question,
         limit: Option<Duration>,
         activates: bool,
-        action: &[String],
+        action: &str,
         dc: HDC,
     ) -> Self {
         let mut layout = Self::build(metrics, fonts, question, limit, activates, action, dc);
         if layout.height == layout.room {
-            layout = Self::build(
-                metrics,
-                fonts,
-                question,
-                limit,
-                activates,
-                &[REFUSED.to_owned()],
-                dc,
-            );
+            layout = Self::build(metrics, fonts, question, limit, activates, REFUSED, dc);
             layout.reviewable = false;
         }
         layout
@@ -226,7 +218,7 @@ impl Layout {
         question: &Question,
         limit: Option<Duration>,
         activates: bool,
-        action: &[String],
+        action: &str,
         dc: HDC,
     ) -> Self {
         unsafe {
@@ -266,7 +258,9 @@ impl Layout {
             };
             y += title_height + metrics.gap;
             if question.action.is_some() {
-                let height = action.len().max(1) as i32 * metrics.mono_line;
+                // The height the control really needs for this text and font.
+                let _ = action;
+                let height = measure(dc, fonts.mono, metrics.action_width(), action);
                 layout.action = RECT {
                     left: metrics.pad,
                     top: y,
@@ -619,11 +613,15 @@ pub unsafe fn open(
         let metrics = Metrics::at_dpi(dpi as u32);
         let fonts = Fonts::create(&metrics);
         let screen = GetDC(None);
-        let columns = action_columns(screen, &fonts, &metrics);
-        let action: Vec<String> = question
+        let width = metrics.action_width();
+        let action = question
             .action
             .as_deref()
-            .map(|action| wrap_action(action, columns))
+            .map(|action| {
+                let _ = width;
+                let measure_text = |text: &str| text_extent(screen, fonts.mono, text);
+                wrap_action(action, &measure_text, width).join("\r\n")
+            })
             .unwrap_or_default();
         let layout = Layout::measure(
             &metrics, &fonts, question, limit, activates, &action, screen,
@@ -680,7 +678,7 @@ pub unsafe fn open(
             }
             let help = help(&state.question, limit, activates);
             let action = if layout.reviewable {
-                action.join("\r\n")
+                action.clone()
             } else {
                 REFUSED.to_owned()
             };
@@ -1128,14 +1126,6 @@ unsafe fn paint_window(window: HWND, dc: HDC) {
             LINE_ON_BG,
         );
     }
-}
-
-/// How many characters of the mono font fit in the action box, rounded down so a
-/// hard-wrapped line never wraps again inside the control.
-fn action_columns(dc: HDC, fonts: &Fonts, metrics: &Metrics) -> usize {
-    let sample = unsafe { text_extent(dc, fonts.mono, "0000000000") }.max(1) as usize;
-    let widest = sample.div_ceil(10);
-    (metrics.action_width().max(1) as usize / widest.max(1)).max(8)
 }
 
 /// How wide `value` is drawn in `font`.
@@ -2054,6 +2044,121 @@ mod tests {
             assert_eq!(asking.answer(), Some(false), "nothing approves it");
             assert!(!asking.is_open());
         }
+    }
+
+    /// Opens a Delete question for `action`: either the whole action is inside its
+    /// control - the height the real font needs, not a line count - and a Yes click
+    /// approves, or it refuses consent. Returns whether it was reviewable and its
+    /// pixels.
+    fn backup_review(action: &str) -> (bool, Vec<u8>) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        let asked = Question::of(Kind::Delete).action(action);
+        unsafe {
+            let asking = open(None, &asked, Some(CONFIRM_TIMEOUT), &quiet(), true, true)
+                .expect("the question opens");
+            let pixels = capture(&asking).2;
+            if !asking.state.dialog.reviewable() {
+                assert!(
+                    !IsWindowEnabled(asking.state.yes_button).as_bool(),
+                    "{action}: no consent is offered"
+                );
+                let _ = PostMessageW(
+                    Some(asking.window()),
+                    WM_COMMAND,
+                    WPARAM(YES_ID as usize),
+                    LPARAM(0),
+                );
+                asking.pump();
+                assert_eq!(
+                    asking.answer(),
+                    Some(false),
+                    "{action}: nothing approves it"
+                );
+                return (false, pixels);
+            }
+            let control = GetDlgItem(Some(asking.window()), ACTION_ID).expect("the action control");
+            let mut text = vec![0u16; 64 * 1024];
+            let length = GetWindowTextW(control, &mut text);
+            let native = String::from_utf16_lossy(&text[..length as usize]);
+            assert_eq!(
+                native.replace("\r\n", ""),
+                action,
+                "the native text is the whole action"
+            );
+            let mut rect = RECT::default();
+            GetClientRect(control, &mut rect).expect("the action control's size");
+            let dc = GetDC(None);
+            let measured = measure(
+                dc,
+                asking.state.fonts.mono,
+                asking.state.metrics.action_width(),
+                &native,
+            );
+            ReleaseDC(None, dc);
+            eprintln!(
+                "PROBE {:?} height={} measured={measured}",
+                &native[..40.min(native.len())],
+                rect.bottom
+            );
+            assert!(
+                rect.bottom >= measured,
+                "{action}: every line is inside the control: {} of {measured}",
+                rect.bottom
+            );
+            let _ = PostMessageW(
+                Some(asking.window()),
+                WM_COMMAND,
+                WPARAM(YES_ID as usize),
+                LPARAM(0),
+            );
+            asking.pump();
+            assert_eq!(asking.answer(), Some(true), "{action}: a Yes is taken");
+            (true, pixels)
+        }
+    }
+
+    /// Either both actions are shown whole and look different, or both decline.
+    fn backup_pair(left: &str, right: &str) -> bool {
+        let (left_shown, left_pixels) = backup_review(left);
+        let (right_shown, right_pixels) = backup_review(right);
+        assert_eq!(left_shown, right_shown, "both are shown or both decline");
+        if left_shown {
+            assert_ne!(
+                left_pixels, right_pixels,
+                "the distinguishing end is painted"
+            );
+        }
+        left_shown
+    }
+
+    #[test]
+    fn ascii_backup_suffix_is_visible_or_refused() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            backup_pair("Delete us.bak", "Delete eu.bak"),
+            "a short action is reviewable"
+        );
+        let prefix =
+            "Delete C:\\BACKUPS\\QUARTERLY FINANCE ARCHIVE 2026\\WORLDWIDE MARKETING OVERVIEW ";
+        assert!(
+            backup_pair(&format!("{prefix}us.bak"), &format!("{prefix}eu.bak")),
+            "the backup's own name is reviewable"
+        );
+    }
+
+    #[test]
+    fn wide_backup_suffix_is_visible_or_refused() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            backup_pair("Delete 削除 A", "Delete 削除 B"),
+            "a short wide action is reviewable"
+        );
+        let prefix =
+            "Delete 日本営業本部東京支店月次売上報告書令和八年十二月確定版バックアップ ".repeat(2);
+        assert!(
+            backup_pair(&format!("{prefix}A"), &format!("{prefix}B")),
+            "the wide backup's own name is reviewable"
+        );
     }
 
     /// The real clear-log question: it counts down like every other approval, and a

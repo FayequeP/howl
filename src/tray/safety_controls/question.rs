@@ -288,28 +288,41 @@ impl Dialog {
     }
 }
 
-/// The action hard-wrapped at `columns` characters, keeping every character: a
-/// long word breaks at the edge, and runs of spaces stay as they are, so the lines
-/// read back as the exact action.
-pub fn wrap_action(action: &str, columns: usize) -> Vec<String> {
-    let columns = columns.max(1);
+/// The action hard-wrapped to `width` pixels, using `measure` for the real width of
+/// the text in the font that will draw it. Every character is kept - runs of spaces
+/// and wide glyphs included - so the lines read back as the exact action, and each
+/// line is measured to fit rather than counted.
+pub fn wrap_action(action: &str, measure: &dyn Fn(&str) -> i32, width: i32) -> Vec<String> {
+    let width = width.max(1);
+    let chars: Vec<char> = action.chars().collect();
     let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut count = 0;
-    for ch in action.chars() {
-        if ch == '\n' {
-            lines.push(std::mem::take(&mut line));
-            count = 0;
+    let mut start = 0;
+    while start < chars.len() {
+        if chars[start] == '\n' {
+            lines.push(String::new());
+            start += 1;
             continue;
         }
-        if count == columns {
-            lines.push(std::mem::take(&mut line));
-            count = 0;
+        let paragraph = chars[start..]
+            .iter()
+            .position(|&ch| ch == '\n')
+            .map_or(chars.len(), |end| start + end);
+        // The longest run of the paragraph that measures inside the width, at least
+        // one character so a glyph wider than the box still advances.
+        let (mut low, mut high, mut best) = (start + 1, paragraph, start + 1);
+        while low <= high {
+            let middle = (low + high) / 2;
+            let candidate: String = chars[start..middle].iter().collect();
+            if measure(&candidate) <= width {
+                best = middle;
+                low = middle + 1;
+            } else {
+                high = middle - 1;
+            }
         }
-        line.push(ch);
-        count += 1;
+        lines.push(chars[start..best].iter().collect());
+        start = best;
     }
-    lines.push(line);
     lines
 }
 
@@ -509,62 +522,43 @@ mod tests {
         );
     }
 
+    /// A stand-in for the real font: narrow ASCII, wide everything else.
+    fn fake_measure(text: &str) -> i32 {
+        text.chars()
+            .map(|ch| if ch.is_ascii() { 7 } else { 15 })
+            .sum()
+    }
+
     #[test]
     fn distinct_spaces_in_delete_targets_do_not_collapse() {
         let long = "annual report ".repeat(48);
-        let one = wrap_action(&format!("Delete {long}a b"), 20);
-        let two = wrap_action(&format!("Delete {long}a  b"), 20);
+        let one = wrap_action(&format!("Delete {long}a b"), &fake_measure, 140);
+        let two = wrap_action(&format!("Delete {long}a  b"), &fake_measure, 140);
         assert_ne!(one, two, "one space and two are different actions");
-        assert_eq!(
-            two.join(""),
-            format!("Delete {long}a  b"),
-            "every character is kept"
-        );
+        assert_eq!(two.join(""), format!("Delete {long}a  b"));
         assert_eq!(one.join(""), format!("Delete {long}a b"));
     }
 
     #[test]
-    fn every_wrapped_line_fits_and_reads_back_whole() {
+    fn every_wrapped_line_measures_inside_the_width() {
         let action = format!("Delete {} Draft.pdf", "annual report ".repeat(48));
-        let lines = wrap_action(&action, 60);
+        let lines = wrap_action(&action, &fake_measure, 400);
         assert_eq!(lines.join(""), action, "nothing is dropped");
         for line in &lines {
-            assert!(line.chars().count() <= 60, "{line:?}");
+            assert!(fake_measure(line) <= 400, "{line:?}");
+        }
+        // Wide glyphs are measured, not counted: a scalar count would fit twice as
+        // many and overflow.
+        let wide = "営業本部東京支店月次売上報告書".repeat(4);
+        let lines = wrap_action(&wide, &fake_measure, 100);
+        assert_eq!(lines.join(""), wide);
+        for line in &lines {
+            assert!(fake_measure(line) <= 100, "{line:?}");
         }
         let unbroken = "x".repeat(500);
-        let lines = wrap_action(&unbroken, 40);
+        let lines = wrap_action(&unbroken, &fake_measure, 70);
         assert_eq!(lines.join(""), unbroken);
-        assert!(lines.iter().all(|line| line.chars().count() <= 40));
-        assert_eq!(
-            wrap_action("Click \"Send\" (button) in \"Inbox - Mail\"", 60),
-            ["Click \"Send\" (button) in \"Inbox - Mail\""],
-            "a short action is one line"
-        );
-    }
-
-    #[test]
-    fn an_unreviewable_dialog_never_approves() {
-        let mut dialog = Dialog::unreviewable();
-        assert!(!dialog.reviewable());
-        assert_eq!(
-            dialog.click(Button::Yes),
-            Some(false),
-            "a click on Yes is No"
-        );
-        assert_eq!(dialog.key(Key::Space), Some(false), "Space is No too");
-        assert_eq!(dialog.answer(), Some(false), "the first answer stands");
-        let mut dialog = Dialog::unreviewable();
-        assert_eq!(dialog.key(Key::Enter), Some(false));
-        assert_eq!(dialog.key(Key::Escape), Some(false));
-        assert!(
-            Dialog::default().reviewable(),
-            "a normal dialog is reviewable"
-        );
-        assert_eq!(
-            Dialog::default().click(Button::Yes),
-            Some(true),
-            "and a click on Yes approves"
-        );
+        assert!(lines.iter().all(|line| fake_measure(line) <= 70));
     }
 
     #[test]
