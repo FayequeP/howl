@@ -1,17 +1,20 @@
 use crate::{
     activity_log::{ActivityLog, Answer, Entry},
+    app_window::{self, AppWindow, Event as AppEvent, Events as AppEvents, Status as AppStatus},
     correction::{self, CorrectionEnd, CorrectionLine, Hints, QUICK_COMMAND},
     demo_note::DemoNote,
+    details,
     guide::Tour,
     instance::Instance,
     jobs::JobEnd,
     listen::{HandsFree, Heard},
     live::{self, TargetWindow},
     live_session::{self, Live, Questions, Session},
+    log_view::{self, Command as SectionCommand},
     models_window, notes_window,
     open_mic::{self, OpenMic, ReplyMute},
     planner,
-    push_to_talk::{DoubleTap, Event, Status},
+    push_to_talk::{DoubleTap, Event, Press, Status},
     reply_speech::{self, ReplyVoice, SpeakSetting, SpeakingWindow},
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, PauseHold, StopCheck, TaskControls,
@@ -110,6 +113,8 @@ const RESTORE_TRAY: u32 = WM_APP + 4;
 const JOB_EVENT: u32 = WM_APP + 5;
 const WORKER_EVENT: u32 = WM_APP + 6;
 const STOP_EVENT: u32 = WM_APP + 7;
+/// The first Esc of a double tap, so the pill can say the second one stops.
+const ESC_WAITING: u32 = WM_APP + 8;
 const HOTKEY: i32 = 1;
 const STOP_WHILE_HELD_HOTKEY: i32 = 3;
 /// A press of the shortcut released within this time opens the typed box instead of
@@ -125,7 +130,7 @@ const NOTICE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The desktop overlay, made on first use.
 fn new_overlay() -> Option<Box<dyn Overlay>> {
-    WindowsOverlay::new()
+    WindowsOverlay::with_details(details::open_run_details)
         .ok()
         .map(|overlay| Box::new(overlay) as Box<dyn Overlay>)
 }
@@ -168,8 +173,12 @@ const HINT_TIMER: usize = 3;
 const MUTE_TIMER: usize = 4;
 /// The Live session's quiet limit: it ends Live when it fires.
 const LIVE_TIMER: usize = 5;
+/// Ends the "Press Esc again to stop" hint when the double-tap window does.
+const ESC_TIMER: usize = 6;
 const SETTINGS: usize = 102;
 const OPEN: usize = 104;
+/// "Open Howl" at the top of the tray menu: the app window.
+const OPEN_HOWL: usize = 180;
 const EXIT: usize = 105;
 const TALK: usize = 106;
 const SETUP: usize = 107;
@@ -353,6 +362,10 @@ enum LiveEnd {
 
 struct App {
     command: HWND,
+    /// The app window the tray wolf opens, made on first open and hidden after.
+    app_window: Option<AppWindow>,
+    /// What the app window asks for, drained on the tray's own loop.
+    app_events: AppEvents,
     wizard_ui: WizardUi,
     target_label: HWND,
     command_edit: HWND,
@@ -413,6 +426,8 @@ struct App {
     stop_keys: Option<StopKeys>,
     /// A finished command's step question is open, so Stop still applies to it.
     asking: bool,
+    /// The first Esc of a double tap is waiting for its second, shown on the pill.
+    esc_pending: bool,
     /// Pause and log state shared with the command thread.
     controls: Arc<TaskControls>,
     /// The local model, warmed up at start and kept for the command thread.
@@ -724,6 +739,8 @@ impl App {
 
             let mut app = Self {
                 command,
+                app_window: None,
+                app_events: AppEvents::default(),
                 wizard_ui,
                 target_label,
                 command_edit,
@@ -756,6 +773,7 @@ impl App {
                 stop_keys: None,
                 menu_job: None,
                 asking: false,
+                esc_pending: false,
                 safety: SafetyControls::new(command, STOP_EVENT, controls.clone()),
                 controls,
                 local,
@@ -837,18 +855,20 @@ impl App {
                     WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == LIVE_TIMER => {
                         self.live_timer();
                     }
+                    WM_TIMER if msg.hwnd == self.command && msg.wParam.0 == ESC_TIMER => {
+                        self.clear_esc_hint();
+                        self.render_voice_status();
+                    }
+                    ESC_WAITING if msg.hwnd == self.command => self.show_esc_hint(),
                     TRAY_EVENT if msg.hwnd == self.command => {
-                        match (msg.lParam.0 as u32) & 0xffff {
-                            NIN_SELECT | NIN_KEYSELECT => self.open_command(),
-                            WM_CONTEXTMENU => {
-                                let xy = msg.wParam.0;
-                                self.menu(POINT {
-                                    x: xy as i16 as i32,
-                                    y: (xy >> 16) as i16 as i32,
-                                })?;
-                            }
-                            _ => {}
-                        }
+                        let xy = msg.wParam.0 as u32;
+                        self.tray_event(
+                            (msg.lParam.0 as u32) & 0xffff,
+                            POINT {
+                                x: xy as i16 as i32,
+                                y: (xy >> 16) as i16 as i32,
+                            },
+                        )?;
                     }
                     RESTORE_TRAY if msg.hwnd == self.command => {
                         self.add_tray();
@@ -863,11 +883,18 @@ impl App {
                         DispatchMessageW(&msg);
                     }
                 }
-                self.show_safety_changes();
-                self.drain_job_events();
-                self.sync_preview_question();
+                self.after_message();
             }
         }
+    }
+
+    /// What follows every message the loop handles, whichever way it was handled:
+    /// the waits and the windows' own requests are acted on here.
+    fn after_message(&mut self) {
+        self.show_safety_changes();
+        self.drain_app_events();
+        self.drain_job_events();
+        self.sync_preview_question();
     }
 
     fn capture_target(&mut self) -> Option<TargetWindow> {
@@ -913,6 +940,7 @@ impl App {
             None => "Target: none. Howl can open an app for you.".into(),
         };
         unsafe { set_text(self.target_label, &text) };
+        self.app_refresh();
     }
 
     fn pending_for(&self, hwnd: isize) -> Option<PendingClarification> {
@@ -923,6 +951,7 @@ impl App {
     fn send(&mut self, target: Option<TargetWindow>, job: Job) -> bool {
         // A hint left over from the last command no longer hides on its old deadline.
         self.hide_hint_at = None;
+        self.clear_esc_hint();
         if self.voice.is_none() {
             self.voice =
                 Worker::new(self.controls.clone(), self.local.clone(), self.job_notify()).ok();
@@ -977,6 +1006,7 @@ impl App {
     }
 
     fn clear_hint(&mut self) {
+        self.clear_esc_hint();
         self.hush();
         self.wolf = None;
         self.hide_hint_at = None;
@@ -1341,8 +1371,16 @@ impl App {
         if text.is_empty() {
             return;
         }
-        if self.correcting {
-            let sent = self.corrections.push(text);
+        self.submit_text(text.to_owned(), background, true);
+    }
+
+    /// Run `text` as a typed command. The small box and the app window both come
+    /// here, so they can never differ in safety, preview, targeting, stop or log.
+    /// `from_box` is true for the small box, whose open correction box owns text
+    /// meant for the running task.
+    fn submit_text(&mut self, text: String, background: bool, from_box: bool) {
+        if from_box && self.correcting {
+            let sent = self.corrections.push(&text);
             self.correcting = false;
             let target = self.target.clone().filter(TargetWindow::is_alive);
             unsafe {
@@ -1370,6 +1408,13 @@ impl App {
                 QUICK_COMMAND
             };
             unsafe { set_text(self.result, refused) };
+            // The app window says it too: its box is where the command was
+            // typed, and it keeps the text for the next try.
+            if let Some(window) = self.app_window {
+                let mut status = self.app_status();
+                status.line = refused.to_owned();
+                window.set_status(status);
+            }
             return;
         }
         let target = self.user_window();
@@ -1386,9 +1431,9 @@ impl App {
         // the task the box started.
         self.restore_mic();
         let job = if background {
-            Job::Background(text.to_owned())
+            Job::Background(text)
         } else {
-            Job::Typed(text.to_owned())
+            Job::Typed(text)
         };
         if !self.send(target, job) {
             self.finish_unstarted();
@@ -1398,6 +1443,7 @@ impl App {
     /// The result hint's deadline passed: hide it, and keep polling only while
     /// something still needs the poll.
     fn hide_hint(&mut self) {
+        self.clear_esc_hint();
         let _ = unsafe { KillTimer(Some(self.command), HINT_TIMER) };
         if self.hide_hint_at.take().is_none() {
             return;
@@ -1534,6 +1580,7 @@ impl App {
     }
 
     fn finish(&mut self, finished: Finished) {
+        self.clear_esc_hint();
         self.corrections.end();
         if self.correcting {
             self.correcting = false;
@@ -1643,7 +1690,7 @@ impl App {
             ));
             return;
         }
-        self.voice_hint_detail = Some(finished.detail);
+        self.voice_hint_detail = Some(finished.pill.unwrap_or(finished.detail));
         self.say(reply_speech::sentence(
             finished.outcome,
             finished.speech,
@@ -1821,6 +1868,7 @@ impl App {
     /// The stop key: cancel what is listening or running. A command that is already
     /// working reports back what it had done, so the result shown stays true.
     fn stop_command(&mut self) {
+        self.clear_esc_hint();
         // A stop is the end of the hands-free session too: Live never lingers deaf.
         self.end_live(LiveEnd::Off);
         // And a microphone that was open before Live is not reopened later: an
@@ -1878,6 +1926,32 @@ impl App {
                 self.render_voice_status();
             }
             _ => {}
+        }
+    }
+
+    /// The first Esc of a double tap is waiting: say on the pill that the second
+    /// one stops, until it comes or the window runs out.
+    fn show_esc_hint(&mut self) {
+        if !self.voice_status.is_active() {
+            return;
+        }
+        let now = unsafe { GetTickCount() };
+        let left = STOP_TAP
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .window_left(now);
+        let Some(left) = left else {
+            return;
+        };
+        self.esc_pending = true;
+        self.render_voice_status();
+        let _ = unsafe { SetTimer(Some(self.command), ESC_TIMER, left.max(1), None) };
+    }
+
+    /// The second Esc came, or the window ran out: the pill's waiting hint goes.
+    fn clear_esc_hint(&mut self) {
+        if std::mem::take(&mut self.esc_pending) {
+            let _ = unsafe { KillTimer(Some(self.command), ESC_TIMER) };
         }
     }
 
@@ -2127,7 +2201,10 @@ impl App {
         );
         let notice = self.held_notice();
         if let Some(overlay) = &mut self.overlay {
-            if let Some(hint) = self.voice_status.hint(self.voice_hint_detail.as_deref()) {
+            let hint = self
+                .voice_status
+                .hint_waiting(self.voice_hint_detail.as_deref(), self.esc_pending);
+            if let Some(hint) = hint {
                 let target = self.hint_target;
                 let shown = self.wolf.unwrap_or_else(|| {
                     wolf::shown(self.voice_status, target.is_some(), self.ended_wolf)
@@ -2144,7 +2221,14 @@ impl App {
                             .collect();
                         overlay.show_guide(shown, hint, &steps, tour.current);
                     }
-                    None => overlay.show_wolf(shown, hint, target),
+                    None => match details::for_ending(
+                        self.voice_status,
+                        self.asking,
+                        (self.last_request != 0).then_some(self.last_request),
+                    ) {
+                        Some(details) => overlay.show_ending(shown, hint, target, Some(details)),
+                        None => overlay.show_wolf(shown, hint, target),
+                    },
                 }
             } else if let Some(notice) = notice {
                 overlay.show_wolf(
@@ -2168,6 +2252,7 @@ impl App {
                 overlay.hide();
             }
         }
+        self.app_refresh();
     }
 
     /// What the listener should hear from now on.
@@ -2662,8 +2747,31 @@ impl App {
         }
         unsafe {
             let foreground = GetForegroundWindow();
-            if foreground != self.command && foreground != self.wizard_ui.window {
+            let app = self
+                .app_window
+                .map(|window| window.hwnd())
+                .unwrap_or_default();
+            if foreground != self.command
+                && foreground != self.wizard_ui.window
+                && foreground != app
+            {
                 return false;
+            }
+            if foreground == app && !app.is_invalid() {
+                if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+                    // While a request runs, both Esc presses belong to the stop
+                    // hook, so the window stays. Otherwise Esc closes it.
+                    if !self.voice_status.is_active() {
+                        self.hide_app_window();
+                    }
+                    return true;
+                }
+                if let Some(window) = self.app_window
+                    && window.dialog_message(msg)
+                {
+                    return true;
+                }
+                return IsDialogMessageW(app, msg).as_bool();
             }
             if msg.message == WM_KEYDOWN {
                 if msg.wParam.0 == VK_ESCAPE.0 as usize {
@@ -2729,8 +2837,42 @@ impl App {
     unsafe fn menu(&mut self, at: POINT) -> Result<()> {
         unsafe {
             self.capture_target();
+            let menu = self.build_menu()?;
+            let _ = SetForegroundWindow(self.command);
+            // While the Stop bar shows, the menu opens above or beside it, never over
+            // Continue and Stop.
+            let bar = self.safety.bar_rect().map(|rect| TPMPARAMS {
+                cbSize: size_of::<TPMPARAMS>() as u32,
+                rcExclude: rect,
+            });
+            let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+            let selection = TrackPopupMenuEx(
+                menu,
+                if bar.is_some() {
+                    flags | TPM_VERTICAL
+                } else {
+                    flags
+                }
+                .0,
+                at.x,
+                at.y,
+                self.command,
+                bar.as_ref().map(|params| params as *const TPMPARAMS),
+            );
+            let _ = PostMessageW(Some(self.command), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            self.control_event(selection.0 as usize, 0);
+            Ok(())
+        }
+    }
+
+    /// The tray menu's items, in order, without showing it: a test reads the real
+    /// menu this way, with no desktop.
+    unsafe fn build_menu(&mut self) -> Result<HMENU> {
+        unsafe {
             let menu = CreatePopupMenu()?;
-            let selection: Result<usize> = (|| {
+            let built = (|| -> Result<()> {
+                AppendMenuW(menu, MF_STRING, OPEN_HOWL, w!("Open Howl"))?;
                 AppendMenuW(menu, MF_STRING, OPEN, w!("Type a command..."))?;
                 self.menu_tasks = saved::append_menu(menu)?;
                 AppendMenuW(menu, MF_STRING, TALK, w!("Push to talk"))?;
@@ -2808,33 +2950,15 @@ impl App {
                 AppendMenuW(menu, MF_STRING, CLEAR_LOG, w!("Clear activity log..."))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 AppendMenuW(menu, MF_STRING, EXIT, w!("Quit Howl"))?;
-                let _ = SetForegroundWindow(self.command);
-                // While the Stop bar shows, the menu opens above or beside it, never over
-                // Continue and Stop.
-                let bar = self.safety.bar_rect().map(|rect| TPMPARAMS {
-                    cbSize: size_of::<TPMPARAMS>() as u32,
-                    rcExclude: rect,
-                });
-                let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
-                let selection = TrackPopupMenuEx(
-                    menu,
-                    if bar.is_some() {
-                        flags | TPM_VERTICAL
-                    } else {
-                        flags
-                    }
-                    .0,
-                    at.x,
-                    at.y,
-                    self.command,
-                    bar.as_ref().map(|params| params as *const TPMPARAMS),
-                );
-                let _ = PostMessageW(Some(self.command), WM_NULL, WPARAM(0), LPARAM(0));
-                Ok(selection.0 as usize)
+                Ok(())
             })();
-            let _ = DestroyMenu(menu);
-            self.control_event(selection?, 0);
-            Ok(())
+            match built {
+                Ok(()) => Ok(menu),
+                Err(error) => {
+                    let _ = DestroyMenu(menu);
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -2859,6 +2983,7 @@ impl App {
                 LIVE => self.toggle_live(),
                 CLEAR_LOG => self.clear_activity_log(),
                 OPEN => self.open_command(),
+                OPEN_HOWL => self.open_app_window(),
                 SETTINGS => self.open_settings(),
                 NOTES => notes_window::open(self.user_window().map(|target| target.hwnd)),
                 SETUP => self.open_wizard(decode_setup_step(param)),
@@ -2888,6 +3013,173 @@ impl App {
                 id if id >= saved::MENU_FIRST => self.saved_task(id),
                 _ => {}
             }
+            if matches!(
+                id,
+                PREVIEW_FIRST | DRIVE_MODE | OPEN_MIC | SPEAK_REPLIES | LIVE
+            ) {
+                self.app_refresh();
+            }
+        }
+    }
+
+    /// A click on the tray icon: the left button opens the app window, the right
+    /// one the menu.
+    fn tray_event(&mut self, event: u32, at: POINT) -> Result<()> {
+        match tray_action(event) {
+            TrayAction::OpenApp => self.open_app_window(),
+            TrayAction::Menu => unsafe { self.menu(at)? },
+            TrayAction::None => {}
+        }
+        Ok(())
+    }
+
+    /// Open the app window, or bring it forward. Only a click on the tray icon calls
+    /// this, so it may take the front; what happens inside it never does.
+    fn open_app_window(&mut self) {
+        // The window the user was in, captured before the app window takes the front.
+        self.capture_target();
+        if self
+            .app_window
+            .is_some_and(|window| unsafe { !IsWindow(Some(window.hwnd())) }.as_bool())
+        {
+            self.app_window = None;
+        }
+        let window = match self.app_window {
+            Some(window) => window,
+            None => {
+                let dpi = unsafe { GetDpiForSystem() } as i32;
+                let log = self.controls.log.path().map(std::path::Path::to_path_buf);
+                let made = AppWindow::create(self.app_events.clone(), dpi, log);
+                self.app_window = made;
+                match made {
+                    Some(window) => window,
+                    None => return,
+                }
+            }
+        };
+        window.open();
+        self.app_refresh();
+    }
+
+    /// Hide the app window. It keeps everything it holds for the next open.
+    fn hide_app_window(&mut self) {
+        if let Some(window) = self.app_window {
+            window.hide();
+        }
+    }
+
+    /// Act on what the app window asked for. It runs on the tray's loop, never
+    /// inside the window's own procedure.
+    fn drain_app_events(&mut self) {
+        for event in self.app_events.take() {
+            match event {
+                AppEvent::Run(text) => self.run_from_app(&text),
+                AppEvent::Talk => self.start_voice(HoldMode::Button),
+                AppEvent::Recapture(previous) => self.recapture_target(previous),
+                AppEvent::Command(command) => {
+                    let id = Self::section_command_id(command);
+                    unsafe { self.control_event(id, 0) };
+                    // The sections show what the command changed.
+                    if let Some(window) = self.app_window {
+                        window.set_options(self.app_options());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tray menu item a section command is: the section runs the same code.
+    fn section_command_id(command: SectionCommand) -> usize {
+        match command {
+            SectionCommand::PreviewFirst => PREVIEW_FIRST,
+            SectionCommand::DriveMode => DRIVE_MODE,
+            SectionCommand::HandsFreeMic => OPEN_MIC,
+            SectionCommand::SpeakReplies => SPEAK_REPLIES,
+            SectionCommand::Live => LIVE,
+            SectionCommand::ClearLog => CLEAR_LOG,
+            SectionCommand::OpenLog => ACTIVITY_LOG,
+            SectionCommand::Notes => NOTES,
+        }
+    }
+
+    /// The user came back to the app window: what they type now acts in the
+    /// window they left, not in the one from the earlier tray click. A window
+    /// that was in front before it, unless that was Howl's own, decides; else
+    /// the usual search does. Nothing is brought forward.
+    fn recapture_target(&mut self, previous: isize) {
+        let previous = HWND(previous as *mut _);
+        let mut target = None;
+        if !previous.is_invalid() {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(previous, Some(&mut pid)) };
+            if pid != std::process::id() {
+                let mut buffer = [0u16; 512];
+                let len = unsafe { GetWindowTextW(previous, &mut buffer) }.max(0) as usize;
+                target = Some(TargetWindow {
+                    hwnd: previous.0 as isize,
+                    title: String::from_utf16_lossy(&buffer[..len]),
+                });
+            }
+        }
+        let target = target.or_else(|| live::find_target_window(std::process::id()));
+        if let Some(target) = target
+            && self.target.as_ref().map(|old| old.hwnd) != Some(target.hwnd)
+        {
+            self.pending_clarification = None;
+            self.target = Some(target);
+            self.update_target_label();
+        }
+    }
+
+    /// Run a command typed in the app window, through the same entry as the small
+    /// box: same safety, preview, stop, log and target.
+    fn run_from_app(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.submit_text(text.to_owned(), false, false);
+    }
+
+    /// Show what the tray knows in the app window, if it is open. Only repaints: it
+    /// never brings the window forward.
+    fn app_refresh(&self) {
+        if let Some(window) = self.app_window {
+            window.set_status(self.app_status());
+            window.set_options(self.app_options());
+        }
+    }
+
+    /// The Settings switches' states, from the same fields the tray menu reads.
+    fn app_options(&self) -> log_view::Options {
+        log_view::Options {
+            preview_first: self.preview_first,
+            drive_mode: self.drive_mode,
+            hands_free: self.mic.enabled(),
+            speak_replies: self.speech.enabled(),
+            live: self.live.is_on(),
+        }
+    }
+
+    /// The status the app window shows, from the same state as the overlay.
+    fn app_status(&self) -> AppStatus {
+        let line = self
+            .voice_status
+            .hint(self.voice_hint_detail.as_deref())
+            .map(|hint| hint.text.to_owned())
+            .unwrap_or_default();
+        let wolf = self.wolf.unwrap_or_else(|| {
+            wolf::shown(
+                self.voice_status,
+                self.hint_target.is_some(),
+                self.ended_wolf,
+            )
+        });
+        AppStatus {
+            word: app_window::word(wolf),
+            line,
+            running: self.voice_status.is_active(),
+            target: self.target.as_ref().map(|target| target.title.clone()),
         }
     }
 
@@ -3539,15 +3831,24 @@ unsafe extern "system" fn stop_key_hook(code: i32, wparam: WPARAM, lparam: LPARA
             if key.vkCode == u32::from(VK_ESCAPE.0) {
                 let mut tap = STOP_TAP.lock().unwrap_or_else(PoisonError::into_inner);
                 match wparam.0 as u32 {
-                    WM_KEYDOWN | WM_SYSKEYDOWN if tap.key_down(key.time) => {
-                        let window = STOP_WINDOW.load(Ordering::Relaxed);
-                        if window != 0 {
-                            let _ = PostMessageW(
-                                Some(HWND(window as *mut _)),
-                                STOP_EVENT,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+                    WM_KEYDOWN | WM_SYSKEYDOWN => {
+                        // The first Esc only says the second one stops; the second
+                        // stops, exactly as before.
+                        let shown = match tap.press(key.time) {
+                            Press::Second => Some(STOP_EVENT),
+                            Press::First => Some(ESC_WAITING),
+                            Press::Repeat => None,
+                        };
+                        if let Some(message) = shown {
+                            let window = STOP_WINDOW.load(Ordering::Relaxed);
+                            if window != 0 {
+                                let _ = PostMessageW(
+                                    Some(HWND(window as *mut _)),
+                                    message,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
                         }
                     }
                     WM_KEYUP | WM_SYSKEYUP => tap.key_up(),
@@ -3941,6 +4242,24 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+/// What a tray icon notification does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayAction {
+    /// Left click: open or raise the app window.
+    OpenApp,
+    /// Right click: the tray menu.
+    Menu,
+    None,
+}
+
+fn tray_action(event: u32) -> TrayAction {
+    match event {
+        NIN_SELECT | NIN_KEYSELECT => TrayAction::OpenApp,
+        WM_CONTEXTMENU => TrayAction::Menu,
+        _ => TrayAction::None,
+    }
+}
+
 fn control_notification(wparam: WPARAM) -> Option<usize> {
     let id = wparam.0 & 0xffff;
     let code = (wparam.0 >> 16) as u32;
@@ -4034,9 +4353,33 @@ fn with_step_limit<T>(limit: Duration, run: impl FnOnce() -> T) -> T {
     done
 }
 
+/// The one lock for tests that own the tray's process-global native state: its window
+/// class, the hooks' watch and the controls. A test that starts a tray window and a
+/// test that drives the hooks directly must never run inside each other.
+#[cfg(test)]
+fn native_state() -> &'static Mutex<()> {
+    &crate::safety_controls::native::hook_probe::SERIAL
+}
+
+/// Tries the lock a tray-window test takes, without waiting, so a test elsewhere in
+/// the tray can prove the state is still its own. Only `WouldBlock` proves that:
+/// taking it means it was free, and a poisoned lock proves nothing either way.
+#[cfg(test)]
+pub(crate) fn try_native_state() -> std::sync::TryLockResult<std::sync::MutexGuard<'static, ()>> {
+    native_state().try_lock()
+}
+
+/// Holds the guard a tray-window test holds, for a test elsewhere in the tray that
+/// must prove the drag probe waits for it.
+#[cfg(test)]
+pub(crate) fn app_guard() -> std::sync::MutexGuard<'static, ()> {
+    tests::stop_test()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use howlpc::overlay::contract::Details;
     use howlpc::planner as planner_model;
     use howlpc::voice::{
         DecodeUpdate, PcmCapture, SAMPLE_RATE, SpeechDecoder,
@@ -4044,13 +4387,14 @@ mod tests {
         handsfree::{Listen, ListenEvent, StopDecoder, StopHearing},
     };
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
 
-    /// The Esc-twice hook reads process-wide state, so the tests that use it run one
-    /// at a time.
-    static STOP_TEST: Mutex<()> = Mutex::new(());
-
-    fn stop_test() -> std::sync::MutexGuard<'static, ()> {
-        STOP_TEST.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Keeps the tests that own the tray's process-global state - its window class,
+    /// the Esc-twice hook's stop window, the hooks' watch and the controls - apart.
+    pub(super) fn stop_test() -> std::sync::MutexGuard<'static, ()> {
+        native_state()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     #[test]
@@ -4633,19 +4977,17 @@ $form.Controls.Add($edit)
         assert_eq!(control_notification(WPARAM(RUN | change)), None);
     }
 
-    #[test]
-    fn command_box_and_wizard_advertise_their_default_buttons() -> Result<()> {
+    /// A command box and a wizard with their default buttons, as the tray opens them,
+    /// checking the default ids each advertises before and after its button exists.
+    /// Each run registers a class of its own, so it can run beside the tray's window.
+    fn default_buttons() -> Result<()> {
+        let mut fixture = Fixture::open()?;
         unsafe {
-            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(window_proc),
-                hInstance: instance,
-                lpszClassName: CLASS,
-                ..Default::default()
+            let layout = Layout {
+                instance: fixture.instance,
+                dpi: 96,
             };
-            assert_ne!(RegisterClassW(&class), 0);
-            let layout = Layout { instance, dpi: 96 };
-            let command = layout.window(w!("Howl test command"), 520, 100)?;
+            let command = fixture.window(w!("Howl test command"), 520, 100)?;
             let before = SendMessageW(command, DM_GETDEFID, None, None);
             layout.button(
                 command,
@@ -4657,7 +4999,7 @@ $form.Controls.Add($edit)
             )?;
             let after_command = SendMessageW(command, DM_GETDEFID, None, None);
 
-            let wizard = layout.window(w!("Howl test wizard"), 560, 100)?;
+            let wizard = fixture.window(w!("Howl test wizard"), 560, 100)?;
             layout.button(
                 wizard,
                 w!("&Next"),
@@ -4668,17 +5010,288 @@ $form.Controls.Add($edit)
             )?;
             let after_wizard = SendMessageW(wizard, DM_GETDEFID, None, None);
 
-            DestroyWindow(command)?;
-            DestroyWindow(wizard)?;
-            UnregisterClassW(CLASS, Some(instance))?;
-
             assert_eq!(before.0, 0);
             assert_eq!(after_command.0 & 0xffff, RUN as isize);
             assert_eq!(after_command.0 >> 16, DC_HASDEFID as isize);
             assert_eq!(after_wizard.0 & 0xffff, WIZ_NEXT as isize);
             assert_eq!(after_wizard.0 >> 16, DC_HASDEFID as isize);
-            Ok(())
         }
+        fixture.close()
+    }
+
+    /// The prefix of the class each default-button run registers for itself.
+    const DEFAULT_BUTTONS_CLASS: &str = "HowlPCDefaultButtonsTest";
+
+    /// One run's own window class and windows, named for the run so it never collides
+    /// with the tray's class or with another run, and destroyed and unregistered
+    /// however the run ends.
+    struct Fixture {
+        instance: HINSTANCE,
+        name: Vec<u16>,
+        windows: Vec<HWND>,
+        released: bool,
+    }
+
+    impl Fixture {
+        fn open() -> Result<Self> {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let name: Vec<u16> = format!(
+                "{DEFAULT_BUTTONS_CLASS}{}\0",
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )
+            .encode_utf16()
+            .collect();
+            unsafe {
+                let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(window_proc),
+                    hInstance: instance,
+                    lpszClassName: PCWSTR(name.as_ptr()),
+                    ..Default::default()
+                };
+                assert_ne!(RegisterClassW(&class), 0);
+                Ok(Self {
+                    instance,
+                    name,
+                    windows: Vec::new(),
+                    released: false,
+                })
+            }
+        }
+
+        /// Releases the class and every window still owned, attempting all of them and
+        /// reporting the first failure. What a failed attempt left is retried on drop.
+        fn close(mut self) -> Result<()> {
+            match self.release() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+
+        fn release(&mut self) -> Option<Error> {
+            if self.released {
+                return None;
+            }
+            let mut first = None;
+            let mut left = Vec::new();
+            for window in self.windows.drain(..).rev() {
+                if let Err(error) = unsafe { DestroyWindow(window) } {
+                    first = first.or(Some(error));
+                    left.push(window);
+                }
+            }
+            self.windows = left;
+            match unsafe { UnregisterClassW(PCWSTR(self.name.as_ptr()), Some(self.instance)) } {
+                Ok(()) => self.released = true,
+                Err(error) => first = first.or(Some(error)),
+            }
+            first
+        }
+
+        unsafe fn window(&mut self, title: PCWSTR, width: i32, height: i32) -> Result<HWND> {
+            let window = unsafe {
+                CreateWindowExW(
+                    FRAME_EX,
+                    PCWSTR(self.name.as_ptr()),
+                    title,
+                    FRAME,
+                    0,
+                    0,
+                    width,
+                    height,
+                    None,
+                    None,
+                    Some(self.instance),
+                    None,
+                )
+            }?;
+            self.windows.push(window);
+            Ok(window)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.release();
+        }
+    }
+
+    #[test]
+    fn command_box_and_wizard_advertise_their_default_buttons() -> Result<()> {
+        default_buttons()
+    }
+
+    /// A window of the tray's own class, open for as long as the value lives: what the
+    /// tray itself holds while any test that starts it runs.
+    struct TrayWindow {
+        instance: HINSTANCE,
+        window: Option<HWND>,
+    }
+
+    impl TrayWindow {
+        fn open() -> Result<Self> {
+            unsafe {
+                let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(window_proc),
+                    hInstance: instance,
+                    lpszClassName: CLASS,
+                    ..Default::default()
+                };
+                assert_ne!(RegisterClassW(&class), 0);
+                let created = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    CLASS,
+                    w!("Howl"),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(instance),
+                    None,
+                );
+                match created {
+                    Ok(window) => Ok(Self {
+                        instance,
+                        window: Some(window),
+                    }),
+                    Err(error) => {
+                        // The class was this open's, and no window holds it now.
+                        let _ = UnregisterClassW(CLASS, Some(instance));
+                        Err(error)
+                    }
+                }
+            }
+        }
+
+        /// Destroys the window and unregisters the class, attempting both and
+        /// reporting the first failure. What a failed attempt left is retried on drop.
+        fn close(mut self) -> Result<()> {
+            let Some(window) = self.window else {
+                return Ok(());
+            };
+            let destroyed = unsafe { DestroyWindow(window) };
+            if destroyed.is_ok() {
+                self.window = None;
+            }
+            let unregistered = unsafe { UnregisterClassW(CLASS, Some(self.instance)) };
+            destroyed.and(unregistered)
+        }
+    }
+
+    impl Drop for TrayWindow {
+        fn drop(&mut self) {
+            let Some(window) = self.window.take() else {
+                return;
+            };
+            unsafe {
+                let _ = DestroyWindow(window);
+                let _ = UnregisterClassW(CLASS, Some(self.instance));
+            }
+        }
+    }
+
+    #[test]
+    fn command_and_wizard_keep_their_default_buttons_alongside_another_window() -> Result<()> {
+        let _stop = stop_test();
+        let other = TrayWindow::open()?;
+        default_buttons()?;
+        other.close()
+    }
+
+    /// A tray window that fails to open gives its class back, so the next owner can
+    /// register it and start.
+    #[test]
+    fn tray_fixture_creation_failure_releases_its_class() -> Result<()> {
+        unsafe extern "system" fn veto(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code == HCBT_CREATEWND as i32 {
+                return LRESULT(1);
+            }
+            unsafe { CallNextHookEx(None, code, w, l) }
+        }
+        let _stop = stop_test();
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let registered =
+                || GetClassInfoW(Some(instance), CLASS, &mut WNDCLASSW::default()).is_ok();
+            // A normal open and close leaves nothing behind.
+            drop(TrayWindow::open()?);
+            assert!(!registered());
+            let thread = ::windows::Win32::System::Threading::GetCurrentThreadId();
+            let hook = SetWindowsHookExW(WH_CBT, Some(veto), None, thread)?;
+            let failed = TrayWindow::open();
+            UnhookWindowsHookEx(hook)?;
+            assert!(failed.is_err(), "the veto rejects the window");
+            // Under the same guard, a real tray can start now.
+            let app = App::new(LaunchOptions {
+                open_setup: false,
+                setup_step: None,
+            });
+            if app.is_err() {
+                let _ = UnregisterClassW(CLASS, Some(instance));
+            }
+            drop(app?);
+        }
+        Ok(())
+    }
+
+    /// A window that cannot be destroyed is a failed cleanup, not a silent success:
+    /// each fixture reports it, and its drop releases what the first attempt could not.
+    #[test]
+    fn failed_fixture_cleanup_is_reported() -> Result<()> {
+        static VETOED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn veto(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code == HCBT_DESTROYWND as i32 {
+                // Only the fixtures' own windows: their buttons and IME windows go too.
+                let mut class = [0u16; 64];
+                let length =
+                    unsafe { GetClassNameW(HWND(w.0 as *mut _), &mut class) }.max(0) as usize;
+                let class = String::from_utf16_lossy(&class[..length]);
+                let tray = unsafe { CLASS.to_string() }.unwrap_or_default();
+                let ours = class.starts_with(DEFAULT_BUTTONS_CLASS) || class == tray;
+                let mut vetoed = VETOED.lock().unwrap_or_else(PoisonError::into_inner);
+                if ours && !vetoed.contains(&w.0) {
+                    vetoed.push(w.0);
+                    return LRESULT(1);
+                }
+            }
+            unsafe { CallNextHookEx(None, code, w, l) }
+        }
+        let _stop = stop_test();
+        unsafe {
+            let thread = ::windows::Win32::System::Threading::GetCurrentThreadId();
+            let hook = SetWindowsHookExW(WH_CBT, Some(veto), None, thread)?;
+            let buttons = default_buttons();
+            let tray = TrayWindow::open().and_then(TrayWindow::close);
+            UnhookWindowsHookEx(hook)?;
+            assert_eq!(
+                VETOED.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                3,
+                "each of the three windows was refused once"
+            );
+            assert!(
+                buttons.is_err(),
+                "the command box's cleanup failure must reach the test"
+            );
+            assert!(
+                tray.is_err(),
+                "the tray window's cleanup failure must reach the test"
+            );
+            // Nothing was left registered, so the next owner can take the class.
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                lpszClassName: CLASS,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            UnregisterClassW(CLASS, Some(instance))?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -4709,27 +5322,29 @@ $form.Controls.Add($edit)
         assert_eq!(live_listening_mode(ListenMode::Off, true), ListenMode::Off);
     }
 
-    /// Two Esc taps, as the low-level keyboard hook sees them.
-    unsafe fn double_escape() {
-        let key = |time: u32| KBDLLHOOKSTRUCT {
+    /// One Esc event, as the low-level keyboard hook sees it.
+    unsafe fn escape_event(message: u32, time: u32) {
+        let key = KBDLLHOOKSTRUCT {
             vkCode: u32::from(VK_ESCAPE.0),
             time,
             ..Default::default()
         };
+        unsafe {
+            stop_key_hook(
+                0,
+                WPARAM(message as usize),
+                LPARAM(&key as *const _ as isize),
+            );
+        }
+    }
+
+    /// Two Esc taps, as the low-level keyboard hook sees them.
+    unsafe fn double_escape() {
         let now = unsafe { GetTickCount() };
-        for (message, time) in [
-            (WM_KEYDOWN, now),
-            (WM_KEYUP, now),
-            (WM_KEYDOWN, now + 100),
-            (WM_KEYUP, now + 100),
-        ] {
-            let key = key(time);
+        for time in [now, now + 100] {
             unsafe {
-                stop_key_hook(
-                    0,
-                    WPARAM(message as usize),
-                    LPARAM(&key as *const _ as isize),
-                );
+                escape_event(WM_KEYDOWN, time);
+                escape_event(WM_KEYUP, time);
             }
         }
     }
@@ -4789,6 +5404,144 @@ $form.Controls.Add($edit)
             let _ = DestroyWindow(window);
             let _ = UnregisterClassW(class, Some(HINSTANCE(instance.0)));
         }
+    }
+
+    /// The first Esc of a double tap posts the waiting message the pill shows, and the
+    /// second still posts the one stop message.
+    #[test]
+    #[ignore = "requires a Windows message queue: the Windows CI job runs it with --ignored"]
+    fn the_waiting_esc_message_shows_the_hint_and_the_second_esc_still_stops() {
+        let _stop = stop_test();
+        unsafe {
+            let instance = GetModuleHandleW(None).expect("the test module");
+            let class = w!("Howl esc waiting test");
+            let registered = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: HINSTANCE(instance.0),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            RegisterClassW(&registered);
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class,
+                w!("Howl esc waiting test"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .expect("a test window");
+
+            *STOP_TAP.lock().unwrap_or_else(PoisonError::into_inner) = DoubleTap::new();
+            STOP_WINDOW.store(window.0 as isize, Ordering::Relaxed);
+            let now = GetTickCount();
+            escape_event(WM_KEYDOWN, now);
+            escape_event(WM_KEYUP, now);
+            let mut msg = MSG::default();
+            assert!(
+                PeekMessageW(&mut msg, Some(window), ESC_WAITING, ESC_WAITING, PM_REMOVE).as_bool(),
+                "the first Esc waits for its second"
+            );
+            assert!(
+                !PeekMessageW(&mut msg, Some(window), STOP_EVENT, STOP_EVENT, PM_REMOVE).as_bool(),
+                "nothing stops on the first Esc"
+            );
+            escape_event(WM_KEYDOWN, now + 100);
+            escape_event(WM_KEYUP, now + 100);
+            STOP_WINDOW.store(0, Ordering::Relaxed);
+            assert!(
+                PeekMessageW(&mut msg, Some(window), STOP_EVENT, STOP_EVENT, PM_REMOVE).as_bool(),
+                "the second Esc stops, as before"
+            );
+            assert!(
+                !PeekMessageW(&mut msg, Some(window), ESC_WAITING, ESC_WAITING, PM_REMOVE)
+                    .as_bool(),
+                "and posts nothing else"
+            );
+            let _ = DestroyWindow(window);
+            let _ = UnregisterClassW(class, Some(HINSTANCE(instance.0)));
+        }
+    }
+
+    /// The first Esc's hint shows on the pill until the second Esc stops the command.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_first_esc_hint_shows_until_the_second_esc_stops() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.apply_speak_replies(false, false, false);
+        let shown = Shown::default();
+        let seen = shown.0.clone();
+        app.overlay = Some(Box::new(shown));
+        app.voice_status = Status::Working;
+        app.voice_hint_detail = Some("Step 1 of 2: Click 'Save'".into());
+        *STOP_TAP.lock().unwrap_or_else(PoisonError::into_inner) = DoubleTap::new();
+        assert_eq!(
+            STOP_TAP
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .press(unsafe { GetTickCount() }),
+            Press::First
+        );
+        app.show_esc_hint();
+        assert!(app.esc_pending);
+        assert_eq!(
+            seen.borrow().last().map(String::as_str),
+            Some("Press Esc again to stop")
+        );
+        app.stop_command();
+        assert!(!app.esc_pending, "the second Esc takes the hint with it");
+        app.voice_status = Status::Hidden;
+        app.clear_hint();
+    }
+
+    /// The ending pill keeps the model's whole reply and gets Details for its run.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_ending_pill_keeps_the_full_line_and_gets_details() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.apply_speak_replies(false, false, false);
+        let shown = Shown::default();
+        let seen = shown.0.clone();
+        app.overlay = Some(Box::new(shown));
+        app.voice_status = Status::Working;
+        app.last_request = 7;
+        let long = format!(
+            "Done: {}",
+            "Saved the note as notes-december.txt. ".repeat(8)
+        );
+        app.finish(Finished {
+            outcome: Some(StepOutcome::Completed(Verification::Verified)),
+            detail: "Done: Saved the note as notes-december.txt.…".into(),
+            pill: Some(long.clone()),
+            clarification: None,
+            confirmation: None,
+            bounds: None,
+            target: None,
+            voice_unavailable: false,
+            wolf: None,
+            question: false,
+            executed_any: true,
+            tour: None,
+            preview: false,
+            speech: None,
+        });
+        let expected = format!("{long} [details 7]");
+        assert_eq!(
+            seen.borrow().last().map(String::as_str),
+            Some(expected.as_str()),
+            "{:?}",
+            seen.borrow()
+        );
+        app.hide_hint();
+        app.clear_hint();
     }
 
     #[test]
@@ -4976,6 +5729,17 @@ $form.Controls.Add($edit)
     impl Overlay for Shown {
         fn show(&mut self, hint: Hint<'_>) {
             self.0.borrow_mut().push(hint.text.to_owned());
+        }
+        fn show_ending(
+            &mut self,
+            _wolf: WolfState,
+            hint: Hint<'_>,
+            _target: Option<TargetRect>,
+            details: Option<Details>,
+        ) {
+            let details =
+                details.map_or_else(String::new, |details| format!(" [details {}]", details.run));
+            self.0.borrow_mut().push(format!("{}{details}", hint.text));
         }
         fn hide(&mut self) {
             self.0.borrow_mut().push("hide".into());
@@ -5340,7 +6104,340 @@ $form.Controls.Add($edit)
     }
 
     #[test]
+    fn a_section_command_is_the_tray_menus_own_id() {
+        use crate::log_view::Command;
+        let table = [
+            (Command::PreviewFirst, PREVIEW_FIRST),
+            (Command::DriveMode, DRIVE_MODE),
+            (Command::HandsFreeMic, OPEN_MIC),
+            (Command::SpeakReplies, SPEAK_REPLIES),
+            (Command::Live, LIVE),
+            (Command::ClearLog, CLEAR_LOG),
+            (Command::OpenLog, ACTIVITY_LOG),
+            (Command::Notes, NOTES),
+        ];
+        for (command, id) in table {
+            assert_eq!(App::section_command_id(command), id, "{command:?}");
+        }
+        // No two section commands run the same menu item.
+        let ids: std::collections::HashSet<_> = table.iter().map(|(_, id)| *id).collect();
+        assert_eq!(ids.len(), table.len());
+    }
+
+    /// A click in the middle of `rect`, as the mouse sends it.
+    fn press(window: HWND, rect: crate::models_picker::Rect) {
+        let x = (rect.left + rect.right) / 2;
+        let y = (rect.top + rect.bottom) / 2;
+        let packed = ((y as isize) << 16) | (x as isize & 0xffff);
+        unsafe {
+            SendMessageW(
+                window,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed)),
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires an interactive Windows desktop"]
+    fn a_settings_toggle_matches_the_tray_menu_both_ways() {
+        use crate::log_view::{Row, Toggle};
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(window.hwnd(), &mut client) };
+        let home = crate::app_window::layout(
+            client.right,
+            client.bottom,
+            96,
+            crate::app_window::Section::Home,
+        );
+        press(window.hwnd(), home.nav[3].1);
+        for toggle in Toggle::ALL {
+            let before = app.app_options().get(toggle);
+            // The section's own click flips it, through the menu's setter.
+            let page = crate::app_window::layout(
+                client.right,
+                client.bottom,
+                96,
+                crate::app_window::Section::Settings,
+            )
+            .content;
+            let rows = crate::log_view::settings_layout(page, 96, Default::default());
+            let row = rows
+                .rows
+                .iter()
+                .find(|row| row.row == Row::Toggle(toggle))
+                .expect("its row");
+            press(window.hwnd(), row.rect);
+            app.drain_app_events();
+            assert_eq!(
+                app.app_options().get(toggle),
+                !before,
+                "{toggle:?} changed in the tray"
+            );
+            assert_eq!(
+                window.options().expect("the switches").get(toggle),
+                !before,
+                "{toggle:?} is shown changed"
+            );
+            // And the menu's own id flips it back, as using the menu does.
+            unsafe { app.control_event(App::section_command_id(toggle.command()), 0) };
+            assert_eq!(
+                app.app_options().get(toggle),
+                before,
+                "{toggle:?} back from the menu"
+            );
+            assert_eq!(
+                window.options().expect("the switches").get(toggle),
+                before,
+                "{toggle:?} is shown back"
+            );
+        }
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn left_click_on_the_tray_opens_the_app_window() {
+        let mut app = test_app();
+        assert!(app.app_window.is_none(), "nothing is made before a click");
+        // The mouse's left click on the icon.
+        app.tray_event(NIN_SELECT, POINT::default())
+            .expect("the click");
+        let window = app.app_window.expect("the app window was made");
+        assert!(window.is_visible());
+        let first = window.hwnd();
+        // A second click brings the same window forward; it makes no second one.
+        app.tray_event(NIN_SELECT, POINT::default())
+            .expect("the click");
+        assert_eq!(app.app_window.expect("still there").hwnd(), first);
+        assert!(window.is_visible());
+        // The left click no longer opens the small command box.
+        assert!(!unsafe { IsWindowVisible(app.command) }.as_bool());
+        // The keyboard's activation key does the same.
+        app.tray_event(NIN_KEYSELECT, POINT::default())
+            .expect("the click");
+        assert_eq!(app.app_window.expect("still there").hwnd(), first);
+        unsafe {
+            let _ = SendMessageW(first, WM_CLOSE, None, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn right_click_keeps_the_tray_menu_with_open_howl_first() {
+        // The routing: a left click opens the window, a right click the menu.
+        assert_eq!(tray_action(NIN_SELECT), TrayAction::OpenApp);
+        assert_eq!(tray_action(NIN_KEYSELECT), TrayAction::OpenApp);
+        assert_eq!(tray_action(WM_CONTEXTMENU), TrayAction::Menu);
+        assert_eq!(tray_action(WM_LBUTTONDOWN), TrayAction::None);
+
+        let mut app = test_app();
+        let menu = unsafe { app.build_menu() }.expect("the tray menu");
+        unsafe {
+            assert!(GetMenuItemCount(Some(menu)) > 4);
+            assert_eq!(GetMenuItemID(menu, 0), OPEN_HOWL as u32);
+            let mut text = [0u16; 64];
+            let len = GetMenuStringW(menu, 0, Some(&mut text), MF_BYPOSITION);
+            assert!(len > 0, "the first item has its words");
+            assert_eq!(String::from_utf16_lossy(&text[..len as usize]), "Open Howl");
+            // The command box's item is still there, right after it.
+            assert_eq!(GetMenuItemID(menu, 1), OPEN as u32);
+            let _ = DestroyMenu(menu);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn progress_updates_never_bring_the_app_window_forward() -> Result<()> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+        let mut app = test_app();
+        app.open_app_window();
+        let app_window = app.app_window.expect("the app window");
+        let window = app_window.hwnd();
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: instance,
+                lpszClassName: w!("HowlPCAppFocusTest"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let other = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!("The window the user works in"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                500,
+                100,
+                400,
+                300,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            bring_to_front(other);
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                GetForegroundWindow(),
+                other,
+                "the user's window is in front"
+            );
+
+            let before = app_window.status();
+            // A running request's progress, through the tray's own status path.
+            app.voice_status = Status::Working;
+            app.voice_hint_detail = Some("Step 3 of 4: Choose 'Save as'".into());
+            app.render_voice_status();
+            let after = app_window.status();
+            let front = GetForegroundWindow();
+            let active = GetActiveWindow();
+
+            let _ = DestroyWindow(other);
+            let _ = UnregisterClassW(class.lpszClassName, Some(instance));
+
+            assert_eq!(
+                front, other,
+                "a progress update never brings the app window forward"
+            );
+            assert_ne!(active, window, "the app window is not active");
+            assert_ne!(before, after, "the update was applied");
+            assert!(IsWindowVisible(window).as_bool(), "it is still open");
+            Ok(())
+        }
+    }
+
+    /// A window another process owns, titled `title`, until it is killed.
+    struct TargetFixture(std::process::Child);
+
+    impl Drop for TargetFixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn target_window(title: &str) -> TargetFixture {
+        use std::process::{Command, Stdio};
+        const FORM: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = $env:HOWL_FIXTURE_TITLE
+$form.Width = 420
+$form.Height = 320
+[Windows.Forms.Application]::Run($form)
+"#;
+        let child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", FORM])
+            .env("HOWL_FIXTURE_TITLE", title)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch the window fixture");
+        let fixture = TargetFixture(child);
+        let wanted = wide(title);
+        let started = Instant::now();
+        loop {
+            let found = unsafe { FindWindowW(None, PCWSTR(wanted.as_ptr())) };
+            if let Ok(found) = found
+                && !found.is_invalid()
+                && unsafe { IsWindowVisible(found) }.as_bool()
+            {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the fixture window opens"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        // Showing the form activates it: let that settle.
+        thread::sleep(Duration::from_millis(300));
+        fixture
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_command_typed_in_the_app_window_targets_the_window_that_was_in_front() -> Result<()> {
+        let _a = target_window("Howl D3 target A");
+        let _b = target_window("Howl D3 target B");
+        let (titles_a, titles_b) = (wide("Howl D3 target A"), wide("Howl D3 target B"));
+        let window_a = unsafe { FindWindowW(None, PCWSTR(titles_a.as_ptr())) }?;
+        let window_b = unsafe { FindWindowW(None, PCWSTR(titles_b.as_ptr())) }?;
+        assert!(!window_a.is_invalid() && !window_b.is_invalid());
+
+        // The user is in A when they click the tray wolf.
+        bring_to_front(window_a);
+        let mut app = test_app();
+        app.open_app_window();
+        assert_eq!(
+            app.target.as_ref().map(|target| target.hwnd),
+            Some(window_a.0 as isize),
+            "the window in front was captured"
+        );
+
+        // They go back to B. A command typed in the app window still acts in A.
+        bring_to_front(window_b);
+        assert_eq!(unsafe { GetForegroundWindow() }, window_b);
+        assert_eq!(
+            app.user_window().map(|target| target.hwnd),
+            Some(window_a.0 as isize),
+            "the command targets the window that was in front before the app window"
+        );
+        app.run_from_app("hello");
+        settle(&mut app, "the command ends", |app| {
+            !app.voice_status.is_active()
+        });
+        assert_eq!(
+            app.target.as_ref().map(|target| target.hwnd),
+            Some(window_a.0 as isize),
+            "the request ended in A"
+        );
+        unsafe {
+            let window = app.app_window.expect("the app window").hwnd();
+            let _ = SendMessageW(window, WM_CLOSE, None, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn esc_twice_stops_while_the_app_window_is_open() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window").hwnd();
+        bring_to_front(window);
+        // A request is running: its id is active and the stop watch is armed.
+        app.controls.active.store(7, Ordering::SeqCst);
+        let check = app.controls.stop_check(7);
+        app.set_stop_keys(true);
+        unsafe { double_escape() };
+        // The hook posted STOP_EVENT to the tray window: handle it as the loop does.
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut msg, Some(app.command), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                app.show_safety_changes();
+            }
+        }
+        app.set_stop_keys(false);
+        assert!(
+            check.stopped_by_user(),
+            "Esc twice stopped request 7 while the app window was in front"
+        );
+        unsafe {
+            let _ = SendMessageW(window, WM_CLOSE, None, None);
+        }
+    }
+
+    #[test]
     fn every_ending_closes_the_hint_windows() {
         let _stop = stop_test();
         let mut app = test_app();
@@ -5447,6 +6544,7 @@ $form.Controls.Add($edit)
             let finished = Finished {
                 outcome,
                 detail: format!("{label} detail"),
+                pill: None,
                 clarification: None,
                 confirmation: None,
                 bounds: None,
@@ -5477,6 +6575,101 @@ $form.Controls.Add($edit)
 
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
+    fn a_run_refused_while_a_task_runs_says_why_in_the_app_window() {
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        let command = window.command();
+        unsafe {
+            let _ = SetWindowTextW(command, w!("hello"));
+        }
+        // A request is already running.
+        app.voice_status = Status::Working;
+        app.run_from_app("hello");
+        let mut typed = [0u16; 64];
+        let len = unsafe { GetWindowTextW(command, &mut typed) }.max(0) as usize;
+        let mut label = [0u16; 256];
+        let label_len = unsafe { GetWindowTextW(app.result, &mut label) }.max(0) as usize;
+        let shown = window.status().expect("a status").line;
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert_eq!(
+            String::from_utf16_lossy(&typed[..len]),
+            "hello",
+            "the text stays"
+        );
+        assert_eq!(
+            shown,
+            String::from_utf16_lossy(&label[..label_len]),
+            "the app window says what the small box says"
+        );
+        assert_eq!(shown, QUICK_COMMAND);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_command_typed_after_returning_to_the_app_window_targets_the_window_left_last() -> Result<()>
+    {
+        let _a = target_window("Howl D3 target A");
+        let _b = target_window("Howl D3 target B");
+        let (titles_a, titles_b) = (wide("Howl D3 target A"), wide("Howl D3 target B"));
+        let window_a = unsafe { FindWindowW(None, PCWSTR(titles_a.as_ptr())) }?;
+        let window_b = unsafe { FindWindowW(None, PCWSTR(titles_b.as_ptr())) }?;
+        // The user is in A when they click the tray wolf.
+        bring_to_front(window_a);
+        let mut app = test_app();
+        app.open_app_window();
+        let app_hwnd = app.app_window.expect("the app window").hwnd();
+        assert_eq!(
+            app.target.as_ref().map(|target| target.hwnd),
+            Some(window_a.0 as isize),
+            "the tray click captured A"
+        );
+        // They work in B, then click back into the app window to type.
+        bring_to_front(window_b);
+        bring_to_front(app_hwnd);
+        app.drain_app_events();
+        assert_eq!(
+            app.user_window().map(|target| target.hwnd),
+            Some(window_b.0 as isize),
+            "coming back makes the window left last the target"
+        );
+        // And the command really runs in B.
+        app.run_from_app("hello");
+        settle(&mut app, "the command ends", |app| {
+            !app.voice_status.is_active()
+        });
+        let target = app.target.as_ref().map(|target| target.hwnd);
+        unsafe { SendMessageW(app_hwnd, WM_CLOSE, None, None) };
+        assert_eq!(target, Some(window_b.0 as isize), "the command acted in B");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_run_button_runs_the_typed_command_through_the_tray_loop() {
+        use crate::app_window::RUN_ID;
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        let command = window.command();
+        let run =
+            unsafe { GetDlgItem(Some(window.hwnd()), RUN_ID as i32) }.expect("the Run button");
+        unsafe {
+            let _ = SetWindowTextW(command, w!("hello"));
+            SendMessageW(run, BM_CLICK, None, None);
+        }
+        assert!(!app.typed, "the click alone runs nothing");
+        // The loop's own tail: this is what turns the click into a request.
+        app.after_message();
+        let typed = app.typed;
+        settle(&mut app, "the command ends", |app| {
+            !app.voice_status.is_active()
+        });
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert!(typed, "the loop started the typed command");
+    }
+
+    #[test]
     fn a_closed_question_takes_its_waiting_hint_with_it() {
         let _stop = stop_test();
         let mut app = test_app();
@@ -5576,6 +6769,7 @@ $form.Controls.Add($edit)
         app.finish(Finished {
             outcome: Some(StepOutcome::Stopped),
             detail: "Stopped: no answer in 30 s, so Howl did not type.".into(),
+            pill: None,
             clarification: None,
             confirmation: None,
             bounds: None,

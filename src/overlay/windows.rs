@@ -38,12 +38,13 @@ use windows::{
 use super::{
     annotation::annotate,
     companion::{cursor, premultiplied},
-    contract::{GuideStep, Hint, HintKind, Overlay, TargetRect, WolfState},
-    label::{INK, Metrics, SIGNAL_ORANGE, SURFACE, dot_color, ended, fit_lines},
-    layout::{Companion, companion, companion_at, marker},
+    contract::{Details, GuideStep, Hint, HintKind, Overlay, TargetRect, WolfState},
+    label::{INK, LINK_ACCENT, Metrics, SIGNAL_ORANGE, SURFACE, dot_color, ended, fit_lines},
+    layout::{Companion, companion, companion_at, ending_pill, marker},
     paint::{
-        Canvas, GLASS_SURFACE, PLAIN_SURFACE, badge_text_box, note_text_boxes, outline_opacity,
-        paint_annotations, paint_marker, paint_pill, text_boxes,
+        Canvas, DETAILS_TEXT, DetailsBox, GLASS_SURFACE, PLAIN_SURFACE, badge_text_box,
+        details_box, hit_area, note_text_boxes, outline_opacity, paint_annotations, paint_details,
+        paint_marker, paint_pill, paint_underline, text_boxes_ending,
     },
 };
 
@@ -60,6 +61,10 @@ const MK_LBUTTON: usize = 0x0001;
 const CLASS: PCWSTR = w!("HowlPCActionHint");
 const PASSIVE_CLASS: PCWSTR = w!("HowlPCHintPart");
 const HEAD_CLASS: PCWSTR = w!("HowlPCCompanionHead");
+const DETAILS_CLASS: PCWSTR = w!("HowlPCDetailsLink");
+
+/// Opens a run's details, the action behind the pill's Details link.
+type DetailsOpener = Arc<dyn Fn(u64) + Send + Sync>;
 
 struct DisplayHint {
     kind: HintKind,
@@ -68,6 +73,8 @@ struct DisplayHint {
     /// The control to outline, or a guide's current control.
     target: Option<TargetRect>,
     guide: Option<Guide>,
+    /// The run whose Details link shows, for an ending.
+    details: Option<u64>,
 }
 
 /// A guide's steps, each a control and its note, and the step the user is on.
@@ -90,14 +97,17 @@ impl Update {
     }
 }
 
-/// The overlay's windows. Only the head takes the mouse, so it can be dragged;
-/// the others are click-through. None of them ever activates.
+/// The overlay's windows. Only the head takes the mouse, so it can be dragged,
+/// and the Details link while an ending shows it; the others are click-through.
+/// None of them ever activates.
 struct Windows {
     pill: HWND,
     head: HWND,
     marker: HWND,
     /// A guide's badges, ring, arrow and note.
     annotations: HWND,
+    /// The Details link's clickable area, invisible over the pill's own text.
+    details: HWND,
     /// The frosted system backdrop behind the pill, where Windows has one.
     backdrop: Option<HWND>,
 }
@@ -130,6 +140,8 @@ struct State {
     /// of its work area.
     spots: HashMap<String, (i32, i32)>,
     drag: Option<Drag>,
+    /// What a click on the Details link does.
+    open_details: Option<DetailsOpener>,
 }
 
 thread_local! {
@@ -147,12 +159,22 @@ pub struct WindowsOverlay {
 impl WindowsOverlay {
     /// Starts the overlay hidden. Returns an error if its native window cannot be created.
     pub fn new() -> io::Result<Self> {
+        Self::opening_details(None)
+    }
+
+    /// Starts the overlay hidden, with `open` called when the user clicks an
+    /// ending's Details link.
+    pub fn with_details(open: impl Fn(u64) + Send + Sync + 'static) -> io::Result<Self> {
+        Self::opening_details(Some(Arc::new(open)))
+    }
+
+    fn opening_details(open: Option<DetailsOpener>) -> io::Result<Self> {
         let pending = Arc::new(Mutex::new(None));
         let worker_pending = Arc::clone(&pending);
         let (ready, result) = mpsc::sync_channel(0);
         let worker = thread::Builder::new()
             .name("howlpc-overlay".into())
-            .spawn(move || run(&ready, &worker_pending))?;
+            .spawn(move || run(&ready, &worker_pending, open))?;
         let window = result.recv().map_err(io::Error::other)??;
         Ok(Self {
             pending,
@@ -167,6 +189,7 @@ impl WindowsOverlay {
         hint: Hint<'_>,
         target: Option<TargetRect>,
         guide: Option<Guide>,
+        details: Option<u64>,
     ) {
         self.update(Update::Show(DisplayHint {
             kind: hint.kind,
@@ -174,6 +197,7 @@ impl WindowsOverlay {
             text: hint.text.chars().take(512).collect(),
             target,
             guide,
+            details,
         }));
     }
 
@@ -196,7 +220,13 @@ impl WindowsOverlay {
 
 impl Overlay for WindowsOverlay {
     fn show(&mut self, hint: Hint<'_>) {
-        self.show_hint(WolfState::for_hint(hint.kind, false), hint, None, None);
+        self.show_hint(
+            WolfState::for_hint(hint.kind, false),
+            hint,
+            None,
+            None,
+            None,
+        );
     }
 
     fn show_target(&mut self, hint: Hint<'_>, target: TargetRect) {
@@ -205,11 +235,22 @@ impl Overlay for WindowsOverlay {
             hint,
             Some(target),
             None,
+            None,
         );
     }
 
     fn show_wolf(&mut self, wolf: WolfState, hint: Hint<'_>, target: Option<TargetRect>) {
-        self.show_hint(wolf, hint, target, None);
+        self.show_hint(wolf, hint, target, None, None);
+    }
+
+    fn show_ending(
+        &mut self,
+        wolf: WolfState,
+        hint: Hint<'_>,
+        target: Option<TargetRect>,
+        details: Option<Details>,
+    ) {
+        self.show_hint(wolf, hint, target, None, details.map(|details| details.run));
     }
 
     fn show_guide(
@@ -227,7 +268,7 @@ impl Overlay for WindowsOverlay {
                 .collect(),
             current,
         };
-        self.show_hint(wolf, hint, target, Some(guide));
+        self.show_hint(wolf, hint, target, Some(guide), None);
     }
 
     fn hide(&mut self) {
@@ -245,7 +286,11 @@ impl Drop for WindowsOverlay {
     }
 }
 
-fn run(ready: &mpsc::SyncSender<io::Result<isize>>, pending: &Mutex<Option<Update>>) {
+fn run(
+    ready: &mpsc::SyncSender<io::Result<isize>>,
+    pending: &Mutex<Option<Update>>,
+    open: Option<DetailsOpener>,
+) {
     unsafe {
         if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
             .0
@@ -266,9 +311,14 @@ fn run(ready: &mpsc::SyncSender<io::Result<isize>>, pending: &Mutex<Option<Updat
             Some(windows.head),
             Some(windows.marker),
             Some(windows.annotations),
+            Some(windows.details),
             windows.backdrop,
         ];
-        STATE.with(|state| state.borrow_mut().windows = Some(windows));
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.windows = Some(windows);
+            state.open_details = open;
+        });
         if ready.send(Ok(hwnd.0 as isize)).is_err() {
             let _ = DestroyWindow(hwnd);
         } else {
@@ -486,6 +536,12 @@ impl State {
             }
         }
     }
+
+    /// What a click on the Details link opens: the run shown and the opener.
+    fn details_click(&mut self) -> Option<(u64, DetailsOpener)> {
+        let run = self.scene.as_ref()?.hint.details?;
+        Some((run, self.open_details.clone()?))
+    }
 }
 
 unsafe fn create_windows() -> windows::core::Result<Windows> {
@@ -502,6 +558,11 @@ unsafe fn create_windows() -> windows::core::Result<Windows> {
                         HBRUSH(GetStockObject(BLACK_BRUSH).0),
                     ),
                     (HEAD_CLASS, Some(head_proc as WindowProc), HBRUSH::default()),
+                    (
+                        DETAILS_CLASS,
+                        Some(details_proc as WindowProc),
+                        HBRUSH::default(),
+                    ),
                 ] {
                     let class = WNDCLASSW {
                         lpfnWndProc: proc,
@@ -545,19 +606,33 @@ unsafe fn create_windows() -> windows::core::Result<Windows> {
                     return Err(error);
                 }
             };
+            // The one part besides the head that takes the mouse, over the Details
+            // link only; its pixels are nearly clear, so the pill shows through.
+            let details = match create(
+                DETAILS_CLASS,
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            ) {
+                Ok(details) => details,
+                Err(error) => {
+                    let _ = DestroyWindow(marker);
+                    let _ = DestroyWindow(annotations);
+                    return Err(error);
+                }
+            };
             match create(
                 HEAD_CLASS,
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             ) {
-                Ok(head) => Ok((marker, annotations, head)),
+                Ok(head) => Ok((marker, annotations, details, head)),
                 Err(error) => {
                     let _ = DestroyWindow(marker);
                     let _ = DestroyWindow(annotations);
+                    let _ = DestroyWindow(details);
                     Err(error)
                 }
             }
         })();
-        let (marker, annotations, head) = match parts {
+        let (marker, annotations, details, head) = match parts {
             Ok(parts) => parts,
             Err(error) => {
                 let _ = DestroyWindow(pill);
@@ -577,6 +652,7 @@ unsafe fn create_windows() -> windows::core::Result<Windows> {
             head,
             marker,
             annotations,
+            details,
             backdrop,
         })
     }
@@ -612,6 +688,7 @@ unsafe fn hide(windows: &Windows) {
         Some(windows.head),
         Some(windows.marker),
         Some(windows.annotations),
+        Some(windows.details),
         windows.backdrop,
     ]
     .into_iter()
@@ -706,21 +783,53 @@ unsafe fn prepare(
         }
         let metrics = Metrics::at_dpi(dpi);
         let label = LabelDc::new(&metrics)?;
-        let lines = fit_lines(&hint.text, metrics.max_text_width(), |text| {
-            label.width(text)
-        });
-        let widest = lines
-            .iter()
-            .map(|line| label.width(line))
-            .max()
+        let fit = |width: i32| {
+            let lines = fit_lines(&hint.text, width, |text| label.width(text));
+            let widest = lines
+                .iter()
+                .map(|line| label.width(line))
+                .max()
+                .unwrap_or(0);
+            (lines, widest)
+        };
+        let details_width = hint.details.map(|_| label.width(DETAILS_TEXT)).unwrap_or(0);
+        let details_room = hint
+            .details
+            .map(|_| metrics.details_room(details_width))
             .unwrap_or(0);
-        let pill = metrics.pill_size(widest, lines.len());
+        let (mut lines, widest) = match hint.details {
+            Some(_) => fit(metrics.max_text_width_with_details(details_width)),
+            None => fit(metrics.max_text_width()),
+        };
+        let mut details = hint.details;
+        let mut pill = match details {
+            Some(_) => metrics.ending_pill_size(widest + details_room, lines.len()),
+            None => metrics.pill_size(widest, lines.len()),
+        };
         let spot = spot(work, &monitor_name);
-        let placed = if dragging {
-            companion_at(work, spot, pill, &metrics)
-        } else {
-            companion(work, hint.target, spot, pill, &metrics)
-        }?;
+        let place = |pill| {
+            if dragging {
+                companion_at(work, spot, pill, &metrics)
+            } else {
+                companion(work, hint.target, spot, pill, &metrics)
+            }
+        };
+        if details.is_some() {
+            // The Details link takes clicks, so the pill never grows onto the
+            // target for it: when the ending pill would cover it, the plain pill
+            // shows the hint without the link.
+            let (plain_lines, plain_widest) = fit(metrics.max_text_width());
+            let plain = metrics.pill_size(plain_widest, plain_lines.len());
+            let (chosen, shows) = ending_pill(plain, pill, hint.target, place);
+            if !shows {
+                details = None;
+                lines = plain_lines;
+            }
+            pill = chosen;
+        }
+        let placed = place(pill)?;
+        let mut hint = hint;
+        hint.details = details;
         Some(Scene {
             hint,
             desktop,
@@ -736,7 +845,7 @@ unsafe fn prepare(
     }
 }
 
-/// Draws the pill, its frosted backdrop and the wolf head.
+/// Draws the pill, its frosted backdrop, the Details link and the wolf head.
 unsafe fn present_companion(windows: &Windows, scene: &Scene) -> Option<()> {
     unsafe {
         let Scene {
@@ -752,9 +861,21 @@ unsafe fn present_companion(windows: &Windows, scene: &Scene) -> Option<()> {
             PLAIN_SURFACE
         };
         let mut canvas = paint_pill(companion, metrics, dot_color(hint.kind, hint.wolf), surface);
-        let boxes = text_boxes(companion, metrics, scene.lines.len());
+        let details_width = hint.details.map(|_| label.width(DETAILS_TEXT)).unwrap_or(0);
+        let details_room = hint
+            .details
+            .map(|_| metrics.details_room(details_width))
+            .unwrap_or(0);
+        let boxes = text_boxes_ending(companion, metrics, scene.lines.len(), details_room);
         let coverage = label.coverage(canvas.width, canvas.height, &scene.lines, &boxes)?;
         canvas.tint(&coverage, INK);
+        let details = hint
+            .details
+            .map(|_| details_box(companion, metrics, details_width));
+        if let Some(at) = &details {
+            paint_details(&mut canvas, at);
+            paint_details_text(&mut canvas, &label, at)?;
+        }
         if let Some(backdrop) = windows.backdrop {
             let inset = companion.pill.grown(-1);
             let radius = 2 * (inset.height() / 2).min(metrics.max_corner_radius);
@@ -772,6 +893,24 @@ unsafe fn present_companion(windows: &Windows, scene: &Scene) -> Option<()> {
             );
         }
         label.push(windows.pill, &canvas, companion.shadow)?;
+        match details {
+            Some(at) => {
+                let screen = TargetRect {
+                    left: companion.shadow.left + at.link.left,
+                    top: companion.shadow.top + at.link.top,
+                    right: companion.shadow.left + at.link.right,
+                    bottom: companion.shadow.top + at.link.bottom,
+                };
+                label.push(
+                    windows.details,
+                    &hit_area(at.link.width(), at.link.height()),
+                    screen,
+                )?;
+            }
+            None => {
+                let _ = ShowWindow(windows.details, SW_HIDE);
+            }
+        }
         match companion.wolf {
             Some(at) => {
                 let wolf = Canvas {
@@ -1153,6 +1292,46 @@ unsafe extern "system" fn head_proc(
     }
 }
 
+/// Draws the Details link's word in the link colour, underlined under its ink.
+unsafe fn paint_details_text(canvas: &mut Canvas, label: &LabelDc, at: &DetailsBox) -> Option<()> {
+    let word = [DETAILS_TEXT.to_owned()];
+    let coverage = unsafe { label.coverage(canvas.width, canvas.height, &word, &[at.text]) }?;
+    canvas.tint(&coverage, LINK_ACCENT);
+    let width = canvas.width as usize;
+    let ink = (at.text.top..at.text.bottom).rev().find(|&y| {
+        (at.text.left..at.text.right).any(|x| coverage[y as usize * width + x as usize] > 0)
+    })?;
+    paint_underline(canvas, at.text, (ink + 2).min(at.text.bottom - 1));
+    Some(())
+}
+
+/// The Details link: takes the mouse only over its own small area, and never
+/// activates, so a click opens the run without moving the user's focus.
+unsafe extern "system" fn details_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_SETCURSOR => {
+                SetCursor(LoadCursorW(None, IDC_HAND).ok());
+                LRESULT(1)
+            }
+            WM_LBUTTONUP => {
+                let clicked = with_state(State::details_click);
+                if let Some((run, open)) = clicked {
+                    open(run);
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,6 +1345,7 @@ mod tests {
                 text: String::new(),
                 target: None,
                 guide: None,
+                details: None,
             })
         };
         assert_eq!(update(HintKind::Result).expiry_ms(), Some(3500));
@@ -1244,6 +1424,7 @@ mod tests {
                 text: "Confirm in the dialog".into(),
                 target: Some(target),
                 guide: None,
+                details: None,
             },
             desktop: work,
             screens: vec![work],
@@ -1335,6 +1516,7 @@ mod tests {
             text: "Confirm in the dialog".into(),
             target: Some(target),
             guide: None,
+            details: None,
         };
         state.update(Update::Show(hint), false);
         assert!(state.drag.is_none());
@@ -1421,5 +1603,309 @@ mod tests {
         }
         assert_eq!(unsafe { GetForegroundWindow() }, front, "focus stayed put");
         overlay.hide();
+    }
+
+    fn class_of(hwnd: HWND) -> String {
+        let mut name = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut name) };
+        String::from_utf16_lossy(&name[..len.max(0) as usize])
+    }
+
+    fn is_ours(hwnd: HWND) -> bool {
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
+        process == std::process::id()
+    }
+
+    /// The first visible window of `class` made by this process.
+    fn find_ours(class: PCWSTR) -> Option<HWND> {
+        let mut after = None;
+        while let Ok(hwnd) = unsafe { FindWindowExW(None, after, class, None) } {
+            if is_ours(hwnd) && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                return Some(hwnd);
+            }
+            after = Some(hwnd);
+        }
+        None
+    }
+
+    /// The Details link is the pill's only clickable part, it never activates, and a
+    /// click opens its run, leaving the foreground window alone.
+    #[test]
+    #[ignore = "needs an interactive Windows desktop"]
+    fn the_pill_stays_click_through_except_details() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let front = unsafe { GetForegroundWindow() };
+        let clicked = Arc::new(AtomicU64::new(0));
+        let seen = clicked.clone();
+        let mut overlay = WindowsOverlay::with_details(move |run| {
+            seen.store(run, Ordering::SeqCst);
+        })
+        .unwrap();
+        let hint = Hint {
+            kind: HintKind::Progress,
+            text: "Working",
+        };
+        overlay.show_wolf(WolfState::Working, hint, None);
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            find_ours(DETAILS_CLASS).is_none(),
+            "no Details link while the task runs"
+        );
+        let hint = Hint {
+            kind: HintKind::Result,
+            text: "Done: saved.",
+        };
+        overlay.show_ending(WolfState::Done, hint, None, Some(Details { run: 9 }));
+        thread::sleep(Duration::from_millis(500));
+        let details = find_ours(DETAILS_CLASS).expect("the Details link is up");
+        let pill = find_ours(CLASS).expect("the pill is up");
+        let mut area = RECT::default();
+        unsafe { GetWindowRect(pill, &mut area) }.unwrap();
+        let over_text = POINT {
+            x: area.left + 20,
+            y: (area.top + area.bottom) / 2,
+        };
+        let hit = unsafe { WindowFromPoint(over_text) };
+        assert!(
+            !is_ours(hit),
+            "the pill stays click-through: ({}, {}) hit {}",
+            over_text.x,
+            over_text.y,
+            class_of(hit)
+        );
+        let mut link = RECT::default();
+        unsafe { GetWindowRect(details, &mut link) }.unwrap();
+        let over_link = POINT {
+            x: (link.left + link.right) / 2,
+            y: (link.top + link.bottom) / 2,
+        };
+        assert_eq!(
+            unsafe { WindowFromPoint(over_link) },
+            details,
+            "the Details link takes the mouse"
+        );
+        assert_eq!(
+            unsafe { GetForegroundWindow() },
+            front,
+            "showing the link left the focus alone"
+        );
+        let activate = unsafe {
+            SendMessageW(
+                details,
+                WM_MOUSEACTIVATE,
+                Some(WPARAM(front.0 as usize)),
+                Some(LPARAM(WM_LBUTTONDOWN as isize)),
+            )
+        };
+        assert_eq!(activate, LRESULT(MA_NOACTIVATE as isize), "never activates");
+        unsafe {
+            SendMessageW(details, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(LPARAM(0)));
+            SendMessageW(details, WM_LBUTTONUP, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(clicked.load(Ordering::SeqCst), 9, "the click opens its run");
+        assert_eq!(
+            unsafe { GetForegroundWindow() },
+            front,
+            "and the focus stayed put"
+        );
+        overlay.hide();
+    }
+
+    /// The pill's new states at 100, 125 and 150%, as PNGs for a reviewer.
+    #[test]
+    fn the_pill_renders_every_new_state_to_png() {
+        let long: String = "Saved the notes as notes-december.txt in Documents, then closed \
+             the editor and the two dialogs it had left open. Nothing else was changed, and \
+             the file keeps its name. "
+            .repeat(3)
+            .chars()
+            .take(300)
+            .collect();
+        let question =
+            "Should I use Save a copy and pick PDF instead? Type your answer to continue.";
+        let states = [
+            (
+                "first-esc",
+                HintKind::Progress,
+                WolfState::Working,
+                "Press Esc again to stop".to_owned(),
+                None,
+            ),
+            (
+                "done",
+                HintKind::Result,
+                WolfState::Done,
+                format!("Done: {long}"),
+                Some(7),
+            ),
+            (
+                "stopped",
+                HintKind::Result,
+                WolfState::Stopped,
+                "Stopped. 2 steps done.".to_owned(),
+                Some(7),
+            ),
+            (
+                "needs-you",
+                HintKind::ConfirmationRequired,
+                WolfState::Idle,
+                question.to_owned(),
+                Some(7),
+            ),
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/overlay-renders");
+        for dpi in [96, 120, 144] {
+            for (name, kind, wolf, text, details) in &states {
+                let (canvas, lines, at) = render_pill(dpi, *kind, *wolf, text, *details);
+                assert!(lines <= 2, "{name} at {dpi}: {lines} lines");
+                if *name == "done" {
+                    assert_eq!(lines, 2, "the long reply wraps");
+                }
+                let colors: std::collections::HashSet<u32> =
+                    canvas.pixels.iter().copied().collect();
+                assert!(
+                    colors.len() > 8,
+                    "{name} at {dpi} drew {} colours",
+                    colors.len()
+                );
+                if let Some(at) = at {
+                    let orange = |x: i32, y: i32| {
+                        let pixel = canvas.pixel(x, y);
+                        ((pixel >> 16) & 0xff) > ((pixel >> 8) & 0xff) + 30
+                    };
+                    let word = (at.text.top..at.text.bottom)
+                        .flat_map(|y| (at.text.left..at.text.right).map(move |x| (x, y)))
+                        .filter(|&(x, y)| orange(x, y))
+                        .count();
+                    assert!(
+                        word > 10,
+                        "{name} at {dpi}: the Details word is drawn ({word} pixels)"
+                    );
+                    assert!(
+                        (at.text.top..at.text.bottom)
+                            .any(|y| (at.text.left..at.text.right).all(|x| orange(x, y))),
+                        "{name} at {dpi}: the word is underlined"
+                    );
+                }
+                save_png(&dir, &format!("{name}-{dpi}"), &canvas);
+            }
+        }
+    }
+
+    /// The Details word and its underline use the preview's link accent, not the
+    /// signal orange the pill's wolf uses.
+    #[test]
+    fn the_details_word_uses_the_link_accent() {
+        for dpi in [96, 120, 144] {
+            let (canvas, _, at) = render_pill(
+                dpi,
+                HintKind::Result,
+                WolfState::Done,
+                "Done: saved.",
+                Some(7),
+            );
+            let at = at.expect("an ending with Details");
+            let pixels = (at.text.top..at.text.bottom)
+                .flat_map(|y| (at.text.left..at.text.right).map(move |x| (x, y)))
+                .map(|(x, y)| canvas.pixel(x, y))
+                .collect::<Vec<u32>>();
+            let nearest = pixels
+                .iter()
+                .min_by_key(|&&pixel| {
+                    let distance = |color: u32| {
+                        (0..3)
+                            .map(|i| {
+                                let shift = 8 * i;
+                                i64::from((pixel >> shift) & 0xff)
+                                    - i64::from((color >> shift) & 0xff)
+                            })
+                            .map(i64::abs)
+                            .sum::<i64>()
+                    };
+                    distance(LINK_ACCENT)
+                })
+                .copied()
+                .unwrap_or(0);
+            assert!(
+                pixels.iter().any(|&pixel| pixel & 0xffffff == LINK_ACCENT),
+                "{dpi} DPI: no pixel is the link accent {LINK_ACCENT:06x}, nearest {nearest:06x}"
+            );
+        }
+    }
+
+    /// The pill as the overlay draws it at `dpi`, how many lines its text took, and
+    /// where its Details link went.
+    fn render_pill(
+        dpi: u32,
+        kind: HintKind,
+        wolf: WolfState,
+        text: &str,
+        details: Option<u64>,
+    ) -> (Canvas, usize, Option<DetailsBox>) {
+        let metrics = Metrics::at_dpi(dpi);
+        let label = unsafe { LabelDc::new(&metrics) }.unwrap();
+        let details_width = details.map(|_| label.width(DETAILS_TEXT)).unwrap_or(0);
+        let details_room = details
+            .map(|_| metrics.details_room(details_width))
+            .unwrap_or(0);
+        let text_width = match details {
+            Some(_) => metrics.max_text_width_with_details(details_width),
+            None => metrics.max_text_width(),
+        };
+        let lines = fit_lines(text, text_width, |text| label.width(text));
+        let widest = lines
+            .iter()
+            .map(|line| label.width(line))
+            .max()
+            .unwrap_or(0);
+        let pill = match details {
+            Some(_) => metrics.ending_pill_size(widest + details_room, lines.len()),
+            None => metrics.pill_size(widest, lines.len()),
+        };
+        let work = TargetRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let companion = companion(work, None, None, pill, &metrics).unwrap();
+        let mut canvas = paint_pill(&companion, &metrics, dot_color(kind, wolf), GLASS_SURFACE);
+        let boxes = text_boxes_ending(&companion, &metrics, lines.len(), details_room);
+        let coverage =
+            unsafe { label.coverage(canvas.width, canvas.height, &lines, &boxes) }.unwrap();
+        canvas.tint(&coverage, INK);
+        let at = details.map(|_| details_box(&companion, &metrics, details_width));
+        if let Some(at) = &at {
+            paint_details(&mut canvas, at);
+            unsafe { paint_details_text(&mut canvas, &label, at) }.unwrap();
+        }
+        (canvas, lines.len(), at)
+    }
+
+    /// Writes the pill over white as `dir/name.png`.
+    fn save_png(dir: &std::path::Path, name: &str, canvas: &Canvas) {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = std::fs::File::create(dir.join(format!("{name}.png"))).unwrap();
+        let mut encoder = png::Encoder::new(
+            std::io::BufWriter::new(file),
+            canvas.width as u32,
+            canvas.height as u32,
+        );
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        let mut rgba = Vec::with_capacity(canvas.pixels.len() * 4);
+        for &pixel in &canvas.pixels {
+            let alpha = pixel >> 24;
+            let over_white = |channel: u32| (channel + 255 - alpha).min(255) as u8;
+            rgba.extend_from_slice(&[
+                over_white((pixel >> 16) & 0xff),
+                over_white((pixel >> 8) & 0xff),
+                over_white(pixel & 0xff),
+                255,
+            ]);
+        }
+        writer.write_image_data(&rgba).unwrap();
     }
 }

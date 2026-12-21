@@ -3,7 +3,7 @@ use std::time::Duration;
 use super::{
     annotation::{Annotations, Badge, Stage},
     contract::TargetRect,
-    label::{INK, Metrics, SLATE, SURFACE},
+    label::{INK, LINK_ACCENT, Metrics, SLATE, SURFACE},
     layout::{Companion, Marker},
 };
 
@@ -409,6 +409,80 @@ pub(super) fn text_boxes(
         .collect()
 }
 
+/// [`text_boxes`] with the Details link's room kept free on the right.
+pub(super) fn text_boxes_ending(
+    companion: &Companion,
+    metrics: &Metrics,
+    lines: usize,
+    details_room: i32,
+) -> Vec<TargetRect> {
+    text_boxes(companion, metrics, lines)
+        .into_iter()
+        .map(|line| TargetRect {
+            right: line.right - details_room,
+            ..line
+        })
+        .collect()
+}
+
+/// The Details link's word.
+pub(super) const DETAILS_TEXT: &str = "Details";
+
+/// The Details link's place in the pill window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DetailsBox {
+    /// The separator, the word and the space around them: the clickable area.
+    pub link: TargetRect,
+    /// Where the word itself goes.
+    pub text: TargetRect,
+}
+
+/// Where the Details link sits at the end of the pill: a hairline after the text,
+/// then the word, before the pill's padding, centred down its height.
+pub(super) fn details_box(companion: &Companion, metrics: &Metrics, text_width: i32) -> DetailsBox {
+    let pill = local(companion.pill, companion.shadow);
+    let right = pill.right - metrics.padding;
+    let text_left = right - text_width.max(0);
+    let separator = text_left - metrics.details_padding - metrics.details_separator;
+    let top = pill.top + (pill.height() - metrics.line_height) / 2;
+    DetailsBox {
+        link: TargetRect {
+            left: separator,
+            top: pill.top + metrics.vertical_padding,
+            right,
+            bottom: pill.bottom - metrics.vertical_padding,
+        },
+        text: TargetRect {
+            left: text_left,
+            top,
+            right,
+            bottom: top + metrics.line_height,
+        },
+    }
+}
+
+/// Draws the hairline between the pill's text and its Details link.
+pub(super) fn paint_details(canvas: &mut Canvas, at: &DetailsBox) {
+    for y in at.link.top..at.link.bottom {
+        canvas.blend(at.link.left, y, INK, 0.16);
+    }
+}
+
+/// Draws the underline of the Details word at `y`.
+pub(super) fn paint_underline(canvas: &mut Canvas, at: TargetRect, y: i32) {
+    for x in at.left..at.right {
+        canvas.blend(x, y, LINK_ACCENT, 0.9);
+    }
+}
+
+/// An invisible hit area: every pixel at the lowest alpha, so a layered window
+/// takes the mouse over all of it while nothing shows.
+pub(super) fn hit_area(width: i32, height: i32) -> Canvas {
+    let mut canvas = Canvas::new(width, height);
+    canvas.pixels.fill(0x0100_0000);
+    canvas
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -599,6 +673,62 @@ mod tests {
         let marked = marker(TARGET, DESKTOP, &[DESKTOP], false, &metrics).unwrap();
         let faded = paint_marker(&marked, &metrics, ACCENT, 0.0, None);
         assert!(faded.pixels.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn details_room_keeps_the_word_inside_the_ending_pill() {
+        for dpi in [96, 120, 144] {
+            let metrics = Metrics::at_dpi(dpi);
+            let word = 42;
+            let room = metrics.details_room(word);
+            let size = metrics.ending_pill_size(metrics.max_text_width_with_details(word), 2);
+            let placed = companion(DESKTOP, None, None, size, &metrics).unwrap();
+            let at = details_box(&placed, &metrics, word);
+            let pill = local(placed.pill, placed.shadow);
+            assert_eq!(at.link.right, pill.right - metrics.padding, "{dpi} DPI");
+            assert_eq!(at.text.width(), word, "{dpi} DPI");
+            assert_eq!(
+                at.link.left,
+                at.text.left - metrics.details_padding - metrics.details_separator,
+                "{dpi} DPI"
+            );
+            assert_eq!(
+                (at.link.top, at.link.bottom),
+                (
+                    pill.top + metrics.vertical_padding,
+                    pill.bottom - metrics.vertical_padding
+                ),
+                "{dpi} DPI"
+            );
+            assert!(
+                ((at.text.top + metrics.line_height / 2) - (pill.top + pill.bottom) / 2).abs() <= 1,
+                "{dpi} DPI: the word is centred"
+            );
+            assert_eq!(
+                pill.right - metrics.padding - room,
+                at.link.left - metrics.details_gap,
+                "{dpi} DPI: the text stops a gap before the separator"
+            );
+        }
+    }
+
+    #[test]
+    fn the_details_separator_is_a_hairline_before_the_word() {
+        let metrics = Metrics::at_dpi(96);
+        let size = metrics.ending_pill_size(metrics.max_text_width_with_details(42), 1);
+        let placed = companion(DESKTOP, None, None, size, &metrics).unwrap();
+        let at = details_box(&placed, &metrics, 42);
+        let mut canvas = Canvas::new(placed.shadow.width(), placed.shadow.height());
+        paint_details(&mut canvas, &at);
+        let y = (at.link.top + at.link.bottom) / 2;
+        let line = canvas.pixel(at.link.left, y);
+        assert!(line >> 24 > 0, "the separator is drawn");
+        assert_eq!(canvas.pixel(at.link.left + 1, y), 0, "one pixel wide");
+        assert_eq!(
+            canvas.pixel(at.link.left, at.link.top - 1),
+            0,
+            "inside the pill"
+        );
     }
 
     #[test]

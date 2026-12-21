@@ -76,6 +76,12 @@ pub struct GuideStep<'a> {
     pub note: &'a str,
 }
 
+/// What the pill's Details link opens: the run it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Details {
+    pub run: u64,
+}
+
 pub trait Overlay {
     fn show(&mut self, hint: Hint<'_>);
 
@@ -89,6 +95,18 @@ pub trait Overlay {
             Some(target) => self.show_target(hint, target),
             None => self.show(hint),
         }
+    }
+
+    /// Shows an ending's hint with a Details link for `details`, which opens that
+    /// run when the user clicks it. Only an ending shows one.
+    fn show_ending(
+        &mut self,
+        wolf: WolfState,
+        hint: Hint<'_>,
+        target: Option<TargetRect>,
+        _details: Option<Details>,
+    ) {
+        self.show_wolf(wolf, hint, target);
     }
 
     /// Shows the hint with a guide's annotated `steps`, the user on step `current`.
@@ -166,6 +184,26 @@ mod tests {
                 (HintKind::Result, "Failed".into(), Some(target)),
             ]
         );
+    }
+
+    #[test]
+    fn an_overlay_without_endings_falls_back_to_the_wolf_hint() {
+        #[derive(Default)]
+        struct Recorder(Vec<(WolfState, String)>);
+        impl Overlay for Recorder {
+            fn show(&mut self, _hint: Hint<'_>) {}
+            fn show_wolf(&mut self, wolf: WolfState, hint: Hint<'_>, _target: Option<TargetRect>) {
+                self.0.push((wolf, hint.text.into()));
+            }
+            fn hide(&mut self) {}
+        }
+        let mut overlay = Recorder::default();
+        let hint = Hint {
+            kind: HintKind::Result,
+            text: "Done",
+        };
+        overlay.show_ending(WolfState::Done, hint, None, Some(Details { run: 3 }));
+        assert_eq!(overlay.0, [(WolfState::Done, "Done".into())]);
     }
 
     #[test]

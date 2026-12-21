@@ -143,6 +143,9 @@ pub(super) enum UpdateKind {
 pub(super) struct Finished {
     pub outcome: Option<StepOutcome>,
     pub detail: String,
+    /// The ending line for the pill in full, where `detail` is cut short, already
+    /// masked as the activity log masks typed text.
+    pub pill: Option<String>,
     pub clarification: Option<PendingClarification>,
     pub confirmation: Option<ConfirmationDetail>,
     pub bounds: Option<Bounds>,
@@ -169,6 +172,7 @@ impl Finished {
         Self {
             outcome: None,
             detail: detail.into(),
+            pill: None,
             clarification: None,
             confirmation: None,
             bounds: None,
@@ -188,6 +192,7 @@ impl Finished {
             executed_any: result.executed_any,
             outcome: Some(result.outcome),
             detail: result.message,
+            pill: None,
             clarification: result.clarification,
             confirmation: result.confirmation,
             bounds: result.bounds,
@@ -206,6 +211,12 @@ impl Finished {
             question,
             ..Self::from_step(target, result)
         }
+    }
+
+    /// Show `pill` in full on the pill instead of the cut-short detail.
+    fn with_pill(mut self, pill: Option<String>) -> Self {
+        self.pill = pill.or(self.pill);
+        self
     }
 
     /// Say `speech` aloud instead of the outcome's own sentence. A reply that says
@@ -708,7 +719,9 @@ fn work(
             if let Some(note) = tasks.take_note() {
                 controls.log.record(Entry::note(&note));
             }
-            Finished::from_task(target, result, question).with_speech(tasks.take_reply())
+            Finished::from_task(target, result, question)
+                .with_speech(tasks.take_reply())
+                .with_pill(tasks.take_pill())
         };
         let finished = match request.job {
             Job::Background(typed) => {
@@ -1077,6 +1090,57 @@ mod tests {
             released_at,
             Some((-598, 385)),
             "back where the drag started"
+        );
+    }
+
+    /// The drag owns the tray's native state - the hooks' watch, the controls and the
+    /// class its window is - so a tray-window test must wait for it, not run inside it.
+    /// Nothing here waits: the contender's answer comes from a try.
+    #[test]
+    fn no_tray_window_test_can_take_the_native_state_while_the_drag_runs() {
+        let (ended, released_at) = drag_through_the_tray(|_, now| {
+            if now == (-400, 385) {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let answer = match crate::windows::try_native_state() {
+                        Ok(guard) => {
+                            drop(guard);
+                            "took it"
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => "waited",
+                        Err(std::sync::TryLockError::Poisoned(_)) => "a poisoned lock",
+                    };
+                    let _ = sender.send(answer);
+                });
+                assert_eq!(
+                    receiver.recv().expect("the contender answers"),
+                    "waited",
+                    "the drag owns the tray's native state until it ends"
+                );
+            }
+            Vec::new()
+        });
+        // The ordinary drag, with nothing interrupted, still completes.
+        assert_eq!(ended, Ok(()));
+        assert_eq!(released_at, Some((-400, 385)));
+    }
+
+    /// The real guard a tray-window test holds excludes the drag probe's lock, so the
+    /// drag can never have its watch replaced under it.
+    #[test]
+    fn the_actual_app_guard_excludes_the_drag_probe() {
+        let _guard = crate::windows::app_guard();
+        let available = std::thread::spawn(|| {
+            matches!(
+                hook_probe::SERIAL.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        })
+        .join()
+        .expect("the contender thread ends");
+        assert!(
+            available,
+            "the actual tray guard left the drag's lock available"
         );
     }
 

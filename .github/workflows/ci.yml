@@ -19,6 +19,13 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The pill's ending and Esc-again states at 100, 125 and 150%, for a reviewer.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: overlay-pill-renders
+          path: target/overlay-renders/*.png
+          if-no-files-found: warn
 
   check-linux:
     runs-on: ubuntu-latest
@@ -83,6 +90,14 @@ jobs:
         with:
           name: models-picker-renders
           path: target/models-picker-renders/*.png
+          if-no-files-found: warn
+      # The app window's own pixels, for a reviewer: Home idle and Models at
+      # 100, 125 and 150%.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-window-renders
+          path: target/app-window-renders/*.png
           if-no-files-found: warn
       - name: Check guide annotations stay click-through and leave focus put
         run: cargo test --locked --lib "overlay::windows::" -- --ignored --test-threads=1 --nocapture

@@ -2258,4 +2258,49 @@ mod tests {
         assert!(log.contains("result: done | approval: approved by you"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+
+    /// The wait for an approval is over once its step was approved and ran: the
+    /// request is Done, not still waiting for the person.
+    #[test]
+    fn an_approved_and_completed_step_belongs_in_done() {
+        use crate::log_view::{Ending, Filter, visible};
+        let (controls, path) = controls("approval-ending");
+        let (result, acted) = run(&controls, "click delete draft", None, &|| false);
+        assert_eq!(
+            result.outcome,
+            StepOutcome::NeedsConfirmation(Impact::Delete)
+        );
+        assert!(acted.is_empty());
+        let detail = result.confirmation.expect("asks before deleting");
+        controls.log.record(crate::activity_log::Entry::answer(
+            &detail,
+            crate::activity_log::Answer::Approved,
+            30,
+        ));
+        let (approved, acted) = run(&controls, "", Some(&detail), &|| false);
+        assert_eq!(
+            approved.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+        assert_eq!(acted, vec![Operation::Invoke]);
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let rows = crate::log_view::requests(&log);
+        let under = |ending| {
+            visible(
+                &rows,
+                &Filter {
+                    ending: Some(ending),
+                    query: String::new(),
+                },
+            )
+        };
+        assert_eq!(rows.len(), 1, "one request: {log}");
+        assert_eq!(rows[0].ending(), Ending::Done, "the run completed: {log}");
+        assert_eq!(under(Ending::Done), [0], "Done holds it: {log}");
+        assert!(
+            under(Ending::NeedsYou).is_empty(),
+            "nothing still waits for the person: {log}"
+        );
+    }
 }
