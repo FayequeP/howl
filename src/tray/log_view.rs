@@ -72,12 +72,23 @@ impl Request {
     }
 
     /// How the request ended: the worst of its lines, so a note written after a
-    /// stopped or failed run never turns it into a done one.
+    /// stopped or failed run never turns it into a done one - but a wait that a
+    /// later line shows the outcome of no longer counts, since the person
+    /// answered it and its step ran.
     pub fn ending(&self) -> Ending {
         self.lines
             .iter()
-            .map(ending_of)
+            .enumerate()
+            .filter(|(index, _)| !self.settled(*index))
+            .map(|(_, line)| ending_of(line))
             .fold(Ending::Done, Ending::worst)
+    }
+
+    /// Whether the line at `index` is a wait a later line of this request shows
+    /// the outcome of.
+    fn settled(&self, index: usize) -> bool {
+        ending_of(&self.lines[index]) == Ending::NeedsYou
+            && self.lines[index + 1..].iter().any(executed)
     }
 
     /// The request's first time, as the file wrote it: `19:09:12 UTC`.
@@ -95,6 +106,17 @@ impl Request {
     pub fn inspector(&self) -> Vec<String> {
         self.lines.iter().map(|line| line.text.clone()).collect()
     }
+}
+
+/// Whether a line shows a step's own outcome: an execution's result. A wait is
+/// not one, nor is the approval that lets a step run (approving is not running),
+/// nor a note that belongs to no step.
+fn executed(line: &Line) -> bool {
+    let step = line
+        .instruction
+        .as_deref()
+        .is_some_and(|instruction| instruction != "-");
+    step && ending_of(line) != Ending::NeedsYou && line.result != "will run"
 }
 
 /// How one line ended a request.
@@ -1156,6 +1178,86 @@ mod tests {
             masked("2026-12-19T19:09:13Z", "-", "stopped by you", "-"),
         );
         assert_eq!(requests(&text).remove(0).ending(), Ending::Stopped);
+    }
+
+    #[test]
+    fn a_wait_counts_until_the_step_it_asked_about_runs() {
+        let request = |lines: &[(&str, &str, &str)]| {
+            let text: String = lines
+                .iter()
+                .map(|(instruction, result, approval)| {
+                    masked("2026-12-19T19:09:12Z", instruction, result, approval) + "\n"
+                })
+                .collect();
+            requests(&text).remove(0)
+        };
+        let ask = (
+            "click delete draft",
+            "waiting for your approval",
+            "asked first (Delete)",
+        );
+        let note = ("-", "Live off", "-");
+        // A line: its instruction, result and approval.
+        type LogLine<'a> = (&'a str, &'a str, &'a str);
+        let cases: &[(&str, &[LogLine], Ending)] = &[
+            ("an unanswered wait", &[ask], Ending::NeedsYou),
+            (
+                "approval alone is not execution",
+                &[ask, ("click delete draft", "will run", "approved by you")],
+                Ending::NeedsYou,
+            ),
+            (
+                "approved and done",
+                &[
+                    ask,
+                    ("click delete draft", "will run", "approved by you"),
+                    ("click delete draft", "done", "approved by you"),
+                ],
+                Ending::Done,
+            ),
+            (
+                "a declined wait",
+                &[
+                    ask,
+                    (
+                        "click delete draft",
+                        "canceled, nothing was run",
+                        "declined by you",
+                    ),
+                ],
+                Ending::Stopped,
+            ),
+            ("a note after a wait", &[ask, note], Ending::NeedsYou),
+            (
+                "a failure after a wait",
+                &[
+                    ask,
+                    ("click delete draft", "could not act", "approved by you"),
+                ],
+                Ending::Failed,
+            ),
+            (
+                "a stop after a wait",
+                &[ask, ("-", "stopped by you", "-")],
+                Ending::Stopped,
+            ),
+            (
+                "a failure survives a note",
+                &[("click Save", "could not act", "not needed"), note],
+                Ending::Failed,
+            ),
+            (
+                "a stop survives a done step",
+                &[
+                    ("click Save", "done", "not needed"),
+                    ("-", "stopped by you", "-"),
+                ],
+                Ending::Stopped,
+            ),
+        ];
+        for (name, lines, ending) in cases {
+            assert_eq!(request(lines).ending(), *ending, "{name}");
+        }
     }
 
     #[test]
