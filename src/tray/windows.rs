@@ -6879,7 +6879,8 @@ $form.Height = 320
         panel.refresh();
         let stop = panel.stop_button();
         assert!(!stop.is_invalid(), "Stop shows while the run runs");
-        // The click alone runs nothing: the loop drains it.
+        // The click alone runs nothing: it posts the tray's stop message, which
+        // the loop answers in one place, whatever posted it.
         unsafe {
             SendMessageW(
                 stop,
@@ -6888,7 +6889,12 @@ $form.Height = 320
                 None,
             )
         };
-        app.after_message();
+        let mut msg = MSG::default();
+        let posted =
+            unsafe { PeekMessageW(&mut msg, Some(app.command), STOP_EVENT, STOP_EVENT, PM_REMOVE) }
+                .as_bool();
+        assert!(posted, "the Stop posts the tray's stop message");
+        unsafe { DispatchMessageW(&msg) };
         let user_stop = app.controls.stop_check(id).stopped_by_user();
         settle(&mut app, "the request ends", |app| {
             !app.voice_status.is_active()
