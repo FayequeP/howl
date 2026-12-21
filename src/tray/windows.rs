@@ -16,6 +16,7 @@ use crate::{
     planner,
     push_to_talk::{DoubleTap, Event, Press, Status},
     reply_speech::{self, ReplyVoice, SpeakSetting, SpeakingWindow},
+    run_view::{End, Ending, Runs},
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, PauseHold, StopCheck, TaskControls,
         native::{self as safety, SafetyControls},
@@ -66,7 +67,7 @@ use std::{
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use windows::{
     Win32::{
@@ -115,6 +116,9 @@ const WORKER_EVENT: u32 = WM_APP + 6;
 const STOP_EVENT: u32 = WM_APP + 7;
 /// The first Esc of a double tap, so the pill can say the second one stops.
 const ESC_WAITING: u32 = WM_APP + 8;
+/// The pill's Details link: open the app window on that run, given in wparam.
+/// It must share its id with nothing: the safety controls use WM_APP + 9 to 14.
+pub(super) const RUN_DETAILS: u32 = WM_APP + 20;
 const HOTKEY: i32 = 1;
 const STOP_WHILE_HELD_HOTKEY: i32 = 3;
 /// A press of the shortcut released within this time opens the typed box instead of
@@ -364,6 +368,9 @@ struct App {
     command: HWND,
     /// The app window the tray wolf opens, made on first open and hidden after.
     app_window: Option<AppWindow>,
+    /// The runs the app window's run view shows, fed by the activity log and the
+    /// tray's own lifecycle.
+    runs: Arc<Runs>,
     /// What the app window asks for, drained on the tray's own loop.
     app_events: AppEvents,
     wizard_ui: WizardUi,
@@ -515,9 +522,10 @@ impl App {
                 layout.window(COMMAND_TITLE, 520, 298)?,
                 layout.window(WIZARD_TITLE, 560, 398)?,
             );
-            let controls = Arc::new(TaskControls::new(ActivityLog::new(
-                ActivityLog::default_path(),
-            )));
+            let runs = Arc::new(Runs::default());
+            let log = ActivityLog::new(ActivityLog::default_path());
+            log.watch(runs.watch());
+            let controls = Arc::new(TaskControls::new(log));
             let speak_setting = SpeakSetting::default_location();
             let speech =
                 ReplyVoice::new(speak_setting.load(), howlpc::voice::windows::Speech::new());
@@ -740,6 +748,7 @@ impl App {
             let mut app = Self {
                 command,
                 app_window: None,
+                runs,
                 app_events: AppEvents::default(),
                 wizard_ui,
                 target_label,
@@ -877,6 +886,9 @@ impl App {
                     // Read below, with any event a box's own loop woke for.
                     JOB_EVENT => {}
                     CONTROL_EVENT => self.control_event(msg.wParam.0, msg.lParam.0),
+                    RUN_DETAILS if msg.hwnd == self.command => {
+                        self.open_app_window_on_run(msg.wParam.0 as u64);
+                    }
                     _ if self.keyboard(&msg) => {}
                     _ => {
                         let _ = TranslateMessage(&msg);
@@ -977,8 +989,23 @@ impl App {
         let follows_up = pending.is_some() || answer || matches!(job, Job::Approved(_));
         let preview =
             matches!(job, Job::Demo) || self.preview_first || (self.last_preview && follows_up);
+        // Before the worker starts: its first log lines arrive at once, and only
+        // an open run keeps them.
+        if matches!(job, Job::Approved(_)) {
+            // The action the user approved continues the run they approved it in.
+            self.runs.lock().continue_as(self.active_request);
+        } else if starts_run(&job) {
+            // The request itself is never kept: it may hold text the user typed
+            // or a note's words. The planner's masked facts replace this later.
+            self.runs.lock().begin(
+                self.active_request,
+                target.as_ref().map(|target| target.title.as_str()),
+                SystemTime::now(),
+                Instant::now(),
+            );
+        }
         let timer = unsafe { SetTimer(Some(self.command), VOICE_TIMER, 15, None) } != 0;
-        timer
+        let started = timer
             && self.voice.as_ref().is_some_and(|worker| {
                 worker.start(Request {
                     id: self.active_request,
@@ -990,7 +1017,16 @@ impl App {
                     drive: self.drive_mode,
                     job,
                 })
-            })
+            });
+        if !started {
+            // Nothing ran: the run says so, and finish_unstarted closes it.
+            self.runs.lock().end(
+                self.active_request,
+                Ending::of(End::Problem, "Howl could not start the command. Try again."),
+                Instant::now(),
+            );
+        }
+        started
     }
 
     /// Stop following the active request and make sure it runs nothing further.
@@ -1467,6 +1503,9 @@ impl App {
     }
 
     fn poll_voice(&mut self) {
+        if self.voice_status.is_active() {
+            self.app_refresh();
+        }
         if self.correction_capture.is_some() && !voice::shortcut_held() {
             let capture = self.correction_capture.take().expect("just checked");
             // A tap asks for the box instead: what was heard is cancelled, not
@@ -1527,7 +1566,20 @@ impl App {
                     }
                     self.open_for_live();
                 }
+                UpdateKind::Accepted => {
+                    // The words are in: one run starts before the first step. The
+                    // words themselves are not kept; the planner masks them later.
+                    let target = self.target.as_ref().map(|target| target.title.clone());
+                    self.runs.lock().ensure(
+                        self.active_request,
+                        target.as_deref(),
+                        SystemTime::now(),
+                        Instant::now(),
+                    );
+                }
                 UpdateKind::Preview(preview) => {
+                    // The run view's step in progress, before it is logged.
+                    self.runs.lock().preview(&preview.text);
                     if self.voice_status == Status::Working {
                         // A step shown in preview waits for the user's answer.
                         self.wolf = self.controls.step.is_waiting().then_some(WolfState::Asking);
@@ -1580,6 +1632,12 @@ impl App {
     }
 
     fn finish(&mut self, finished: Finished) {
+        // An approval keeps the request open until it is answered: the run view
+        // shows it waiting, and the ending is the answer's, not the question's.
+        let approval = finished.confirmation.is_some() && finished.target.is_some();
+        if !approval {
+            self.end_run(&finished);
+        }
         self.clear_esc_hint();
         self.corrections.end();
         if self.correcting {
@@ -1631,10 +1689,12 @@ impl App {
             self.ended_wolf = WolfState::Asking;
             self.asking = true;
             self.questions.opened(Instant::now());
+            self.runs.lock().waiting(true);
             self.render_voice_status();
             let stop = self.controls.stop_check(self.active_request);
             let hint = self.live.is_on().then_some(live_session::ANSWER_ON_SCREEN);
             let answer = unsafe { confirm(self.command, &target.title, &detail, &stop, hint) };
+            self.runs.lock().waiting(false);
             self.questions.closed(Instant::now());
             self.asking = false;
             self.hush();
@@ -1656,6 +1716,8 @@ impl App {
                     _ => format!("Canceled \"{}\".", detail.target),
                 };
                 unsafe { set_text(self.result, &canceled) };
+                // The run ends with the answer, once.
+                self.end_run_answered(answer, &canceled);
                 self.voice_hint_detail = Some(canceled);
                 self.hint_target = None;
                 self.hint_tour = None;
@@ -1717,6 +1779,7 @@ impl App {
 
     /// A multi-step task waits for a yes or no before a step runs.
     fn answer_step(&mut self, ask: planner::Ask) {
+        self.runs.lock().waiting(true);
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
         self.say(reply_speech::step_question(
@@ -1734,6 +1797,7 @@ impl App {
                 await_second_escape(&stop)
             })
         };
+        self.runs.lock().waiting(false);
         self.questions.closed(Instant::now());
         self.hush();
         // The question is over: the hint that waited with it goes, and whatever runs
@@ -1850,6 +1914,29 @@ impl App {
     fn schedule_hide(&mut self, seconds: u64) {
         self.hide_hint_at = Some(Instant::now() + Duration::from_secs(seconds));
         let _ = unsafe { SetTimer(Some(self.command), HINT_TIMER, seconds as u32 * 1000, None) };
+    }
+
+    /// Close the run an approval was asked in with the user's answer.
+    fn end_run_answered(&mut self, answer: Answer, line: &str) {
+        let id = self.active_request;
+        if id == 0 {
+            return;
+        }
+        let end = if answer == Answer::Stopped {
+            End::Stopped
+        } else {
+            End::NotConfirmed
+        };
+        self.runs.lock().end(
+            id,
+            Ending {
+                end,
+                request: "",
+                ending: line,
+                reply: None,
+            },
+            Instant::now(),
+        );
     }
 
     fn run_approved(&mut self, target: TargetWindow, confirmed: ConfirmationDetail) {
@@ -2014,6 +2101,7 @@ impl App {
             shown.add_hint(hint);
         }
         self.questions.opened(Instant::now());
+        self.runs.lock().waiting(true);
         let answer = unsafe {
             self.safety.confirm_replay_step(
                 &shown,
@@ -2023,6 +2111,7 @@ impl App {
                 || await_second_escape(&stop),
             )
         };
+        self.runs.lock().waiting(false);
         self.questions.closed(Instant::now());
         self.hush();
         self.controls
@@ -2063,8 +2152,10 @@ impl App {
         if let Some(hint) = self.live.is_on().then_some(live_session::ANSWER_ON_SCREEN) {
             shown.add_hint(hint);
         }
+        self.runs.lock().waiting(true);
         let approved =
             unsafe { safety::confirm_yes_no(self.command, &shown, CONFIRM_TIMEOUT, &stop) };
+        self.runs.lock().waiting(false);
         self.wolf = None;
         self.voice_hint_detail = None;
         self.prompt_closed();
@@ -2163,6 +2254,14 @@ impl App {
 
     /// The worker could not take the request, so nothing ran.
     fn finish_unstarted(&mut self) {
+        let id = self.active_request;
+        if id != 0 {
+            self.runs.lock().end(
+                id,
+                Ending::of(End::Problem, "Howl could not start the command. Try again."),
+                Instant::now(),
+            );
+        }
         self.active_request = 0;
         if self.voice_status.update(Event::Finished(None)) {
             self.ended_wolf = WolfState::Error;
@@ -3049,7 +3148,7 @@ impl App {
             None => {
                 let dpi = unsafe { GetDpiForSystem() } as i32;
                 let log = self.controls.log.path().map(std::path::Path::to_path_buf);
-                let made = AppWindow::create(self.app_events.clone(), dpi, log);
+                let made = AppWindow::create(self.app_events.clone(), dpi, log, self.runs.clone());
                 self.app_window = made;
                 match made {
                     Some(window) => window,
@@ -3059,6 +3158,54 @@ impl App {
         };
         window.open();
         self.app_refresh();
+    }
+
+    /// The pill's Details link, or a recent run: open the app window on that run.
+    /// The user asked for it, so it may come forward.
+    fn open_app_window_on_run(&mut self, run_id: u64) {
+        self.runs.lock().show(run_id);
+        self.open_app_window();
+        // An explicit Details is for that run: it shows Home, not the page the
+        // window was left on. An ordinary reopen still remembers its page.
+        if let Some(window) = self.app_window {
+            window.show_home();
+        }
+    }
+
+    /// Close the shown run with the ending the worker reported.
+    fn end_run(&mut self, finished: &Finished) {
+        let id = self.active_request;
+        if id == 0 {
+            return;
+        }
+        let end = End::of(finished.outcome, finished.question);
+        let facts = finished.run.clone().unwrap_or_default();
+        // Push-to-talk starts no run when it is sent: it gets one run here, never a
+        // second. Its request is filled in by the ending below, already masked.
+        self.runs.lock().ensure(
+            id,
+            finished.target.as_ref().map(|target| target.title.as_str()),
+            SystemTime::now(),
+            Instant::now(),
+        );
+        let ending = if facts.ending.is_empty() {
+            finished
+                .pill
+                .clone()
+                .unwrap_or_else(|| finished.detail.clone())
+        } else {
+            facts.ending.clone()
+        };
+        self.runs.lock().end(
+            id,
+            Ending {
+                end,
+                request: &facts.request,
+                ending: &ending,
+                reply: facts.reply.as_deref(),
+            },
+            Instant::now(),
+        );
     }
 
     /// Hide the app window. It keeps everything it holds for the next open.
@@ -3146,6 +3293,7 @@ impl App {
     fn app_refresh(&self) {
         if let Some(window) = self.app_window {
             window.set_status(self.app_status());
+            window.note_runs();
             window.set_options(self.app_options());
         }
     }
@@ -4111,6 +4259,43 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+/// Whether a job starts a run when it is sent: a listen that has heard nothing yet,
+/// a background job (the tray menu lists it) and an approved action (it continues
+/// the run it was approved in) do not.
+fn starts_run(job: &Job) -> bool {
+    matches!(job, Job::Typed(_) | Job::Heard(_) | Job::Replay(_))
+}
+
+/// The tray's own hidden command window, for a callback that has no App.
+pub(super) fn tray_window() -> Option<HWND> {
+    unsafe { FindWindowW(CLASS, COMMAND_TITLE).ok() }
+}
+
+/// The run view's Stop: the same as Esc twice, posted so the loop of an open
+/// approval box answers it too.
+pub(super) fn stop_now() {
+    if let Some(window) = tray_window() {
+        unsafe {
+            let _ = PostMessageW(Some(window), STOP_EVENT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// The pill's Details link: ask the tray to open the app window on that run. It
+/// runs on the overlay's thread, so it only posts.
+pub(super) fn details_clicked(run_id: u64) {
+    if let Some(window) = tray_window() {
+        unsafe {
+            let _ = PostMessageW(
+                Some(window),
+                RUN_DETAILS,
+                WPARAM(run_id as usize),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 /// Hide the command box and bring `target`, the window the user was in, to the front, so
 /// what runs next acts there. The tray's own thread does this right after the user clicked
 /// in the box or the tray menu, while Windows still lets it set the foreground; the command
@@ -4416,6 +4601,32 @@ mod tests {
         let mut tray = NOTIFYICONDATAW::default();
         set_tip(&mut tray, &long);
         assert_eq!(tray.szTip[127], 0);
+    }
+
+    #[test]
+    fn every_message_id_is_its_own() {
+        // Every message posted to the command window: the tray's own, the run
+        // view's Details, and the safety controls' (their box loop answers
+        // these too).
+        let ids = [
+            TRAY_CALLBACK,
+            TRAY_EVENT,
+            CONTROL_EVENT,
+            RESTORE_TRAY,
+            JOB_EVENT,
+            WORKER_EVENT,
+            STOP_EVENT,
+            ESC_WAITING,
+            RUN_DETAILS,
+            crate::safety_controls::native::PAUSE_EVENT,
+            crate::safety_controls::native::RESUME_EVENT,
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            assert!(
+                !ids[index + 1..].contains(id),
+                "two messages share {id}: the pump would answer one as the other"
+            );
+        }
     }
 
     #[test]
@@ -5532,6 +5743,7 @@ $form.Controls.Add($edit)
             tour: None,
             preview: false,
             speech: None,
+            run: None,
         });
         let expected = format!("{long} [details 7]");
         assert_eq!(
@@ -5575,6 +5787,317 @@ $form.Controls.Add($edit)
             })
         }
         .expect("start the tray")
+    }
+
+    /// A tray with one run in flight, as `send` leaves it.
+    fn running_app(app: &mut App) {
+        app.open_app_window();
+        app.voice_status = Status::Working;
+        app.active_request = 7;
+        app.last_request = 7;
+        app.controls.active.store(7, Ordering::SeqCst);
+        app.runs
+            .lock()
+            .begin(7, None, SystemTime::now(), Instant::now());
+        app.app_refresh();
+    }
+
+    /// The worker's one-action confirmation, as `finish` receives it.
+    fn approval_finished() -> Finished {
+        Finished {
+            target: Some(TargetWindow {
+                hwnd: 0,
+                title: "Compose".into(),
+            }),
+            outcome: Some(StepOutcome::NeedsConfirmation(
+                howlpc::safety::contract::Impact::Send,
+            )),
+            confirmation: Some(ConfirmationDetail {
+                impact: howlpc::safety::contract::Impact::Send,
+                target: "Send".into(),
+                role: howlpc::uia::contract::Role::Button,
+                operation: Operation::Invoke,
+                clause: "click Send".into(),
+                remaining: String::new(),
+                clarification: None,
+                gesture: None,
+                typed: Default::default(),
+                earlier: Default::default(),
+            }),
+            detail: "Needs confirmation".into(),
+            pill: None,
+            run: None,
+            question: false,
+            voice_unavailable: false,
+            executed_any: false,
+            tour: None,
+            preview: false,
+            wolf: None,
+            clarification: None,
+            bounds: None,
+            speech: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_single_approval_is_waiting_until_answered() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        running_app(&mut app);
+        let runs = app.runs.clone();
+        let controls = app.controls.clone();
+        let watch = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let run = runs.lock().shown().cloned().expect("the run");
+            controls.request_stop();
+            run
+        });
+        app.finish(approval_finished());
+        let observed = watch.join().expect("the watcher");
+        assert!(
+            observed.waiting,
+            "during={observed:?}, after={:?}",
+            app.runs.lock().shown()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_header_stop_ends_a_modal_approval() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        running_app(&mut app);
+        let stop = app
+            .app_window
+            .expect("the app window")
+            .run_view()
+            .expect("the run view")
+            .stop_button()
+            .0 as isize;
+        let controls = app.controls.clone();
+        let runs = app.runs.clone();
+        let click = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(450));
+            assert!(runs.lock().shown().expect("the run").waiting);
+            unsafe {
+                let button = HWND(stop as *mut _);
+                assert!(IsWindowVisible(button).as_bool());
+                SendMessageW(
+                    button,
+                    windows::Win32::UI::WindowsAndMessaging::BM_CLICK,
+                    None,
+                    None,
+                );
+            }
+            thread::sleep(Duration::from_millis(400));
+            let user_stop = controls.stop_check(7).stopped_by_user();
+            // A fallback, so a broken Stop cannot hold the box for its limit.
+            controls.request_stop();
+            user_stop
+        });
+        let (ask, answer) = planner::Ask::for_test("Send?", "send");
+        with_step_limit(Duration::from_secs(4), || app.answer_step(ask));
+        let user_stop = click.join().expect("the click");
+        let queued = app.app_events.take();
+        assert!(
+            user_stop,
+            "Stop not latched 400 ms after the click; events={queued:?}; after the fallback cancellation={:?}",
+            answer.try_recv()
+        );
+    }
+
+    /// A recent run's row clicked inside an approval box's own loop switches
+    /// the header and the reply together, as a click does when idle: the box
+    /// keeps Home enabled, and its loop may be the only pump.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn recent_reply_updates_during_modal_approval() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        let panel = window.run_view().expect("the run view");
+        app.voice_status = Status::Working;
+        app.active_request = 2;
+        app.last_request = 2;
+        app.controls.active.store(2, Ordering::SeqCst);
+        {
+            let mut runs = app.runs.lock();
+            let (now, at) = (Instant::now(), SystemTime::now());
+            runs.begin(1, Some("Compose"), at, now);
+            runs.end(
+                1,
+                Ending {
+                    reply: Some("first reply"),
+                    ..Ending::of(End::Done, "first ended")
+                },
+                now,
+            );
+            runs.begin(2, Some("Compose"), at, now);
+        }
+        let mut client = RECT::default();
+        unsafe { GetClientRect(panel.hwnd(), &mut client).expect("the panel's size") };
+        let dpi = unsafe { GetDpiForSystem() } as i32;
+        let row = crate::run_view::layout(
+            client.right,
+            client.bottom,
+            dpi,
+            crate::run_view::Content {
+                recent: 2,
+                ..Default::default()
+            },
+        )
+        .recent[1];
+        let (x, y) = ((row.left + row.right) / 2, (row.top + row.bottom) / 2);
+        let panel_hwnd = panel.hwnd().0 as isize;
+        let edit_hwnd = panel.reply().0 as isize;
+        let command_hwnd = app.command.0 as isize;
+        let runs = app.runs.clone();
+        let watch = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let panel = HWND(panel_hwnd as *mut _);
+            let enabled = unsafe { IsWindowEnabled(panel).as_bool() };
+            unsafe {
+                PostMessageW(
+                    Some(panel),
+                    WM_LBUTTONDOWN,
+                    WPARAM(0),
+                    LPARAM(((y << 16) | x) as isize),
+                )
+                .expect("the click");
+            }
+            // The click switches the header, then the edit: wait for the edit
+            // itself, so a slow runner is not mistaken for a stale one.
+            let read = || {
+                let mut buffer = [0u16; 32];
+                let len =
+                    unsafe { GetWindowTextW(HWND(edit_hwnd as *mut _), &mut buffer) } as usize;
+                String::from_utf16_lossy(&buffer[..len])
+            };
+            let until = Instant::now() + Duration::from_secs(3);
+            let mut seen = read();
+            while seen != "first reply" && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+                seen = read();
+            }
+            let selected = runs.lock().shown().map(|run| run.id);
+            unsafe {
+                PostMessageW(
+                    Some(HWND(command_hwnd as *mut _)),
+                    STOP_EVENT,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+                .expect("the stop");
+            }
+            (enabled, selected, seen)
+        });
+        let (ask, answer) = planner::Ask::for_test("Click Send?", "This may send something.");
+        with_step_limit(Duration::from_secs(4), || app.answer_step(ask));
+        assert_eq!(answer.try_recv(), Ok(Answer::Stopped));
+        let (enabled, selected, seen) = watch.join().expect("the watcher");
+        assert!(enabled, "Home is enabled during the approval");
+        assert_eq!(selected, Some(1), "the modal loop dispatched Home's click");
+        assert_eq!(
+            seen, "first reply",
+            "the header switched but the reply edit did not"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_saved_step_approval_shows_waiting() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        running_app(&mut app);
+        let runs = app.runs.clone();
+        let controls = app.controls.clone();
+        let watch = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(550));
+            let run = runs.lock().shown().cloned().expect("the run");
+            controls.request_stop();
+            run
+        });
+        let (reply, answer) = mpsc::channel();
+        app.confirm_saved_step(SavedStepQuestion {
+            task: "send draft".into(),
+            typed: Default::default(),
+            reply,
+            request: howlpc::skills::replay::Confirmation {
+                step: 0,
+                impact: howlpc::safety::contract::Impact::Send,
+                value: None,
+                description: howlpc::skills::task::Description::default().words("click Send"),
+            },
+        });
+        assert_eq!(answer.try_recv(), Ok(Answer::Stopped));
+        let observed = watch.join().expect("the watcher");
+        assert!(
+            observed.waiting,
+            "during a saved task approval: {observed:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_spoken_delete_approval_shows_waiting() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        running_app(&mut app);
+        let runs = app.runs.clone();
+        let hwnd = app.command.0 as isize;
+        let watch = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let run = runs.lock().shown().cloned().expect("the run");
+            unsafe {
+                PostMessageW(Some(HWND(hwnd as *mut _)), STOP_EVENT, WPARAM(0), LPARAM(0))
+                    .expect("the stop");
+            }
+            run
+        });
+        let (reply, answer) = mpsc::channel();
+        app.answer_delete(DeleteQuestion {
+            question: "Delete morning?".into(),
+            reply,
+        });
+        assert_eq!(answer.try_recv(), Ok(Answer::Stopped));
+        let observed = watch.join().expect("the watcher");
+        assert!(observed.waiting, "during a delete approval: {observed:?}");
+    }
+
+    #[test]
+    fn a_user_pause_never_opens_home() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.open_app_window();
+        app.voice_status = Status::Working;
+        app.active_request = 7;
+        app.last_request = 7;
+        app.controls.active.store(7, Ordering::SeqCst);
+        app.runs
+            .lock()
+            .begin(7, None, SystemTime::now(), Instant::now());
+        app.app_refresh();
+        let window = app.app_window.expect("the app window");
+        window.hide();
+        assert!(!window.is_visible());
+        // The hook's real pause: the latch is set, and only the message comes in.
+        app.controls.pause.arm();
+        app.controls.pause.touched();
+        unsafe {
+            PostMessageW(Some(app.command), safety::PAUSE_EVENT, WPARAM(0), LPARAM(0))
+                .expect("the pause message");
+            PostQuitMessage(0);
+            app.pump().expect("the pump");
+        }
+        assert!(
+            !window.is_visible(),
+            "a pause opened Home (PAUSE_EVENT {} is RUN_DETAILS {})",
+            safety::PAUSE_EVENT,
+            RUN_DETAILS
+        );
     }
 
     #[test]
@@ -6203,6 +6726,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn left_click_on_the_tray_opens_the_app_window() {
+        let _stop = stop_test();
         let mut app = test_app();
         assert!(app.app_window.is_none(), "nothing is made before a click");
         // The mouse's left click on the icon.
@@ -6230,6 +6754,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn right_click_keeps_the_tray_menu_with_open_howl_first() {
+        let _stop = stop_test();
         // The routing: a left click opens the window, a right click the menu.
         assert_eq!(tray_action(NIN_SELECT), TrayAction::OpenApp);
         assert_eq!(tray_action(NIN_KEYSELECT), TrayAction::OpenApp);
@@ -6254,6 +6779,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn progress_updates_never_bring_the_app_window_forward() -> Result<()> {
+        let _stop = stop_test();
         use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
         let mut app = test_app();
         app.open_app_window();
@@ -6364,6 +6890,7 @@ $form.Height = 320
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_command_typed_in_the_app_window_targets_the_window_that_was_in_front() -> Result<()> {
+        let _stop = stop_test();
         let _a = target_window("Howl D3 target A");
         let _b = target_window("Howl D3 target B");
         let (titles_a, titles_b) = (wide("Howl D3 target A"), wide("Howl D3 target B"));
@@ -6556,6 +7083,7 @@ $form.Height = 320
                 tour: None,
                 preview: false,
                 speech: None,
+                run: None,
             };
             app.finish(finished);
             // The deadline passes, as the hint timer does.
@@ -6576,6 +7104,7 @@ $form.Height = 320
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_run_refused_while_a_task_runs_says_why_in_the_app_window() {
+        let _stop = stop_test();
         let mut app = test_app();
         app.open_app_window();
         let window = app.app_window.expect("the app window");
@@ -6647,6 +7176,7 @@ $form.Height = 320
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn the_run_button_runs_the_typed_command_through_the_tray_loop() {
+        let _stop = stop_test();
         use crate::app_window::RUN_ID;
         let mut app = test_app();
         app.open_app_window();
@@ -6781,6 +7311,7 @@ $form.Height = 320
             tour: None,
             preview: false,
             speech: None,
+            run: None,
         });
         // The deadline passes, as the hint timer does.
         app.hide_hint();
@@ -6793,5 +7324,286 @@ $form.Height = 320
         assert_eq!(app.voice_hint_detail, None, "no hint is kept");
         assert_eq!(app.hint_target, None, "no outline is kept");
         super::safety::take_pending();
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_task_started_by_voice_shows_in_the_run_view() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        // The hands-free entry: what a heard utterance runs.
+        app.run_heard("hello".into());
+        let id = app.active_request;
+        let shown = app.runs.lock().shown().cloned().expect("a run for it");
+        settle(&mut app, "the command ends", |app| {
+            !app.voice_status.is_active()
+        });
+        let ended = app.runs.lock().shown().cloned().expect("still shown");
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert_ne!(id, 0, "the request started");
+        assert_eq!(shown.id, id);
+        assert_eq!(
+            shown.request,
+            crate::run_view::WORKING_REQUEST,
+            "the heard words are never kept, even while it runs"
+        );
+        assert!(shown.is_running(), "it shows while it runs");
+        assert_eq!(ended.id, id);
+        assert!(!ended.is_running(), "and keeps the ending after");
+        assert!(!ended.ending.is_empty(), "the ending line is kept");
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn stop_in_the_run_view_is_a_user_stop() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        // Preview holds a step until Go or Stop, so the Stop lands in flight.
+        app.preview_first = true;
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        app.run_heard("hello".into());
+        let id = app.active_request;
+        assert_ne!(id, 0, "the request started");
+        let panel = window.run_view().expect("the run view");
+        panel.refresh();
+        let stop = panel.stop_button();
+        assert!(!stop.is_invalid(), "Stop shows while the run runs");
+        // The click alone runs nothing: it posts the tray's stop message, which
+        // the loop answers in one place, whatever posted it.
+        unsafe {
+            SendMessageW(
+                stop,
+                windows::Win32::UI::WindowsAndMessaging::BM_CLICK,
+                None,
+                None,
+            )
+        };
+        let mut msg = MSG::default();
+        let posted = unsafe {
+            PeekMessageW(
+                &mut msg,
+                Some(app.command),
+                STOP_EVENT,
+                STOP_EVENT,
+                PM_REMOVE,
+            )
+        }
+        .as_bool();
+        assert!(posted, "the Stop posts the tray's stop message");
+        unsafe { DispatchMessageW(&msg) };
+        let user_stop = app.controls.stop_check(id).stopped_by_user();
+        settle(&mut app, "the request ends", |app| {
+            !app.voice_status.is_active()
+        });
+        let ended = app.runs.lock().shown().cloned().expect("still shown");
+        // A Stop after the ending changes nothing: it is not carried over.
+        let before = ended.ending.clone();
+        app.after_message();
+        let after = app.runs.lock().shown().cloned().expect("still shown");
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert!(user_stop, "the Stop is marked as the user's");
+        // The ending itself is the planner's: with no model set up here it is the
+        // model error, never a second "Stopped" invented by the tray.
+        assert_eq!(after.ending, before, "a late Stop rewrites nothing");
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_run_view_never_brings_the_app_window_forward_during_a_task() -> Result<()> {
+        let _stop = stop_test();
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+        let mut app = test_app();
+        app.open_app_window();
+        let window = app.app_window.expect("the app window");
+        let hwnd = window.hwnd();
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain_window),
+                hInstance: instance,
+                lpszClassName: w!("HowlRunViewFocusTest"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let other = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!("The window the user works in"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                500,
+                100,
+                400,
+                300,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            bring_to_front(other);
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                GetForegroundWindow(),
+                other,
+                "the user's window is in front"
+            );
+
+            // A task's whole life, through the run view's own store and refresh.
+            let now = Instant::now();
+            {
+                let mut runs = app.runs.lock();
+                runs.begin(9, Some("notes - Notepad"), SystemTime::now(), now);
+                runs.preview("Step 1 of 2: click File (menu)");
+                runs.entry(&Entry::note("the menu opened"));
+            }
+            app.app_refresh();
+            let front = GetForegroundWindow();
+            let active = GetActiveWindow();
+
+            let _ = DestroyWindow(other);
+            let _ = UnregisterClassW(class.lpszClassName, Some(instance));
+
+            assert_eq!(
+                front, other,
+                "a run update never brings the app window forward"
+            );
+            assert_ne!(active, hwnd, "the app window is not active");
+            assert!(IsWindowVisible(hwnd).as_bool(), "it is still open");
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn details_opens_the_app_window_on_that_run() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.runs
+            .lock()
+            .begin(7, None, SystemTime::now(), Instant::now());
+        details::open_run_details(7);
+        let mut msg = MSG::default();
+        let posted = unsafe {
+            PeekMessageW(
+                &mut msg,
+                Some(app.command),
+                RUN_DETAILS,
+                RUN_DETAILS,
+                PM_REMOVE,
+            )
+        }
+        .as_bool();
+        assert!(posted, "Details posts the run to the tray");
+        assert_eq!(msg.wParam.0, 7, "the run it names");
+        // The loop's own arm opens the window on it.
+        app.open_app_window_on_run(msg.wParam.0 as u64);
+        let window = app.app_window.expect("the app window");
+        assert!(window.is_visible());
+        assert_eq!(app.runs.lock().shown().map(|run| run.id), Some(7));
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+    }
+
+    /// Preview first holds the quick open until Go: the draft it would open is
+    /// never shown in Home, live or in the stopped run's skipped row.
+    #[test]
+    fn stopped_mail_preview_never_shows_draft() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        app.apply_speak_replies(false, false, false);
+        app.preview_first = true;
+        app.open_app_window();
+        app.target = None;
+        let draft = "open mailto:?body=ReviewCanary";
+        app.run_from_app(draft);
+        let id = app.active_request;
+        assert_ne!(id, 0);
+        settle(&mut app, "the real quick-open preview is present", |app| {
+            app.runs.lock().shown().is_some_and(|run| {
+                run.id == id
+                    && run
+                        .steps
+                        .iter()
+                        .any(|step| step.action.starts_with("Opening"))
+            })
+        });
+        assert!(
+            app.controls.step.is_waiting(),
+            "nothing is allowed to start before Go"
+        );
+        let live = app
+            .runs
+            .lock()
+            .shown()
+            .expect("live run")
+            .steps
+            .iter()
+            .find(|step| step.action.starts_with("Opening"))
+            .expect("quick open row")
+            .action
+            .clone();
+        app.stop_command();
+        settle(&mut app, "the unopened draft is canceled", |app| {
+            !app.voice_status.is_active()
+        });
+        app.open_app_window_on_run(id);
+        let kept = app.runs.lock().shown().expect("recent run").clone();
+        assert_eq!(
+            kept.end,
+            End::Stopped,
+            "the draft was never opened: {kept:?}"
+        );
+        assert!(kept.ending.contains("Nothing was opened"), "{kept:?}");
+        assert!(
+            !live.contains("ReviewCanary")
+                && kept
+                    .steps
+                    .iter()
+                    .all(|step| !step.action.contains("ReviewCanary")),
+            "Home exposes the draft body live ({live:?}) and keeps it after Stop: {:?}",
+            kept.steps
+        );
+    }
+
+    /// A Details click is for that run: it shows Home, even when the window was
+    /// left on another page, instead of reopening the remembered one.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn opus_c_details_from_models_reveals_run() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        running_app(&mut app);
+        app.runs
+            .lock()
+            .end(7, Ending::of(End::Done, "done"), Instant::now());
+        app.voice_status = Status::Done;
+        let window = app.app_window.expect("the app window");
+        let panel = window.run_view().expect("the run view");
+        let mut client = RECT::default();
+        unsafe { GetClientRect(window.hwnd(), &mut client).expect("the window's size") };
+        let row =
+            app_window::layout(client.right, client.bottom, 96, app_window::Section::Home).nav[2].1;
+        unsafe {
+            SendMessageW(
+                window.hwnd(),
+                WM_LBUTTONDOWN,
+                None,
+                Some(LPARAM((((row.top + 6) << 16) | (row.left + 8)) as isize)),
+            )
+        };
+        assert_eq!(
+            window.section(),
+            Some(app_window::Section::Models),
+            "the click opened Models"
+        );
+        window.hide();
+        app.open_app_window_on_run(7);
+        assert_eq!(window.section(), Some(app_window::Section::Home));
+        assert!(
+            unsafe { IsWindowVisible(panel.hwnd()).as_bool() },
+            "Details left the run panel hidden on {:?}",
+            window.section()
+        );
     }
 }

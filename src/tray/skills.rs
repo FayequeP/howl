@@ -199,6 +199,7 @@ pub(super) fn finished(reply: SkillReply) -> Finished {
         }),
         detail: reply.message,
         pill: None,
+        run: None,
         speech,
         clarification: None,
         confirmation: None,

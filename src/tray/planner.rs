@@ -1233,11 +1233,12 @@ impl State<'_, '_> {
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
             self.log_answer(&action.op, answer);
         }
+        let kept = kept_description(&action.op, table);
         match answer {
             Some(Answer::Approved) => return true,
-            Some(Answer::TimedOut) => self.halt = Some(Halt::NoAnswer(description)),
+            Some(Answer::TimedOut) => self.halt = Some(Halt::NoAnswer(kept)),
             Some(Answer::Declined | Answer::Stopped) | None => {
-                self.halt = Some(Halt::Declined(description));
+                self.halt = Some(Halt::Declined(kept));
             }
         }
         false
@@ -1668,7 +1669,12 @@ impl State<'_, '_> {
                     }
                     *approved = Some(impact);
                 }
-                let shown = self.show(format!("Opening \"{}\"", shell::brief(app, 28)));
+                // The preview names the open as the log does, never a mail
+                // draft's recipient or body; the real operand still opens.
+                let shown = self.show(format!(
+                    "Opening \"{}\"",
+                    shell::brief(&open::for_log(app), 28)
+                ));
                 if let Some(held_back) = held_back(shown) {
                     return held_back;
                 }
@@ -2091,12 +2097,13 @@ impl Operator for TaskOperator<'_, '_> {
                 CONFIRM_TIMEOUT.as_secs(),
             ));
         }
+        // The question above keeps the full target; the ending keeps none of
+        // the value a refused write proposed, which no masker knows.
+        let kept = kept_description(&self.action.op, &self.table);
         self.halt = match answer {
             Some(Answer::Approved) => None,
-            Some(Answer::TimedOut) => Some(Halt::NoAnswer(self.description.clone())),
-            Some(Answer::Declined | Answer::Stopped) | None => {
-                Some(Halt::Declined(self.description.clone()))
-            }
+            Some(Answer::TimedOut) => Some(Halt::NoAnswer(kept)),
+            Some(Answer::Declined | Answer::Stopped) | None => Some(Halt::Declined(kept)),
         };
         answer == Some(Answer::Approved)
     }
@@ -2107,8 +2114,12 @@ impl Operator for TaskOperator<'_, '_> {
         }
         self.waited_at
             .get_or_insert_with(|| self.people.presenter.waits());
+        // The target is named as the user's own words allow: text an earlier
+        // step typed is hidden, as the log hides it.
+        let target = self.typed.hide(&planned.target.name);
+        let text = shell::planned_text(planned, &target);
         let shown = self.people.presenter.about_to_act(&Preview {
-            text: format!("{}: {}", self.progress, shell::planned_text(planned)),
+            text: format!("{}: {text}", self.progress),
             bounds: planned.bounds,
             approved: planned.approved,
         });
@@ -2220,10 +2231,11 @@ impl Operator for TaskOperator<'_, '_> {
                 CONFIRM_TIMEOUT.as_secs(),
             ));
         }
+        let kept = kept_description(&self.action.op, &table);
         self.halt = match answer {
             Some(Answer::Approved) => None,
-            Some(Answer::TimedOut) => Some(Halt::NoAnswer(description)),
-            Some(Answer::Declined | Answer::Stopped) | None => Some(Halt::Declined(description)),
+            Some(Answer::TimedOut) => Some(Halt::NoAnswer(kept)),
+            Some(Answer::Declined | Answer::Stopped) | None => Some(Halt::Declined(kept)),
         };
         match answer {
             Some(Answer::Approved) => AfterWait::Approved,
@@ -2321,16 +2333,27 @@ impl Approver for Bridge<'_, '_, '_> {
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
             state.log_answer(&request.op, answer);
         }
+        // What the ending may keep of a refused action: never the value it would
+        // have written, which was not sent and so no masker knows.
+        let kept = state
+            .last
+            .as_ref()
+            .map(|read| kept_description(&request.op, &read.table))
+            .unwrap_or_else(|| request.description.clone());
         match answer {
             Some(Answer::Approved) => {
                 state.approved = Some((request.act, request.impact));
                 Approval::Approved
             }
             Some(Answer::TimedOut) => {
-                state.halt = Some(Halt::NoAnswer(request.description.clone()));
+                state.halt = Some(Halt::NoAnswer(kept));
                 Approval::Declined
             }
-            Some(Answer::Declined | Answer::Stopped) | None => Approval::Declined,
+            Some(Answer::Declined) => {
+                state.halt = Some(Halt::Declined(kept));
+                Approval::Declined
+            }
+            Some(Answer::Stopped) | None => Approval::Declined,
         }
     }
 }
@@ -2438,6 +2461,13 @@ pub struct Ended {
     /// masked as the activity log masks typed text. `None` when the result line is
     /// already short.
     pub pill: Option<String>,
+    /// The model's whole reply, uncut: the done summary or the question. The run
+    /// view shows it; it is masked there, where the typed text is known.
+    pub answer: Option<String>,
+    /// The request as remembered, masked, and the ending line masked, for the run
+    /// view. Filled where the task's typed text and notes are known.
+    pub request: String,
+    pub ending: String,
     /// The model asked the user something; the answer continues this task.
     pub asked: bool,
     /// Why a task stopped on its own, in full for the activity log, as the pill may cut
@@ -2500,11 +2530,7 @@ pub fn remembered(planned: &PlanTask, result: &StepResult) -> Option<String> {
         StepOutcome::Stopped => "stopped",
         _ => "not finished",
     };
-    let drafted = planned.task.queue().acts().iter().any(|act| {
-        matches!(&act.action.op, Op::Open { app } if matches!(open::target(app), open::Target::Mail(_))
-            || app.to_ascii_lowercase().contains("mailto:"))
-    });
-    let request = match drafted {
+    let request = match drafted(planned) {
         true => activity_log::HIDDEN_INSTRUCTION.to_owned(),
         false => activity_log::remembered_instruction(&planned.request, &planned.typed),
     };
@@ -2536,6 +2562,11 @@ pub fn task_within(instruction: &str, limits: Limits) -> PlanTask {
 /// approval given during the replay carries over, and every action asks at least as the
 /// saved steps left would. The saved steps are Howl's words, never the user's, and the
 /// window titles they name count as seen, so the activity log never names an open by one.
+/// A request a test plans offline, with no model or desktop: the planner answers
+/// it with its own masked facts (see `Tasks::plan`).
+#[cfg(test)]
+pub(crate) const OFFLINE_HANDOFF: &str = "OFFLINE_HANDOFF";
+
 pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
     PlanTask {
         task: Task::resume(
@@ -2858,19 +2889,27 @@ pub fn quick_carry_out(
     if stopped(people) {
         return stop();
     }
-    let (verb, shown, impact, logged) = match opening {
-        Opening::Switch(window) => (
-            "switch to",
-            "Switching to",
-            Impact::Routine,
-            activity_log::window_label(Some(&window.process), &Typed::default()),
-        ),
-        Opening::Launch { .. } => (
-            "open",
-            "Opening",
-            safety::launch_impact(name, opening, &|program| desk.protected(program)),
-            safety::quote(&open::for_log(name), 60),
-        ),
+    let (verb, shown, impact, logged, briefed) = match opening {
+        Opening::Switch(window) => {
+            let label = activity_log::window_label(Some(&window.process), &Typed::default());
+            (
+                "switch to",
+                "Switching to",
+                Impact::Routine,
+                label.clone(),
+                label,
+            )
+        }
+        Opening::Launch { .. } => {
+            let masked = open::for_log(name);
+            (
+                "open",
+                "Opening",
+                safety::launch_impact(name, opening, &|program| desk.protected(program)),
+                safety::quote(&masked, 60),
+                masked,
+            )
+        }
     };
     let instruction = format!("{}{} {logged}", verb[..1].to_uppercase(), &verb[1..]);
     let action = format!("{verb} {logged}");
@@ -2907,7 +2946,8 @@ pub fn quick_carry_out(
         return stop();
     }
     let preview = Preview {
-        text: format!("{shown} \"{}\"", shell::brief(name, 28)),
+        // The preview names what the log names: the user's own words never reach it.
+        text: format!("{shown} \"{}\"", shell::brief(&briefed, 28)),
         bounds: None,
         approved,
     };
@@ -3376,7 +3416,35 @@ pub fn run(
             .find(|element| element.reference == *reference)
             .map(|element| log_target(element, op, &words, typed, seen, &planned.noted))
     };
-    let mut ended = ended(&planned.task, outcome, state.halt, stopped, &target_of);
+    // What the steps meant to type, whether or not they were sent: a value
+    // refused or never reached is not in the typed values the maskers know.
+    let meant: Vec<String> = planned
+        .task
+        .queue()
+        .acts()
+        .iter()
+        .filter_map(|act| match &act.action.op {
+            Op::Type { text, .. } => Some(text.trim().to_owned()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect();
+    // The maskers the pill and the log use, applied before anything is cut.
+    let mask = |text: &str| {
+        let mut text = activity_log::mask_noted(&typed.hide(text), &planned.noted);
+        for value in &meant {
+            text = text.replace(value.as_str(), activity_log::HIDDEN_TEXT);
+        }
+        text
+    };
+    let mut ended = ended(
+        &planned.task,
+        outcome,
+        state.halt,
+        stopped,
+        &target_of,
+        &mask,
+    );
     if let Some(pill) = ended.pill.take() {
         ended.pill = Some(activity_log::mask_noted(&typed.hide(&pill), &planned.noted));
     }
@@ -3387,7 +3455,63 @@ pub fn run(
             ended.pill = Some(after_replay(replayed, pill));
         }
     }
+    // What the app window's run view shows: the request as it is remembered, and
+    // the ending and the reply masked as the pill is, but never cut.
+    ended.request = if drafted(planned) {
+        activity_log::HIDDEN_INSTRUCTION.to_owned()
+    } else {
+        activity_log::mask_noted(
+            &mask(&activity_log::remembered_instruction(
+                &planned.request,
+                &planned.typed,
+            )),
+            &planned.noted,
+        )
+    };
+    // Mask the complete answer, then shorten it for the ending: a cut that split
+    // a note word would leave half of it for the masker to miss. The message
+    // around it is kept as it was, so the log's line does not change.
+    ended.ending = match ended.answer.as_deref() {
+        Some(answer) => {
+            let answer = answer.trim();
+            let cut = shell::brief(answer, SUMMARY_LIMIT);
+            let masked = shell::brief(&mask(answer), SUMMARY_LIMIT);
+            let message = &ended.result.message;
+            if let Some(rest) = message.strip_prefix(&cut) {
+                format!("{masked}{rest}")
+            } else if let Some(head) = message.strip_suffix(&cut) {
+                format!("{head}{masked}")
+            } else {
+                mask(message)
+            }
+        }
+        None => mask(&ended.result.message),
+    };
+    ended.answer = ended.answer.as_deref().map(mask);
     ended
+}
+
+/// [`safety::describe`] as the words kept after a question: no text an action would
+/// type or add, because a refused one was never sent and so no masker knows it. The
+/// question itself keeps the full description.
+fn kept_description(op: &Op, table: &Table) -> String {
+    safety::describe_with(op, table, &|slot| match slot {
+        Slot::Text(_) => activity_log::HIDDEN_TEXT.to_owned(),
+        Slot::Keys(keys) => keys.to_owned(),
+        Slot::Control(row) => safety::quote(&row.name, 60),
+        Slot::Option(text) | Slot::App(text) | Slot::Window(text) | Slot::Label(text) => {
+            safety::quote(text, 60)
+        }
+    })
+}
+
+/// Whether the task opened a mail draft: its request and words may be a recipient
+/// and a message Howl never keeps.
+fn drafted(planned: &PlanTask) -> bool {
+    planned.task.queue().acts().iter().any(|act| {
+        matches!(&act.action.op, Op::Open { app } if matches!(open::target(app), open::Target::Mail(_))
+            || app.to_ascii_lowercase().contains("mailto:"))
+    })
 }
 
 /// What the activity log keeps of why a task stopped on its own. It is written by Howl
@@ -3501,6 +3625,7 @@ fn ended(
     halt: Option<Halt>,
     stopped: bool,
     target_of: &dyn Fn(&Op) -> Option<String>,
+    mask: &dyn Fn(&str) -> String,
 ) -> Ended {
     let queue = task.queue();
     let done = queue
@@ -3558,6 +3683,8 @@ fn ended(
     // The pill shows an ending in full, where the result line is cut to 120
     // characters; masking comes later, where the typed text is known.
     let mut pill: Option<String> = None;
+    // The model's own reply, uncut, for the run view.
+    let mut answer: Option<String> = None;
     let needs_screen = !stopped && matches!(halt, Some(Halt::NeedsScreen(_)));
     let (outcome, message, asked, reply) = match (outcome, halt) {
         (_, Some(Halt::Blocked { name, .. })) => (
@@ -3603,12 +3730,20 @@ fn ended(
             format!(
                 "Stopped: no answer in {} s, so Howl did not {}. {progress}",
                 CONFIRM_TIMEOUT.as_secs(),
-                shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
+                shell::brief(&lowercase_first(&mask(&description)), SUMMARY_LIMIT)
             ),
             Some(reply_speech::NO_ANSWER_STOP),
         ),
-        (_, Some(Halt::Declined(description)))
-        | (Outcome::Declined(ApprovalRequest { description, .. }), None) => stop(
+        (_, Some(Halt::Declined(description))) => stop(
+            format!(
+                "Stopped: you declined to {}. {progress}",
+                shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
+            ),
+            Some(reply_speech::DECLINED),
+        ),
+        // The outlined action's own words, not its description: the value it
+        // was about to type was never sent, so no masker knows it.
+        (Outcome::Declined(ApprovalRequest { description, .. }), None) => stop(
             format!(
                 "Stopped: you declined to {}. {progress}",
                 shell::brief(&lowercase_first(&description), SUMMARY_LIMIT)
@@ -3620,6 +3755,7 @@ fn ended(
         }
         (Outcome::Done(summary), None) if unconfirmed.is_empty() => {
             pill = Some(format!("Done: {}", summary.trim()));
+            answer = Some(summary.trim().to_owned());
             (
                 StepOutcome::Completed(Verification::Verified),
                 format!("Done: {}", shell::brief(summary.trim(), SUMMARY_LIMIT)),
@@ -3633,6 +3769,7 @@ fn ended(
                 unconfirmed.join(" and "),
                 summary.trim()
             ));
+            answer = Some(summary.trim().to_owned());
             (
                 StepOutcome::Completed(Verification::Unknown),
                 format!(
@@ -3650,6 +3787,7 @@ fn ended(
         }
         (Outcome::Asked(question), None) => {
             pill = Some(format!("{} {TYPE_ANSWER}", question.trim()));
+            answer = Some(question.trim().to_owned());
             (
                 StepOutcome::Ambiguous,
                 format!(
@@ -3688,6 +3826,9 @@ fn ended(
             tour: None,
         },
         pill,
+        answer,
+        request: String::new(),
+        ending: String::new(),
         asked,
         note,
         reply,
@@ -5455,6 +5596,162 @@ mod tests {
         assert!(cut.ends_with('…'), "{cut}");
         assert_eq!(cut.chars().count(), 120, "{cut}");
         assert!(summary.starts_with(cut.trim_end_matches('…')), "{cut}");
+    }
+
+    /// The run view keeps the model's whole reply and the ending, both masked:
+    /// a typed value and a note word never show, and the reply is not cut.
+    #[test]
+    fn the_run_facts_never_keep_a_mail_drafts_recipient_or_words() {
+        let instruction = "email ana@example.com that the payroll code is Tiger77";
+        let app = "mailto:ana@example.com?body=the payroll code is Tiger77";
+        let mut rig = notepad_rig();
+        let mut planned = task(instruction);
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The draft is open"}"#,
+            &format!(r#"{{"act":1,"step":1,"do":"open","app":"{app}"}}"#),
+            r#"{"done":"Opened the draft."}"#,
+        ]]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        let next = next_prompt(&planned, &ended);
+        assert!(!next.contains("Tiger77"), "history hides it: {next}");
+        assert!(
+            !ended.request.contains("Tiger77") && !ended.request.contains("ana@"),
+            "run view request: {}",
+            ended.request
+        );
+    }
+
+    #[test]
+    fn the_ended_request_masks_the_same_note_words_as_the_reply() {
+        let mut rig = Rig::new();
+        let mut notes = Notes::default();
+        notes.set_about("I live at Wisteria Crescent");
+        let mut planned = task("What do you know about Wisteria Crescent?");
+        planned.set_context(Context {
+            notes,
+            recent: Vec::new(),
+        });
+        let mut model = model(&[&[r#"{"done":"Your notes mention Wisteria Crescent."}"#]]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert!(
+            !ended
+                .answer
+                .as_deref()
+                .expect("a reply")
+                .contains("Wisteria")
+        );
+        assert!(
+            !ended.request.contains("Wisteria"),
+            "request: {}",
+            ended.request
+        );
+    }
+
+    #[test]
+    fn the_ending_masks_before_it_is_cut() {
+        let mut rig = Rig::new();
+        let mut planned = task("type the secret");
+        let mut notes = Notes::default();
+        notes.set_about("I live at Wisteria Crescent");
+        planned.set_context(Context {
+            notes,
+            recent: Vec::new(),
+        });
+        // The note word starts right after the cut, so only masking first finds it.
+        let summary = format!("{} Wisteria Crescent.", "a".repeat(111));
+        let reply = format!(r#"{{"done":"{summary}"}}"#);
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name is set"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"SECRET-7731"}"#,
+            ],
+            &[&reply],
+        ]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        assert!(
+            ended
+                .answer
+                .as_ref()
+                .expect("a reply")
+                .contains(activity_log::NOTE_TEXT)
+        );
+        assert!(
+            !ended.ending.contains("Wisteri"),
+            "ending={:?}, answer={:?}",
+            ended.ending,
+            ended.answer
+        );
+    }
+
+    #[test]
+    fn a_declined_value_is_not_kept_in_recent_runs() {
+        let mut rig = Rig::new();
+        let notepad = &mut rig.desk.windows[1];
+        notepad.texts = vec![(notepad.controls[0].0, "Dear Sam,".into())];
+        let mut planned = task("write it");
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Notepad is open"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The list is written"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":5,"text":"SECRET-7731"}"#,
+            ],
+        ]);
+        let ended = rig.run(&mut planned, &mut model, false, usize::MAX);
+        assert!(ended.result.message.contains("declined"));
+        assert!(
+            !ended.ending.contains("SECRET-7731"),
+            "run ending={:?}; log={:?}",
+            ended.ending,
+            ended.note
+        );
+    }
+
+    #[test]
+    fn the_run_facts_keep_the_full_masked_reply() {
+        let mut rig = Rig::new();
+        let mut notes = Notes::default();
+        notes.set_about("I live at Wisteria Crescent");
+        let mut planned = task("type the secret");
+        planned.set_context(Context {
+            notes,
+            recent: Vec::new(),
+        });
+        let summary = format!(
+            "Typed SECRET-7731 at Wisteria Crescent and saved it. {}",
+            "The note is in Documents. ".repeat(6)
+        );
+        let reply = format!(r#"{{"done":"{summary}"}}"#);
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"The name is set"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"SECRET-7731"}"#,
+            ],
+            &[&reply],
+        ]);
+        let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+        let answer = ended.answer.expect("a done task has an answer");
+        assert!(
+            answer.chars().count() > SUMMARY_LIMIT,
+            "the whole reply, not the cut: {answer}"
+        );
+        assert!(!answer.contains("SECRET-7731"), "{answer}");
+        assert!(!answer.contains("Wisteria"), "{answer}");
+        assert!(answer.contains(activity_log::HIDDEN_TEXT), "{answer}");
+        assert!(answer.contains(activity_log::NOTE_TEXT), "{answer}");
+        // The ending is masked too, and keeps its framing.
+        let ending = ended.ending;
+        assert!(ending.starts_with("Done:"), "{ending}");
+        assert!(!ending.contains("SECRET-7731"), "{ending}");
+        assert!(!ending.contains("Wisteria"), "{ending}");
+        // The request is the remembered, masked form.
+        assert_eq!(
+            ended.request,
+            activity_log::remembered_instruction("type the secret", &planned.typed)
+        );
+        assert!(!ended.request.contains("SECRET-7731"), "{}", ended.request);
     }
 
     /// The pill's ending line hides the note's own words, and never blankets the
@@ -8304,9 +8601,16 @@ mod tests {
         let planned = task("fill the form");
         let no_target = |_: &Op| None;
         let said = |outcome, halt, stopped| {
-            ended(&planned.task, outcome, halt, stopped, &no_target)
-                .reply
-                .expect("every reason is spoken")
+            ended(
+                &planned.task,
+                outcome,
+                halt,
+                stopped,
+                &no_target,
+                &str::to_owned,
+            )
+            .reply
+            .expect("every reason is spoken")
         };
         let cases = [
             (
@@ -12658,9 +12962,12 @@ mod tests {
             false,
             usize::MAX,
         );
+        // The value of a refused write is not sent, so no masker knows it: the
+        // pill and the ending it becomes keep none of it.
         assert!(
-            ended.result.message.contains("secret-value"),
-            "the pill shows it"
+            !ended.result.message.contains("secret-value"),
+            "the pill keeps it: {}",
+            ended.result.message
         );
         assert_eq!(
             ended.note.as_deref(),
@@ -15251,6 +15558,333 @@ mod tests {
         assert_hidden(&lines, "4417");
     }
 
+    /// A user-supplied replacement for an occupied field is refused or times out
+    /// through the ordinary confirmation: no part of the value reaches the ending,
+    /// the reopened reply, the header or the log.
+    #[test]
+    fn explicit_long_overwrite_refusal_keeps_value_out_of_reopened_reply() {
+        use crate::run_view::{End, Ending, RunLog};
+        let mut failures = Vec::new();
+        for value in [
+            "PRIVATE-".repeat(10),
+            format!("{}x", "PRIVATE-".repeat(10)),
+            format!("PRIVATE-{}", "longer value ".repeat(12)),
+            "PRIVATE-multiline\nmore".to_owned(),
+        ] {
+            let prefix: String = value.chars().take(8).collect();
+            for explicit in [false, true] {
+                for answer in [Answer::Declined, Answer::TimedOut] {
+                    let mut rig = Rig::new();
+                    let notepad = &mut rig.desk.windows[1];
+                    notepad.texts = vec![(notepad.controls[0].0, "Dear Sam,".into())];
+                    let replacement = format!("Replace the contents of Notepad with {value}");
+                    let mut planned = task(if explicit { &replacement } else { "write it" });
+                    let text = value.replace('\n', "\\n");
+                    let mut model = model(&[
+                        &[
+                            r#"{"step":1,"goal":"Notepad is open"}"#,
+                            r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                        ],
+                        &[
+                            r#"{"step":2,"goal":"The list is written"}"#,
+                            &format!(
+                                r#"{{"act":2,"step":2,"do":"type","control":5,"text":"{text}"}}"#
+                            ),
+                        ],
+                    ]);
+                    let ended = rig.run_answering(&mut planned, &mut model, answer, usize::MAX);
+                    assert_eq!(rig.questions.len(), 1, "one question, {explicit}");
+                    // Nothing was written to the occupied field.
+                    assert_eq!(
+                        rig.desk.windows[1].texts[0].1, "Dear Sam,",
+                        "a refused write changed the field"
+                    );
+                    let says = if answer == Answer::Declined {
+                        "declined"
+                    } else {
+                        "no answer"
+                    };
+                    assert!(
+                        ended.result.message.contains(says),
+                        "{:?} does not say {says}",
+                        ended.result.message
+                    );
+                    assert!(
+                        ended
+                            .note
+                            .as_ref()
+                            .is_none_or(|note| !note.contains(&prefix)),
+                        "{:?}",
+                        ended.note
+                    );
+                    let mut log = RunLog::default();
+                    let now = std::time::Instant::now();
+                    log.begin(1, None, std::time::SystemTime::now(), now);
+                    log.end(
+                        1,
+                        Ending {
+                            end: End::Stopped,
+                            request: &ended.request,
+                            ending: &ended.ending,
+                            reply: ended.answer.as_deref(),
+                        },
+                        now,
+                    );
+                    log.begin(2, None, std::time::SystemTime::now(), now);
+                    log.show(1);
+                    let reopened = log.shown().expect("the reopened run");
+                    assert_eq!(reopened.id, 1);
+                    let recent = log.recent().nth(1).expect("the ended run");
+                    let shown = [
+                        ("reply", recent.shown_reply().to_owned()),
+                        ("ending", recent.ending.clone()),
+                        ("request", recent.request.clone()),
+                        ("reopened reply", reopened.shown_reply().to_owned()),
+                        ("reopened request", reopened.request.clone()),
+                    ];
+                    for (where_, text) in &shown {
+                        if text.contains(&prefix) {
+                            failures.push((explicit, answer, value.len(), *where_));
+                        }
+                    }
+                    if rig.log_lines().join(" ").contains(&prefix) {
+                        failures.push((explicit, answer, value.len(), "log"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "leaked: {failures:?}");
+    }
+
+    /// The planner's own Open preview (not quick open) is masked like the log
+    /// before it is shown, and nothing is opened when the user stops at it.
+    #[test]
+    fn stopped_planner_mail_preview_never_shows_draft() {
+        let mut rig = Rig::new();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Open a draft"}"#,
+            r#"{"act":1,"step":1,"do":"open","app":"mailto:?body=ReviewCanary"}"#,
+        ]]);
+        let ended = rig.run(
+            &mut task("Draft a note with ReviewCanary"),
+            &mut model,
+            false,
+            1,
+        );
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert_eq!(rig.previews.len(), 1, "{:?}", rig.previews);
+        assert!(
+            rig.actions().is_empty(),
+            "nothing was opened: {:?}",
+            rig.actions()
+        );
+        // The live row, read before any log entry can replace it.
+        let mut runs = crate::run_view::RunLog::default();
+        let now = std::time::Instant::now();
+        runs.begin(1, None, std::time::SystemTime::now(), now);
+        runs.preview(&rig.previews[0]);
+        let live = runs.shown().unwrap().steps[0].action.clone();
+        assert!(
+            !live.contains("ReviewCanary"),
+            "the live row shows the draft: {live}"
+        );
+        // The retained row, after the log's masked entries.
+        for entry in rig.logged.borrow().iter() {
+            runs.entry(entry);
+        }
+        runs.end(
+            1,
+            crate::run_view::Ending {
+                end: crate::run_view::End::Stopped,
+                request: &ended.request,
+                ending: &ended.ending,
+                reply: ended.answer.as_deref(),
+            },
+            now,
+        );
+        runs.begin(2, None, std::time::SystemTime::now(), now);
+        runs.show(1);
+        let kept = runs.shown().unwrap().steps.clone();
+        assert!(
+            kept.iter()
+                .all(|step| !step.action.contains("ReviewCanary")),
+            "the retained row keeps it: {kept:?}"
+        );
+        assert!(!rig.log_lines().join(" ").contains("ReviewCanary"));
+        assert!(!ended.request.contains("ReviewCanary"));
+    }
+
+    /// A refused or unanswered write keeps no part of its value in the reply or the
+    /// ending, whether it was short, long or multiline.
+    #[test]
+    fn declined_and_timed_out_writes_keep_proposals_out_of_reply() {
+        use crate::run_view::{End, Ending, RunLog};
+        let mut failures = Vec::new();
+        for value in [
+            "PRIVATE-multiline\nmore".to_owned(),
+            format!("{}x", "PRIVATE-".repeat(10)),
+            format!("Synthetic7731 {}", "test ".repeat(20)),
+        ] {
+            for answer in [Answer::Declined, Answer::TimedOut] {
+                let mut rig = Rig::new();
+                let notepad = &mut rig.desk.windows[1];
+                notepad.texts = vec![(notepad.controls[0].0, "Dear Sam,".into())];
+                let text = value.replace('\n', "\\n");
+                let mut model = model(&[
+                    &[
+                        r#"{"step":1,"goal":"Notepad is open"}"#,
+                        r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+                    ],
+                    &[
+                        r#"{"step":2,"goal":"The list is written"}"#,
+                        &format!(r#"{{"act":2,"step":2,"do":"type","control":5,"text":"{text}"}}"#),
+                    ],
+                ]);
+                let ended =
+                    rig.run_answering(&mut task("write it"), &mut model, answer, usize::MAX);
+                assert_eq!(rig.questions.len(), 1);
+                assert!(
+                    !rig.log_lines().join(" ").contains("PRIVATE-")
+                        && !rig.log_lines().join(" ").contains("Synthetic7731")
+                );
+                let mut log = RunLog::default();
+                let now = std::time::Instant::now();
+                log.begin(1, None, std::time::SystemTime::now(), now);
+                log.end(
+                    1,
+                    Ending {
+                        end: End::Stopped,
+                        request: &ended.request,
+                        ending: &ended.ending,
+                        reply: ended.answer.as_deref(),
+                    },
+                    now,
+                );
+                let recent = log.recent().next().unwrap();
+                let shown = recent.shown_reply();
+                let leaked = value
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+                    .get(..6)
+                    .is_some_and(|start| shown.contains(start) || recent.ending.contains(start));
+                if leaked {
+                    failures.push((answer, value.len()));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "leaked: {failures:?}");
+    }
+
+    /// A value a write proposed but never sent is masked from the request the header
+    /// and the recent row keep, through the run store and a reopen.
+    #[test]
+    fn declined_value_never_enters_header_or_recent() {
+        use crate::run_view::{End, Ending, RunLog};
+        let mut rig = Rig::new();
+        let notepad = &mut rig.desk.windows[1];
+        notepad.texts = vec![(notepad.controls[0].0, "Dear Sam,".into())];
+        let mut model = model(&[
+            &[
+                r#"{"step":1,"goal":"Notepad is open"}"#,
+                r#"{"act":1,"step":1,"do":"open","app":"Notepad"}"#,
+            ],
+            &[
+                r#"{"step":2,"goal":"The list is written"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":5,"text":"Synthetic7731"}"#,
+            ],
+        ]);
+        let ended = rig.run(
+            &mut task("Replace the contents of Notepad with Synthetic7731"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert!(
+            ended.result.message.contains("declined"),
+            "{}",
+            ended.result.message
+        );
+        assert!(
+            !ended.request.contains("Synthetic7731"),
+            "request={}; ending={}",
+            ended.request,
+            ended.ending
+        );
+        assert!(!rig.log_lines().join(" ").contains("Synthetic7731"));
+        let mut runs = RunLog::default();
+        let now = std::time::Instant::now();
+        runs.begin(1, None, std::time::SystemTime::now(), now);
+        runs.end(
+            1,
+            Ending {
+                end: End::Stopped,
+                request: &ended.request,
+                ending: &ended.ending,
+                reply: ended.answer.as_deref(),
+            },
+            now,
+        );
+        assert!(
+            !runs
+                .recent()
+                .next()
+                .unwrap()
+                .request
+                .contains("Synthetic7731")
+        );
+        runs.begin(2, None, std::time::SystemTime::now(), now);
+        runs.show(1);
+        let shown = runs.shown().expect("the reopened run");
+        assert!(
+            !shown.request.contains("Synthetic7731"),
+            "the reopened header keeps it: {}",
+            shown.request
+        );
+    }
+
+    /// The preview for the next click names its control as the log does: text
+    /// typed in an earlier step never comes back through a label that echoes it.
+    #[test]
+    fn prior_typed_text_never_appears_in_next_click_preview() {
+        let secret = "meet me at 5, code 4417";
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Messages",
+            &[(Role::Edit, "Message"), (Role::Button, secret)],
+            &rig.log,
+        );
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"The message is written"}"#,
+            &format!(r#"{{"act":1,"step":1,"do":"type","control":1,"text":"{secret}"}}"#),
+            r#"{"step":2,"goal":"The message is pinned"}"#,
+            r#"{"act":2,"step":2,"do":"click","control":2,"confirm":"Check first"}"#,
+            r#"{"done":"Pinned."}"#,
+        ]])
+        .lines(&[r#"{"done":"Pinned."}"#]);
+        let ended = rig.run(
+            &mut task(&format!("type {secret} into the message box and pin it")),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert!(!ended.request.contains("4417"));
+        assert!(!rig.log_lines().join(" ").contains("4417"));
+        let mut runs = crate::run_view::RunLog::default();
+        runs.begin(
+            1,
+            None,
+            std::time::SystemTime::now(),
+            std::time::Instant::now(),
+        );
+        runs.preview(&rig.previews[0]);
+        assert!(!runs.shown().unwrap().steps[0].action.contains("4417"));
+        runs.entry(&rig.logged.borrow()[0]);
+        runs.preview(&rig.previews[1]);
+        let seen = &runs.shown().unwrap().steps.last().unwrap().action;
+        assert!(!seen.contains("4417"), "{seen}; log={:?}", rig.log_lines());
+    }
+
     /// Text typed one character key at a time is remembered like typed text.
     #[test]
     fn text_typed_key_by_key_is_hidden_in_a_later_label() {
@@ -17735,6 +18369,7 @@ mod tray {
     use crate::{
         correction::CorrectionLine,
         live::{self, TargetWindow},
+        run_view::RunFacts,
         shell::PendingClarification,
     };
     use howlpc::{
@@ -18461,6 +19096,8 @@ mod tray {
         note: Option<String>,
         /// See [`Ended::reply`].
         reply: Option<&'static str>,
+        /// See [`RunFacts`], for the app window's run view.
+        run: Option<RunFacts>,
         /// See [`Ended::pill`].
         pill: Option<String>,
         /// The "Which one?" question a no-model open asked, until it is answered.
@@ -18506,6 +19143,7 @@ mod tray {
             self.note = None;
             self.reply = None;
             self.pill = None;
+            self.run = None;
             let waiting = self.asked.take(
                 target.map_or(0, |target| target.hwnd),
                 answer,
@@ -18790,6 +19428,11 @@ mod tray {
             self.pill.take()
         }
 
+        /// The run view's facts for the last task (see [`RunFacts`]).
+        pub fn take_run(&mut self) -> Option<RunFacts> {
+            self.run.take()
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn plan(
             &mut self,
@@ -18800,6 +19443,21 @@ mod tray {
             status: &dyn Fn(&str),
             corrections: &CorrectionLine,
         ) -> (Option<TargetWindow>, StepResult, bool) {
+            // A test's offline handoff: real masked facts and a cut ending, with no
+            // model and no desktop, so the replay handoff can be checked on its own.
+            #[cfg(test)]
+            if task.request == OFFLINE_HANDOFF {
+                let summary = format!("Saved. {}END", "More. ".repeat(24));
+                let cut = shell::brief(&summary, 120);
+                self.run = Some(RunFacts {
+                    request: "finish the saved task".into(),
+                    ending: cut.clone(),
+                    reply: Some(summary),
+                });
+                let result =
+                    super::quick_result(StepOutcome::Completed(Verification::Verified), cut);
+                return (None, result, false);
+            }
             // While this task runs, the tray hands it what the user types or says. It
             // opens before the model loads, so a correction given meanwhile is kept.
             let _taking = corrections.taking();
@@ -18927,6 +19585,11 @@ mod tray {
             self.note = ended.note;
             self.reply = ended.reply;
             self.pill = ended.pill;
+            self.run = Some(RunFacts {
+                request: ended.request,
+                ending: ended.ending,
+                reply: ended.answer,
+            });
             if !ended.asked
                 && let Some(task) = remembered(&task, &ended.result)
             {

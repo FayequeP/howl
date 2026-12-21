@@ -1531,10 +1531,15 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+/// What a watcher is: one callback per recorded entry, from any thread.
+type Sink = std::sync::Arc<dyn Fn(&Entry) + Send + Sync>;
+
 /// The log file. The tray's window thread and its command thread both write to it.
 pub struct ActivityLog {
     path: Option<PathBuf>,
     lock: Mutex<()>,
+    /// Entries as they are recorded, for the app window's run view.
+    sink: Mutex<Option<Sink>>,
 }
 
 impl ActivityLog {
@@ -1542,6 +1547,7 @@ impl ActivityLog {
         Self {
             path,
             lock: Mutex::new(()),
+            sink: Mutex::new(None),
         }
     }
 
@@ -1576,8 +1582,21 @@ impl ActivityLog {
         Ok(())
     }
 
+    /// Watch every entry recorded from now on, from any thread.
+    pub fn watch(&self, sink: Sink) {
+        *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
     /// Record an entry; a log that cannot be written never stops a command.
     pub fn record(&self, entry: Entry) {
+        let sink = self
+            .sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink(&entry);
+        }
         let _ = self.append(&entry);
     }
 
@@ -2557,6 +2576,24 @@ mod tests {
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A watched log hands each entry on as it records it, from any thread, and
+    /// still writes the file.
+    #[test]
+    fn a_watched_log_hands_each_entry_on() {
+        let (log, path) = temp_log("watch");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = seen.clone();
+        log.watch(std::sync::Arc::new(move |entry: &Entry| {
+            kept.lock().unwrap().push(entry.clone());
+        }));
+        let entry = Entry::note("stopped by you");
+        log.record(entry.clone());
+        assert_eq!(*seen.lock().unwrap(), std::slice::from_ref(&entry));
+        let text = std::fs::read_to_string(&path).expect("the log file");
+        assert!(text.contains(&entry.line()), "{text}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

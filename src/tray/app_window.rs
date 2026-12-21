@@ -541,7 +541,7 @@ mod ui {
     }
 
     use super::*;
-    use crate::{models_picker, models_window, wolf};
+    use crate::{models_picker, models_window, run_view, wolf};
     use std::{cell::RefCell, mem::size_of, rc::Rc};
     use windows::{
         Win32::{
@@ -668,8 +668,14 @@ mod ui {
 
     impl AppWindow {
         /// Make the window, hidden. It is shown only when the user opens it.
-        /// `log` is the activity log file the sections read, if there is one.
-        pub fn create(events: Events, dpi: i32, log: Option<std::path::PathBuf>) -> Option<Self> {
+        /// `log` is the activity log file the sections read, if there is one, and
+        /// `runs` is the run view's one store.
+        pub fn create(
+            events: Events,
+            dpi: i32,
+            log: Option<std::path::PathBuf>,
+            runs: std::sync::Arc<run_view::Runs>,
+        ) -> Option<Self> {
             unsafe {
                 let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
                 // The wolf, as the tray icon has it, in both caption sizes.
@@ -692,7 +698,7 @@ mod ui {
                     ..Default::default()
                 };
                 let _ = RegisterClassExW(&class);
-                let mut app = App::new(dpi)?;
+                let mut app = App::new(dpi, runs)?;
                 app.sections.log = crate::log_view::LogState::new(log);
                 let state = Box::new(State {
                     events,
@@ -796,6 +802,15 @@ mod ui {
             }
         }
 
+        /// Show the Home page, where the runs are: Details asks for one.
+        pub fn show_home(self) {
+            if let Some(app) = app_of(self.window)
+                && let Ok(mut app) = app.try_borrow_mut()
+            {
+                app.set_section(Section::Home);
+            }
+        }
+
         /// Hide it. Everything it holds is kept for the next open.
         pub fn hide(self) {
             unsafe {
@@ -823,6 +838,17 @@ mod ui {
             }
         }
 
+        /// Repaint the run view if a run changed or another second passed. Only
+        /// repaints: it never brings the window forward.
+        pub fn note_runs(self) {
+            let panel = app_of(self.window)
+                .and_then(|app| app.try_borrow().ok())
+                .and_then(|app| app.run_view);
+            if let Some(panel) = panel {
+                panel.refresh();
+            }
+        }
+
         /// Which section is shown.
         #[cfg(test)]
         pub fn section(self) -> Option<Section> {
@@ -833,6 +859,14 @@ mod ui {
         #[cfg_attr(not(test), allow(dead_code))]
         pub fn status(self) -> Option<Status> {
             app_of(self.window).and_then(|app| app.try_borrow().ok().map(|app| app.status.clone()))
+        }
+
+        /// The Home page's run view, for tests.
+        #[cfg(test)]
+        pub fn run_view(self) -> Option<run_view::Panel> {
+            app_of(self.window)
+                .and_then(|app| app.try_borrow().ok())
+                .and_then(|app| app.run_view)
         }
 
         /// The embedded picker, for tests.
@@ -954,6 +988,10 @@ mod ui {
         run: HWND,
         talk: HWND,
         picker: HWND,
+        /// The Home page's run view, its own child window.
+        run_view: Option<run_view::Panel>,
+        /// The runs it shows.
+        runs: std::sync::Arc<run_view::Runs>,
         /// The Activity page's search box, hidden in the other sections.
         search: HWND,
         /// What the Activity log and Settings sections remember between paints.
@@ -963,7 +1001,7 @@ mod ui {
     }
 
     impl App {
-        fn new(dpi: i32) -> Option<Self> {
+        fn new(dpi: i32, runs: std::sync::Arc<run_view::Runs>) -> Option<Self> {
             Some(Self {
                 window: HWND::default(),
                 dpi,
@@ -982,6 +1020,8 @@ mod ui {
                 run: HWND::default(),
                 talk: HWND::default(),
                 picker: HWND::default(),
+                run_view: None,
+                runs,
                 search: HWND::default(),
                 sections: crate::log_view::Sections::default(),
                 hover: None,
@@ -1039,6 +1079,13 @@ mod ui {
                     true,
                 )
                 .ok();
+                if let Some(panel) = self.run_view {
+                    let shown = self.section == Section::Home;
+                    panel.show(shown);
+                    if shown {
+                        panel.place(layout.content);
+                    }
+                }
                 // The command row belongs to Home: in the other sections the page's
                 // own content starts where it would be, so it is hidden, not covered.
                 let home = self.section == Section::Home;
@@ -1599,6 +1646,12 @@ mod ui {
                         let layout = app.layout();
                         app.picker =
                             models_window::embed(hwnd, layout.content, app.dpi).unwrap_or_default();
+                        app.run_view = run_view::Panel::create(
+                            hwnd,
+                            layout.content,
+                            app.dpi,
+                            app.runs.clone(),
+                        );
                         app.layout_children();
                     }
                 }
@@ -2077,7 +2130,13 @@ mod ui_tests {
     }
 
     fn open_with_log(dpi: i32, log: Option<PathBuf>) -> AppWindow {
-        let window = AppWindow::create(Events::default(), dpi, log).expect("the app window");
+        let window = AppWindow::create(
+            Events::default(),
+            dpi,
+            log,
+            std::sync::Arc::new(crate::run_view::Runs::default()),
+        )
+        .expect("the app window");
         window.open();
         window
     }
@@ -2174,7 +2233,13 @@ mod ui_tests {
             WindowsAndMessaging::{IsDialogMessageW, MSG, SetWindowTextW},
         };
         let events = Events::default();
-        let window = AppWindow::create(events.clone(), 96, None).expect("the app window");
+        let window = AppWindow::create(
+            events.clone(),
+            96,
+            None,
+            std::sync::Arc::new(crate::run_view::Runs::default()),
+        )
+        .expect("the app window");
         window.open();
         let edit = window.command();
         let msg = MSG {
@@ -2209,13 +2274,96 @@ mod ui_tests {
     }
 
     #[test]
+    fn enter_in_reply_never_submits_a_home_draft() {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_RETURN, VK_TAB},
+            WindowsAndMessaging::{IsDialogMessageW, MSG, SetWindowTextW},
+        };
+        let events = Events::default();
+        let runs = std::sync::Arc::new(crate::run_view::Runs::default());
+        let window =
+            AppWindow::create(events.clone(), 96, None, runs.clone()).expect("the app window");
+        window.open();
+        {
+            let now = std::time::Instant::now();
+            let mut log = runs.lock();
+            log.begin(1, None, std::time::SystemTime::now(), now);
+            log.end(
+                1,
+                crate::run_view::Ending::of(crate::run_view::End::Done, "A full reply."),
+                now,
+            );
+        }
+        window.note_runs();
+        let reply = window.run_view().expect("the run panel").reply();
+        // Opening queued its own events: only what the keys do is checked.
+        let _ = events.take();
+        let press = |hwnd, key: u16| {
+            let msg = MSG {
+                hwnd,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(key as usize),
+                ..Default::default()
+            };
+            unsafe {
+                let _ =
+                    window.dialog_message(&msg) || IsDialogMessageW(window.hwnd(), &msg).as_bool();
+            }
+            pump();
+        };
+        unsafe {
+            let _ = SetWindowTextW(window.command(), windows::core::w!("old fixture"));
+            let _ = SetFocus(Some(reply));
+            assert_eq!(GetFocus(), reply, "the read-only reply has the focus");
+        }
+        press(reply, VK_RETURN.0);
+        let queued = events.take();
+        assert!(
+            !queued.iter().any(|event| matches!(event, Event::Run(_))),
+            "Enter in the reply submitted the Home draft: {queued:?}"
+        );
+        // Tab still enters and leaves the reply.
+        unsafe {
+            let _ = SetFocus(Some(window.command()));
+        }
+        let mut reached = false;
+        for _ in 0..8 {
+            press(unsafe { GetFocus() }, VK_TAB.0);
+            reached |= unsafe { GetFocus() } == reply;
+            if reached {
+                break;
+            }
+        }
+        assert!(reached, "Tab reaches the reply");
+        press(reply, VK_TAB.0);
+        assert_ne!(unsafe { GetFocus() }, reply, "Tab leaves the reply");
+        // Enter in the command box still runs the draft, once.
+        unsafe {
+            let _ = SetFocus(Some(window.command()));
+        }
+        press(unsafe { GetFocus() }, VK_RETURN.0);
+        let runs: Vec<Event> = events
+            .take()
+            .into_iter()
+            .filter(|event| matches!(event, Event::Run(_)))
+            .collect();
+        unsafe { SendMessageW(window.hwnd(), WM_CLOSE, None, None) };
+        assert_eq!(
+            runs,
+            vec![Event::Run("old fixture".into())],
+            "Enter in the command box runs the draft once"
+        );
+    }
+
+    #[test]
     fn enter_in_settings_does_not_run_the_hidden_command() {
         use windows::Win32::UI::{
             Input::KeyboardAndMouse::{GetFocus, VK_RETURN},
             WindowsAndMessaging::{IsDialogMessageW, MSG, SetWindowTextW},
         };
         let events = Events::default();
-        let window = AppWindow::create(events.clone(), 96, None).expect("the app window");
+        let window = AppWindow::create(events.clone(), 96, None, std::sync::Arc::default())
+            .expect("the app window");
         window.open();
         // A command the user ran earlier stays in the box.
         unsafe {

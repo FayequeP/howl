@@ -37,6 +37,7 @@ use crate::{
     push_to_talk::IdleVoice,
     reply_speech,
     reply_speech::Speaking,
+    run_view::RunFacts,
     safety_controls::{
         GuardedPresenter, PREVIEW_DWELL, PREVIEW_LIMIT, StopCheck, TaskControls,
         question::Question as Shown,
@@ -125,6 +126,8 @@ pub(super) struct Update {
 pub(super) enum UpdateKind {
     CaptureStarted,
     Released,
+    /// The words a command was accepted with, for the app window's run view.
+    Accepted,
     Preview(Preview),
     /// What a saved-task replay is doing, with the wolf to show.
     Wolf(WolfState, String),
@@ -146,6 +149,8 @@ pub(super) struct Finished {
     /// The ending line for the pill in full, where `detail` is cut short, already
     /// masked as the activity log masks typed text.
     pub pill: Option<String>,
+    /// The masked request, ending and whole reply, for the app window's run view.
+    pub run: Option<RunFacts>,
     pub clarification: Option<PendingClarification>,
     pub confirmation: Option<ConfirmationDetail>,
     pub bounds: Option<Bounds>,
@@ -173,6 +178,7 @@ impl Finished {
             outcome: None,
             detail: detail.into(),
             pill: None,
+            run: None,
             clarification: None,
             confirmation: None,
             bounds: None,
@@ -193,6 +199,7 @@ impl Finished {
             outcome: Some(result.outcome),
             detail: result.message,
             pill: None,
+            run: None,
             clarification: result.clarification,
             confirmation: result.confirmation,
             bounds: result.bounds,
@@ -216,6 +223,12 @@ impl Finished {
     /// Show `pill` in full on the pill instead of the cut-short detail.
     fn with_pill(mut self, pill: Option<String>) -> Self {
         self.pill = pill.or(self.pill);
+        self
+    }
+
+    /// Keep the masked request, ending and whole reply for the run view.
+    fn with_run(mut self, run: Option<RunFacts>) -> Self {
+        self.run = run.or(self.run);
         self
     }
 
@@ -722,6 +735,7 @@ fn work(
             Finished::from_task(target, result, question)
                 .with_speech(tasks.take_reply())
                 .with_pill(tasks.take_pill())
+                .with_run(tasks.take_run())
         };
         let finished = match request.job {
             Job::Background(typed) => {
@@ -897,6 +911,10 @@ fn work(
                             .unwrap_or(early::Found::Nothing);
                         drop(opened);
                         let text = previewed(&heard, &mut presenter);
+                        // The run view hears the words too, before the first step.
+                        if !text.trim().is_empty() {
+                            post(UpdateKind::Accepted);
+                        }
                         let finished = instruct(
                             text,
                             true,
@@ -969,9 +987,12 @@ fn finish_replay(
     if let Some(note) = tasks.take_note() {
         log(Entry::note(&note));
     }
+    let facts = tasks.take_run();
     Finished {
         wolf: ran.finished.wolf.filter(|_| !result.executed_any),
-        ..Finished::from_task(target, result, question).with_speech(tasks.take_reply())
+        ..Finished::from_task(target, result, question)
+            .with_speech(tasks.take_reply())
+            .with_run(facts)
     }
 }
 
@@ -1213,5 +1234,42 @@ mod tests {
             drive: false,
         };
         assert_eq!(presenter.about_to_act(&preview), Proceed::Stop);
+    }
+
+    /// A replay handoff returns the planner's masked facts, not just the cut
+    /// fallback: the full reply stays with the run it belongs to.
+    #[test]
+    fn opus_c_replay_handoff_keeps_planner_facts() {
+        let controls = TaskControls::new(crate::activity_log::ActivityLog::new(None));
+        let mut presenter = LivePresenter {
+            show: &|_| {},
+            stopped: &|| false,
+            controls: &controls,
+            preview: false,
+            drive: false,
+        };
+        let mut tasks = planner::Tasks::new(SharedModel::default());
+        let ran = skills::Ran {
+            finished: Finished::without_action(None, "could not find step"),
+            rest: Some(planner::task(planner::OFFLINE_HANDOFF)),
+        };
+        let finished = finish_replay(
+            ran,
+            &mut tasks,
+            &mut presenter,
+            &|_| {},
+            &mut |_| None,
+            &|_| {},
+            &|| false,
+            &|_| {},
+            &CorrectionLine::default(),
+        );
+        let reply = finished.run.as_ref().and_then(|run| run.reply.as_deref());
+        assert!(
+            reply.is_some_and(|text| text.ends_with("END")),
+            "run reply={reply:?}, fallback={:?}, left in planner={:?}",
+            finished.detail,
+            tasks.take_run()
+        );
     }
 }

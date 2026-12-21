@@ -706,7 +706,8 @@ mod tests {
 
     #[test]
     fn the_search_box_shows_a_visible_cue_when_empty() {
-        let window = AppWindow::create(Events::default(), 96, None).expect("the app window");
+        let window = AppWindow::create(Events::default(), 96, None, std::sync::Arc::default())
+            .expect("the app window");
         window.open();
         let (width, height) = client(window);
         click(window, layout(width, height, 96, Section::Home).nav[1].1);
@@ -731,7 +732,8 @@ mod tests {
 
     #[test]
     fn the_search_box_sends_enter_to_itself_not_to_run() {
-        let window = AppWindow::create(Events::default(), 96, None).expect("the app window");
+        let window = AppWindow::create(Events::default(), 96, None, std::sync::Arc::default())
+            .expect("the app window");
         window.open();
         let edit = window.search();
         assert!(!edit.is_invalid(), "the search box is made");
@@ -786,7 +788,8 @@ mod tests {
         };
         let path = temp_log("refresh");
         let window =
-            AppWindow::create(Events::default(), 96, Some(path.clone())).expect("the app window");
+            AppWindow::create(Events::default(), 96, Some(path.clone()), std::sync::Arc::default())
+                .expect("the app window");
         window.open();
         let (width, height) = client(window);
         click(window, layout(width, height, 96, Section::Home).nav[1].1);
@@ -839,7 +842,8 @@ mod tests {
         let path = temp_log("commands");
         let events = Events::default();
         let window =
-            AppWindow::create(events.clone(), 96, Some(path.clone())).expect("the app window");
+            AppWindow::create(events.clone(), 96, Some(path.clone()), std::sync::Arc::default())
+                .expect("the app window");
         window.open();
         let (width, height) = client(window);
         click(window, layout(width, height, 96, Section::Home).nav[1].1);

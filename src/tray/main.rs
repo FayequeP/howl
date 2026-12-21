@@ -62,6 +62,9 @@ mod push_to_talk;
 mod reply_speech;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
+mod run_view;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod safety_controls;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
