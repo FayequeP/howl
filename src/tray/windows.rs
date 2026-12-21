@@ -115,7 +115,8 @@ const STOP_EVENT: u32 = WM_APP + 7;
 /// The first Esc of a double tap, so the pill can say the second one stops.
 const ESC_WAITING: u32 = WM_APP + 8;
 /// The pill's Details link: open the app window on that run, given in wparam.
-pub(super) const RUN_DETAILS: u32 = WM_APP + 9;
+/// It must share its id with nothing: the safety controls use WM_APP + 9 to 14.
+pub(super) const RUN_DETAILS: u32 = WM_APP + 20;
 const HOTKEY: i32 = 1;
 const STOP_WHILE_HELD_HOTKEY: i32 = 3;
 /// A press of the shortcut released within this time opens the typed box instead of
@@ -4463,6 +4464,9 @@ mod tests {
 
     #[test]
     fn every_message_id_is_its_own() {
+        // Every message posted to the command window: the tray's own, the run
+        // view's Details, and the safety controls' (their box loop answers
+        // these too).
         let ids = [
             TRAY_CALLBACK,
             TRAY_EVENT,
@@ -4473,6 +4477,8 @@ mod tests {
             STOP_EVENT,
             ESC_WAITING,
             RUN_DETAILS,
+            crate::safety_controls::native::PAUSE_EVENT,
+            crate::safety_controls::native::RESUME_EVENT,
         ];
         for (index, id) in ids.iter().enumerate() {
             assert!(
@@ -5361,6 +5367,38 @@ $form.Controls.Add($edit)
             })
         }
         .expect("start the tray")
+    }
+
+    #[test]
+    fn a_user_pause_never_opens_home() {
+        let mut app = test_app();
+        app.open_app_window();
+        app.voice_status = Status::Working;
+        app.active_request = 7;
+        app.last_request = 7;
+        app.controls.active.store(7, Ordering::SeqCst);
+        app.runs
+            .lock()
+            .begin(7, "click Send", None, SystemTime::now(), Instant::now());
+        app.app_refresh();
+        let window = app.app_window.expect("the app window");
+        window.hide();
+        assert!(!window.is_visible());
+        // The hook's real pause: the latch is set, and only the message comes in.
+        app.controls.pause.arm();
+        app.controls.pause.touched();
+        unsafe {
+            PostMessageW(Some(app.command), safety::PAUSE_EVENT, WPARAM(0), LPARAM(0))
+                .expect("the pause message");
+            PostQuitMessage(0);
+            app.pump().expect("the pump");
+        }
+        assert!(
+            !window.is_visible(),
+            "a pause opened Home (PAUSE_EVENT {} is RUN_DETAILS {})",
+            safety::PAUSE_EVENT,
+            RUN_DETAILS
+        );
     }
 
     #[test]

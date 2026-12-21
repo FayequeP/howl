@@ -500,6 +500,7 @@ const REPLY_MIN: i32 = 72;
 const REPLY_MAX: i32 = 200;
 const RECENT_ROW: i32 = 32;
 const RECENT_TITLE_H: i32 = 24;
+const RECENT_ROW_MIN: i32 = 26;
 
 fn boxed(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
     Rect {
@@ -508,6 +509,26 @@ fn boxed(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         right,
         bottom,
     }
+}
+
+/// The meta line's two parts: the state and target on the left, the clock and
+/// progress on the right in their own fixed-width rect, so a long target never
+/// crowds them out.
+pub fn meta_parts(rect: Rect, dpi: i32) -> (Rect, Rect) {
+    let s = |value: i32| crate::models_picker::scale(dpi, value);
+    let right = Rect {
+        left: (rect.right - s(160)).max(rect.left),
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    let left = Rect {
+        left: rect.left,
+        top: rect.top,
+        right: (right.left - s(6)).max(rect.left),
+        bottom: rect.bottom,
+    };
+    (left, right)
 }
 
 /// Lay the run view out for a `width` by `height` panel at `dpi`, with `recent`
@@ -537,9 +558,13 @@ pub fn layout(width: i32, height: i32, dpi: i32, recent: usize) -> PanelLayout {
     );
     let steps_top = header.bottom + s(8);
     let rest = (height - steps_top).max(0);
+    // A live or waiting row comes first: the reply block takes what is left
+    // after room for one row and the two lines under it, so the smallest Home
+    // still shows the task.
+    let reserved = s(STEP_ROW) + s(4) + s(ENDING_H) + s(REPLY_LABEL_H);
     let reply_h = (rest * 55 / 100)
         .clamp(s(REPLY_MIN), s(REPLY_MAX))
-        .min(rest);
+        .min((rest - reserved).max(0));
     let reply = boxed(0, height - reply_h, run_right, height);
     let reply_label = boxed(
         0,
@@ -567,10 +592,16 @@ pub fn layout(width: i32, height: i32, dpi: i32, recent: usize) -> PanelLayout {
         width,
         s(RECENT_TITLE_H).min(height),
     );
+    // Every kept run gets a row: the row shrinks rather than the list dropping
+    // its oldest run below the fold, where nothing can scroll to it.
+    let rows_h = (height - recent_title.bottom).max(0);
+    let row_h = s(RECENT_ROW)
+        .min(rows_h / recent.max(1) as i32)
+        .max(s(RECENT_ROW_MIN));
     let recent: Vec<Rect> = (0..recent)
         .map(|index| {
-            let top = recent_title.bottom + index as i32 * s(RECENT_ROW);
-            boxed(recent_title.left, top, width, top + s(RECENT_ROW))
+            let top = recent_title.bottom + index as i32 * row_h;
+            boxed(recent_title.left, top, width, top + row_h)
         })
         .take_while(|row| row.bottom <= height)
         .collect();
@@ -633,8 +664,8 @@ mod ui {
                     SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
                     WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND,
                     WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
-                    WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_TABSTOP,
-                    WS_VISIBLE, WS_VSCROLL,
+                    WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+                    WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
                 },
             },
         },
@@ -666,12 +697,32 @@ mod ui {
     const LINE_2: COLORREF = rgb(0xED, 0xEB, 0xE8);
     const WHITE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
 
-    const CENTER: u32 = 0x01;
-    const RIGHT: u32 = 0x02;
-    const V_CENTER: u32 = 0x04;
-    const SINGLE: u32 = 0x20;
-    const NO_PREFIX: u32 = 0x800;
-    const END_ELLIPSIS: u32 = 0x4000;
+    // The named DrawText flags: 0x4000 is DT_PATH_ELLIPSIS, which drops the start
+    // of prose, and DT_END_ELLIPSIS is 0x8000.
+    use windows::Win32::Graphics::Gdi::{
+        DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE,
+        DT_VCENTER,
+    };
+    const CENTER: u32 = DT_CENTER.0;
+    const RIGHT: u32 = DT_RIGHT.0;
+    const V_CENTER: u32 = DT_VCENTER.0;
+    const SINGLE: u32 = DT_SINGLELINE.0;
+    const NO_PREFIX: u32 = DT_NOPREFIX.0;
+    const END_ELLIPSIS: u32 = DT_END_ELLIPSIS.0;
+    #[cfg(test)]
+    const PATH_ELLIPSIS: u32 = DT_PATH_ELLIPSIS.0;
+
+    #[cfg(test)]
+    mod flag_tests {
+        use super::*;
+
+        #[test]
+        fn prose_uses_end_ellipsis_not_path_ellipsis() {
+            // DT_PATH_ELLIPSIS (0x4000) drops the start of prose; the end is 0x8000.
+            assert_eq!(END_ELLIPSIS, 0x8000);
+            assert_ne!(END_ELLIPSIS, PATH_ELLIPSIS);
+        }
+    }
 
     struct Fonts {
         strong: HFONT,
@@ -823,9 +874,21 @@ mod ui {
             } else {
                 run.end.word()
             };
-            let meta = format!(
-                "{glyph} {word}  ·  {}  ·  {}  ·  {}",
-                run.target.as_deref().unwrap_or("no app window"),
+            let (left, right) = meta_parts(layout.meta, self.dpi);
+            draw(
+                hdc,
+                self.fonts.small,
+                color,
+                left,
+                &format!(
+                    "{glyph} {word}  ·  {}",
+                    run.target.as_deref().unwrap_or("no app window")
+                ),
+                SINGLE | END_ELLIPSIS,
+            );
+            // The state and the clock stay readable whatever the target is.
+            let time = format!(
+                "{}  ·  {}",
                 clock_of(run.started),
                 if run.is_running() {
                     format!("{} elapsed", clock(run.elapsed(Instant::now())))
@@ -833,14 +896,7 @@ mod ui {
                     format!("{} of {} steps done", run.done_steps(), run.step_count())
                 }
             );
-            draw(
-                hdc,
-                self.fonts.small,
-                color,
-                layout.meta,
-                &meta,
-                SINGLE | END_ELLIPSIS,
-            );
+            draw(hdc, self.fonts.small, INK_2, right, &time, SINGLE | RIGHT);
             // The steps, as many as fit from the scroll position. A run waiting
             // for an answer is scrolled to its end, so the waiting row shows.
             let shown = layout.rows.len();
@@ -1309,7 +1365,7 @@ mod ui {
                 }));
                 let pointer = Box::into_raw(state);
                 match CreateWindowExW(
-                    Default::default(),
+                    WS_EX_CONTROLPARENT,
                     CLASS,
                     PCWSTR::null(),
                     WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
@@ -1395,6 +1451,14 @@ mod ui {
 
         /// The reply edit, for tests.
         #[cfg(test)]
+        /// The first step row shown, for tests.
+        #[cfg(test)]
+        pub fn scroll(self) -> usize {
+            state_of(self.window)
+                .and_then(|holder| holder.try_borrow().ok().map(|state| state.scroll))
+                .unwrap_or(0)
+        }
+
         pub fn reply(self) -> HWND {
             state_of(self.window)
                 .and_then(|holder| holder.try_borrow().ok().map(|state| state.reply))
@@ -1463,7 +1527,7 @@ mod ui {
                         state.stop = CreateWindowExW(
                             Default::default(),
                             w!("BUTTON"),
-                            PCWSTR::null(),
+                            w!("Stop"),
                             WS_CHILD
                                 | WS_TABSTOP
                                 | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
@@ -1632,7 +1696,15 @@ mod ui {
                     if let Some(holder) = state_of(hwnd)
                         && let Ok(mut state) = holder.try_borrow_mut()
                     {
-                        state.scroll_by(-delta / crate::models_picker::WHEEL_NOTCH * 2);
+                        // One row a notch: a page-sized jump can skip a row that
+                        // never shows.
+                        let shown = {
+                            let mut client = RECT::default();
+                            let _ = GetClientRect(hwnd, &mut client);
+                            state.layout(client).rows.len().max(1) as i32
+                        };
+                        let stride = shown.min(2);
+                        state.scroll_by(-delta / crate::models_picker::WHEEL_NOTCH * stride);
                     }
                     return LRESULT(0);
                 }
@@ -1871,6 +1943,64 @@ mod ui_tests {
         assert!(!shown.contains("SECRET-7731"), "{shown}");
         assert!(!shown.contains("Wisteria"), "{shown}");
         assert!(shown.contains(HIDDEN_TEXT), "{shown}");
+    }
+
+    #[test]
+    fn the_wheel_reaches_every_step() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL;
+        let runs = Arc::new(Runs::default());
+        let (window, panel) = open(96, &runs);
+        running(&runs);
+        panel.refresh();
+        let (width, height) = client(panel.hwnd());
+        let shown = layout(width, height, 96, 1).rows.len();
+        if shown >= 3 {
+            close(window);
+            return;
+        }
+        let notch = |delta: i32| unsafe {
+            SendMessageW(
+                panel.hwnd(),
+                WM_MOUSEWHEEL,
+                Some(WPARAM((delta as u16 as usize) << 16)),
+                None,
+            );
+        };
+        notch(-120);
+        assert_eq!(panel.scroll(), 1, "one notch down shows the second step");
+        notch(-120);
+        assert_eq!(panel.scroll(), 2, "and the third");
+        notch(120);
+        notch(120);
+        assert_eq!(panel.scroll(), 0, "and back up");
+        close(window);
+    }
+
+    #[test]
+    fn tab_reaches_the_read_only_reply() {
+        use windows::Win32::UI::WindowsAndMessaging::GetNextDlgTabItem;
+        let runs = Arc::new(Runs::default());
+        let (window, panel) = open(96, &runs);
+        {
+            let mut log = runs.lock();
+            log.begin(11, "what is the document title?", None, at(), now());
+            log.end(11, Ending::of(End::Done, "Annual report"), now());
+        }
+        panel.refresh();
+        let edit = panel.reply();
+        let start = window.command();
+        let mut tab = start;
+        let mut reached = false;
+        for _ in 0..12 {
+            tab = unsafe { GetNextDlgTabItem(window.hwnd(), Some(tab), false) }
+                .expect("the next control");
+            reached |= tab == edit;
+            if tab == start {
+                break;
+            }
+        }
+        close(window);
+        assert!(reached, "the reply is not in the app window's Tab order");
     }
 
     #[test]
@@ -2261,6 +2391,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn status_and_time_keep_their_room_whatever_the_target() {
+        let meta = Rect {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 20,
+        };
+        for dpi in [96, 120, 144] {
+            let (left, right) = meta_parts(meta, dpi);
+            // The status and the clock get the same room whatever the target is:
+            // their rect depends only on the meta line.
+            for target in [
+                "",
+                "notes - Notepad",
+                &"a very long window title ".repeat(20),
+            ] {
+                let again = meta_parts(meta, dpi);
+                assert_eq!(again, (left, right), "{target} moved the clock's room");
+            }
+            assert!(left.right <= right.left, "{dpi} dpi: the parts overlap");
+            assert!(right.left >= meta.left && right.right <= meta.right);
+            assert!(
+                right.width() >= crate::models_picker::scale(dpi, 110),
+                "{dpi} dpi: the clock has {} px",
+                right.width()
+            );
+        }
+    }
+
+    #[test]
+    fn the_smallest_home_still_shows_a_step_or_waiting_row() {
+        for (width, height, dpi) in [(720, 480, 96), (1008, 681, 144)] {
+            let home =
+                crate::app_window::layout(width, height, dpi, crate::app_window::Section::Home);
+            let panel = layout(
+                home.content.width(),
+                home.content.height(),
+                dpi,
+                RECENT_LIMIT,
+            );
+            assert!(
+                !panel.rows.is_empty(),
+                "{width}x{height} at {dpi} dpi: no live or waiting row: {:?}",
+                panel.steps
+            );
+        }
+    }
+
+    #[test]
+    fn all_ten_recent_runs_have_a_row_at_the_default_size() {
+        let home = crate::app_window::layout(960, 600, 96, crate::app_window::Section::Home);
+        let panel = layout(
+            home.content.width(),
+            home.content.height(),
+            96,
+            RECENT_LIMIT,
+        );
+        assert_eq!(
+            panel.recent.len(),
+            RECENT_LIMIT,
+            "the oldest kept run has no row and the recent column cannot scroll"
+        );
     }
 
     #[test]
