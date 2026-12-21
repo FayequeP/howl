@@ -293,18 +293,18 @@ impl Desk for Background<'_> {
     }
 }
 
-/// A job's question, naming its goal so the user knows which job asks.
+/// A job's question: the per-kind question as its headline, with the job's goal
+/// named under it so the user knows which job asks.
 pub fn job_question(goal: &str, question: &Question) -> Shown {
-    let mut shown = Shown::titled(
-        question.kind,
-        format!("Howl Jr job \"{}\" asks:", shell::brief(goal, GOAL_LIMIT)),
-    );
+    let mut shown = Shown::of(question.kind);
     shown.action = Some(question.description.clone());
     shown.reason = Some(question.reason.to_owned());
-    shown.note = question
-        .model_note
-        .as_ref()
-        .map(|note| planner::model_note(note));
+    let mut note = format!("Howl Jr job \"{}\" asks.", shell::brief(goal, GOAL_LIMIT));
+    if let Some(model) = &question.model_note {
+        note.push(' ');
+        note.push_str(&planner::model_note(model));
+    }
+    shown.note = Some(note);
     shown
 }
 

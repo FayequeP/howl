@@ -9,7 +9,7 @@
 
 use super::{
     StopCheck, confirm_caption,
-    question::{Button, Dialog, Key, Metrics, Question},
+    question::{Button, Dialog, Key, Metrics, Question, expired, fit_action},
     question_help, seconds_left,
 };
 use std::{
@@ -36,8 +36,8 @@ use windows::{
             Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
             HiDpi::GetDpiForSystem,
             Input::KeyboardAndMouse::{
-                EnableWindow, GetKeyState, SetActiveWindow, SetFocus, VK_ESCAPE, VK_RETURN,
-                VK_SHIFT, VK_SPACE, VK_TAB,
+                EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetActiveWindow, SetFocus,
+                VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
             },
             WindowsAndMessaging::*,
         },
@@ -48,10 +48,31 @@ use windows::{
 /// The dialog's class, shared by the approval and the job question.
 pub(super) const CLASS: PCWSTR = w!("HowlPCQuestion");
 const TIMER: usize = 1;
+#[cfg(test)]
+thread_local! {
+    static FAIL_TIMER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// SetTimer, with the documented zero return injectable by a test.
+#[cfg(test)]
+#[allow(non_snake_case)]
+unsafe fn SetTimer(window: Option<HWND>, id: usize, delay: u32, callback: TIMERPROC) -> usize {
+    if FAIL_TIMER.get() {
+        return 0;
+    }
+    unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(window, id, delay, callback) }
+}
 const NO_ID: i32 = 7;
 const YES_ID: i32 = 6;
 /// What a box closed by Esc reports, which the dialog answers as No.
 const CANCEL_ID: i32 = 2;
+/// Static text style: `&` is a literal character, not a mnemonic.
+const SS_NOPREFIX: u32 = 0x0080;
+/// The text controls: real windows, so MSAA and UIA can read what is painted.
+const ACTION_ID: i32 = 10;
+const REASON_ID: i32 = 11;
+const RISK_ID: i32 = 12;
+const NOTE_ID: i32 = 13;
+const HELP_ID: i32 = 14;
 
 const INK: u32 = 0x1f1e22;
 const INK_2: u32 = 0x55525b;
@@ -72,6 +93,20 @@ const RISK_TAIL: &str = "Howl will not do it unless you say so.";
 /// An `0xRRGGBB` colour as GDI's `0x00BBGGRR`.
 fn color(rgb: u32) -> u32 {
     ((rgb & 0xff) << 16) | (rgb & 0xff00) | (rgb >> 16)
+}
+
+/// The line under the buttons: how to answer, and the countdown when there is one.
+/// A background question takes no keys, so it names the click instead.
+fn help(question: &Question, limit: Option<Duration>, activates: bool) -> String {
+    let mut help = if activates {
+        question_help(question.kind.no(), limit)
+    } else {
+        super::background_help(question.kind.no(), limit)
+    };
+    if let Some(hint) = &question.hint {
+        help = crate::live_session::prompt(&help, Some(hint));
+    }
+    help
 }
 
 /// The dialog's fonts, made once for its DPI and deleted with it.
@@ -134,6 +169,7 @@ impl Drop for Fonts {
 #[derive(Clone, Copy, Debug, Default)]
 struct Layout {
     caption: RECT,
+    close: RECT,
     warn: RECT,
     title: RECT,
     action: RECT,
@@ -154,6 +190,7 @@ impl Layout {
         fonts: &Fonts,
         question: &Question,
         limit: Option<Duration>,
+        activates: bool,
         dc: HDC,
     ) -> Self {
         unsafe {
@@ -165,6 +202,14 @@ impl Layout {
                 },
                 ..Default::default()
             };
+            if !activates {
+                layout.close = RECT {
+                    left: metrics.width - metrics.pad - metrics.close_width(),
+                    top: (metrics.caption - metrics.close) / 2,
+                    right: metrics.width - metrics.pad,
+                    bottom: (metrics.caption + metrics.close) / 2,
+                };
+            }
             let mut y = metrics.caption + metrics.pad;
             let width = metrics.text_width();
             let title_height = measure(dc, fonts.title, metrics.title_width(), &question.title)
@@ -184,7 +229,8 @@ impl Layout {
             };
             y += title_height + metrics.gap;
             if let Some(action) = &question.action {
-                let height = measure(dc, fonts.mono, metrics.action_width(), action)
+                let shown = shown_action(dc, fonts, metrics, action);
+                let height = measure(dc, fonts.mono, metrics.action_width(), &shown)
                     .clamp(metrics.mono_line, 6 * metrics.mono_line);
                 layout.action = RECT {
                     left: metrics.pad,
@@ -231,12 +277,9 @@ impl Layout {
                 };
                 y += height + metrics.gap;
             }
-            let mut help = question_help(question.kind.no(), limit);
-            if let Some(hint) = &question.hint {
-                help = crate::live_session::prompt(&help, Some(hint));
-            }
+            let help = help(question, limit, activates);
             let height = measure(dc, fonts.small, width, &help)
-                .clamp(metrics.small_line, 3 * metrics.small_line);
+                .clamp(metrics.small_line, 6 * metrics.small_line);
             layout.help = RECT {
                 left: metrics.pad,
                 top: y,
@@ -292,13 +335,16 @@ struct State {
     layout: Layout,
     no_button: HWND,
     yes_button: HWND,
+    /// The Close control of a background question, which declines without focus.
+    close_button: HWND,
+    /// The owner this dialog disabled, given back before it closes.
+    owner: Option<HWND>,
 }
 
 /// An open question window. Dropping it closes the window and gives the owner back.
 pub struct Asking {
     window: HWND,
     state: Box<State>,
-    owner: Option<HWND>,
 }
 
 /// The open dialog owned by `owner`, for the tests that answer it from a timer.
@@ -397,14 +443,20 @@ impl Asking {
         if !mine {
             return false;
         }
-        let Some(key) = key_of(message.wParam) else {
+        let Some(key) = key_of(message.message, message.wParam) else {
             return false;
         };
-        let answer = self.state.dialog.key(key);
+        let keyed = answer_key(
+            &mut self.state.dialog,
+            key,
+            self.state.no_button,
+            self.state.yes_button,
+        );
         if matches!(key, Key::Tab | Key::ShiftTab) {
             self.focus();
         }
-        if let Some(yes) = answer {
+        if let Some(yes) = keyed {
+            answer(&mut self.state, Some(yes));
             self.close(yes);
         }
         true
@@ -427,9 +479,7 @@ impl Asking {
         self.state
             .dialog
             .click(if yes { Button::Yes } else { Button::No });
-        unsafe {
-            let _ = DestroyWindow(self.window);
-        }
+        unsafe { dismiss(self.window) };
     }
 
     /// Pumps this thread's messages, as the dialog's loop does, without waiting.
@@ -448,17 +498,42 @@ impl Asking {
 impl Drop for Asking {
     fn drop(&mut self) {
         unsafe {
+            if let Some(owner) = self.state.owner {
+                let _ = EnableWindow(owner, true);
+            }
             if IsWindow(Some(self.window)).as_bool() {
                 let _ = DestroyWindow(self.window);
-            }
-            if let Some(owner) = self.owner {
-                let _ = EnableWindow(owner, true);
             }
         }
     }
 }
 
-fn key_of(key: WPARAM) -> Option<Key> {
+/// Closes the dialog, giving back the owner it disabled first: Windows activates
+/// the owner of a destroyed dialog, and would take another window when the owner
+/// is still disabled.
+unsafe fn dismiss(window: HWND) {
+    unsafe {
+        if let Some(state) = state(window)
+            && let Some(owner) = state.owner
+        {
+            let _ = EnableWindow(owner, true);
+        }
+        let _ = DestroyWindow(window);
+    }
+}
+
+/// Records an answer, unless the countdown ran out: a late answer is no answer.
+fn answer(state: &mut State, yes: Option<bool>) {
+    if expired(state.started, state.limit, Instant::now()) {
+        state.dialog.cancel();
+    } else if let Some(yes) = yes {
+        state
+            .dialog
+            .click(if yes { Button::Yes } else { Button::No });
+    }
+}
+
+fn key_of(message: u32, key: WPARAM) -> Option<Key> {
     match key.0 as u16 {
         key if key == VK_RETURN.0 => Some(Key::Enter),
         key if key == VK_ESCAPE.0 => Some(Key::Escape),
@@ -466,9 +541,27 @@ fn key_of(key: WPARAM) -> Option<Key> {
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             Some(if shift { Key::ShiftTab } else { Key::Tab })
         }
-        key if key == VK_SPACE.0 => Some(Key::Space),
+        // Alt+Space opens the window menu: a system shortcut is never consent.
+        key if key == VK_SPACE.0 && message == WM_KEYDOWN => Some(Key::Space),
         _ => None,
     }
+}
+
+/// Answers one key. Space presses the button that really has the focus: the ring is
+/// painted from the OS focus, so the answer follows the same one, and an unknown
+/// focus approves nothing.
+fn answer_key(dialog: &mut Dialog, key: Key, no: HWND, yes: HWND) -> Option<bool> {
+    if key == Key::Space {
+        let focus = unsafe { GetFocus() };
+        if focus == yes {
+            dialog.focus(Button::Yes);
+        } else if focus == no {
+            dialog.focus(Button::No);
+        } else {
+            return None;
+        }
+    }
+    dialog.key(key)
 }
 
 /// Opens the dialog, or `None` when a window cannot be made.
@@ -496,7 +589,7 @@ pub unsafe fn open(
         let metrics = Metrics::at_dpi(dpi as u32);
         let fonts = Fonts::create(&metrics);
         let screen = GetDC(None);
-        let layout = Layout::measure(&metrics, &fonts, question, limit, screen);
+        let layout = Layout::measure(&metrics, &fonts, question, limit, activates, screen);
         ReleaseDC(None, screen);
         let mut state = Box::new(State {
             question: question.clone(),
@@ -510,6 +603,8 @@ pub unsafe fn open(
             layout,
             no_button: HWND::default(),
             yes_button: HWND::default(),
+            close_button: HWND::default(),
+            owner: None,
         });
         let title: Vec<u16> = question.title.encode_utf16().chain([0]).collect();
         let ex_style = if activates {
@@ -535,6 +630,41 @@ pub unsafe fn open(
         let buttons = (|| {
             state.no_button = button(window, instance, layout.no, question.kind.no(), NO_ID)?;
             state.yes_button = button(window, instance, layout.yes, question.kind.yes(), YES_ID)?;
+            if !activates {
+                state.close_button = button(window, instance, layout.close, "Close", CANCEL_ID)?;
+            }
+            let help = help(&state.question, limit, activates);
+            let screen = GetDC(None);
+            let action = state
+                .question
+                .action
+                .as_deref()
+                .map(|action| shown_action(screen, &state.fonts, &metrics, action));
+            ReleaseDC(None, screen);
+            for (id, rect, value) in [
+                (ACTION_ID, layout.action_text, action),
+                (REASON_ID, layout.reason, state.question.reason.clone()),
+                (RISK_ID, layout.risk, Some(RISK_TAIL.to_owned())),
+                (NOTE_ID, layout.note, state.question.note.clone()),
+                (HELP_ID, layout.help, Some(help)),
+            ] {
+                if let Some(value) = value
+                    && !value.is_empty()
+                {
+                    let text = label(window, instance, rect, &value, id)?;
+                    let font = match id {
+                        ACTION_ID => state.fonts.mono,
+                        REASON_ID => state.fonts.bold,
+                        _ => state.fonts.small,
+                    };
+                    SendMessageW(
+                        text,
+                        WM_SETFONT,
+                        Some(WPARAM(font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                }
+            }
             Some(())
         })();
         if buttons.is_none() {
@@ -585,23 +715,29 @@ pub unsafe fn open(
             let _ = SetForegroundWindow(window);
             let _ = SetActiveWindow(window);
             let _ = SetFocus(Some(state.no_button));
-            if let Some(owner) = owner {
+            if let Some(owner) = owner
+                && IsWindowEnabled(owner).as_bool()
+            {
+                state.owner = Some(owner);
                 let _ = EnableWindow(owner, false);
             }
         }
-        if limit.is_some() {
-            SetTimer(
+        if limit.is_some()
+            && SetTimer(
                 Some(window),
                 TIMER,
                 crate::safety_controls::native::CONFIRM_TICK_MS,
                 None,
-            );
+            ) == 0
+        {
+            // No timer means the countdown could never close it: fail closed.
+            if let Some(owner) = state.owner {
+                let _ = EnableWindow(owner, true);
+            }
+            let _ = DestroyWindow(window);
+            return None;
         }
-        Some(Asking {
-            window,
-            state,
-            owner: activates.then_some(owner).flatten(),
-        })
+        Some(Asking { window, state })
     }
 }
 
@@ -647,6 +783,35 @@ unsafe fn button(
     }
 }
 
+/// A text control the accessibility APIs can read, painted transparently over the
+/// dialog's own background.
+unsafe fn label(
+    parent: HWND,
+    instance: HINSTANCE,
+    rect: RECT,
+    value: &str,
+    id: i32,
+) -> Option<HWND> {
+    unsafe {
+        let text: Vec<u16> = value.encode_utf16().chain([0]).collect();
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            PCWSTR(text.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_NOPREFIX),
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            Some(parent),
+            Some(HMENU(id as isize as *mut _)),
+            Some(instance),
+            None,
+        )
+        .ok()
+    }
+}
+
 unsafe fn state<'a>(window: HWND) -> Option<&'a mut State> {
     unsafe { (GetWindowLongPtrW(window, GWLP_USERDATA) as *mut State).as_mut() }
 }
@@ -669,6 +834,17 @@ unsafe extern "system" fn question_proc(
                 DefWindowProcW(window, message, wparam, lparam)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_CTLCOLORSTATIC => {
+                let dc = HDC(wparam.0 as *mut _);
+                let id = GetDlgCtrlID(HWND(lparam.0 as *mut _));
+                let ink = match id {
+                    REASON_ID | ACTION_ID => INK,
+                    _ => INK_2,
+                };
+                let _ = SetTextColor(dc, COLORREF(color(ink)));
+                let _ = SetBkMode(dc, TRANSPARENT);
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(window, &mut paint);
@@ -693,18 +869,17 @@ unsafe extern "system" fn question_proc(
                     _ => return LRESULT(0),
                 };
                 if let Some(state) = state(window) {
-                    state
-                        .dialog
-                        .click(if yes { Button::Yes } else { Button::No });
+                    answer(state, Some(yes));
                 }
-                let _ = DestroyWindow(window);
+                dismiss(window);
                 LRESULT(0)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                if let Some(key) = key_of(wparam)
+                if let Some(key) = key_of(message, wparam)
                     && let Some(state) = state(window)
                 {
-                    let answer = state.dialog.key(key);
+                    let keyed =
+                        answer_key(&mut state.dialog, key, state.no_button, state.yes_button);
                     if matches!(key, Key::Tab | Key::ShiftTab) {
                         let button = match state.dialog.focused() {
                             Button::No => state.no_button,
@@ -712,11 +887,9 @@ unsafe extern "system" fn question_proc(
                         };
                         let _ = SetFocus(Some(button));
                     }
-                    if let Some(yes) = answer {
-                        state
-                            .dialog
-                            .click(if yes { Button::Yes } else { Button::No });
-                        let _ = DestroyWindow(window);
+                    if let Some(yes) = keyed {
+                        answer(state, Some(yes));
+                        dismiss(window);
                     }
                 }
                 DefWindowProcW(window, message, wparam, lparam)
@@ -728,7 +901,7 @@ unsafe extern "system" fn question_proc(
                         .is_some_and(|limit| state.started.elapsed() >= limit);
                     if state.stop.stopped() || expired {
                         state.dialog.cancel();
-                        let _ = DestroyWindow(window);
+                        dismiss(window);
                     } else if let Some(limit) = state.limit {
                         let left = seconds_left(state.started.elapsed(), limit);
                         if left != state.left {
@@ -744,7 +917,7 @@ unsafe extern "system" fn question_proc(
                 if let Some(state) = state(window) {
                     state.dialog.cancel();
                 }
-                let _ = DestroyWindow(window);
+                dismiss(window);
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -761,6 +934,12 @@ unsafe fn draw_button(window: HWND, item: &DRAWITEMSTRUCT) {
         let Some(state) = state(window) else {
             return;
         };
+        let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
+        let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+        if item.CtlID as i32 == CANCEL_ID {
+            paint_close(item.hDC, item.rcItem, focused, pressed, &state.fonts);
+            return;
+        }
         let yes = item.CtlID as i32 == YES_ID;
         let label = if yes {
             state.question.kind.yes()
@@ -772,9 +951,28 @@ unsafe fn draw_button(window: HWND, item: &DRAWITEMSTRUCT) {
             item.rcItem,
             yes,
             label,
-            item.itemState.0 & ODS_FOCUS.0 != 0,
-            item.itemState.0 & ODS_SELECTED.0 != 0,
+            focused,
+            pressed,
             &state.fonts,
+        );
+    }
+}
+
+/// The Close control of a background question: a quiet chip, not the No button.
+unsafe fn paint_close(dc: HDC, rect: RECT, focused: bool, pressed: bool, fonts: &Fonts) {
+    unsafe {
+        rounded(dc, rect, 4, if pressed { PRESSED_LIGHT } else { SURFACE });
+        frame(dc, rect, 4, LINE_ON_BG);
+        if focused {
+            frame(dc, inset(rect, 2), 3, CREAM);
+        }
+        text(
+            dc,
+            fonts.small,
+            INK_2,
+            rect,
+            "Close",
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
     }
 }
@@ -871,57 +1069,9 @@ unsafe fn paint_window(window: HWND, dc: HDC) {
             DT_WORDBREAK | DT_END_ELLIPSIS,
         );
 
-        if let Some(action) = &state.question.action {
+        if state.question.action.is_some() {
             rounded(dc, layout.action, 4, SUNK);
-            text(
-                dc,
-                fonts.mono,
-                INK,
-                layout.action_text,
-                action,
-                DT_WORDBREAK | DT_END_ELLIPSIS,
-            );
         }
-        if let Some(reason) = &state.question.reason {
-            text(
-                dc,
-                fonts.bold,
-                INK,
-                layout.reason,
-                reason,
-                DT_WORDBREAK | DT_END_ELLIPSIS,
-            );
-            text(
-                dc,
-                fonts.body,
-                INK_2,
-                layout.risk,
-                RISK_TAIL,
-                DT_WORDBREAK | DT_END_ELLIPSIS,
-            );
-        }
-        if let Some(note) = &state.question.note {
-            text(
-                dc,
-                fonts.small,
-                INK_2,
-                layout.note,
-                note,
-                DT_WORDBREAK | DT_END_ELLIPSIS,
-            );
-        }
-        let mut help = question_help(state.question.kind.no(), state.limit);
-        if let Some(hint) = &state.question.hint {
-            help = crate::live_session::prompt(&help, Some(hint));
-        }
-        text(
-            dc,
-            fonts.small,
-            INK_2,
-            layout.help,
-            &help,
-            DT_WORDBREAK | DT_END_ELLIPSIS,
-        );
 
         fill(dc, layout.buttons, BG);
         fill(
@@ -934,6 +1084,27 @@ unsafe fn paint_window(window: HWND, dc: HDC) {
             },
             LINE_ON_BG,
         );
+    }
+}
+
+/// The action as it is shown: wrapped to the mono box's columns, its end kept.
+fn shown_action(dc: HDC, fonts: &Fonts, metrics: &Metrics, action: &str) -> String {
+    let sample = unsafe { text_extent(dc, fonts.mono, "0000000000") }.max(1) as usize / 10;
+    let columns = (metrics.action_width().max(1) as usize / sample.max(1)).max(8);
+    fit_action(action, columns, 6)
+}
+
+/// How wide `value` is drawn in `font`.
+unsafe fn text_extent(dc: HDC, font: HFONT, value: &str) -> i32 {
+    unsafe {
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Graphics::Gdi::GetTextExtentPoint32W;
+        let wide: Vec<u16> = value.encode_utf16().collect();
+        let mut size = SIZE::default();
+        let old = SelectObject(dc, font.into());
+        let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
+        SelectObject(dc, old);
+        size.cx
     }
 }
 
@@ -1306,6 +1477,408 @@ mod tests {
         assert_eq!(asking.answer(), Some(false), "Enter on Yes is still No");
     }
 
+    #[test]
+    fn space_after_cancelled_click_never_approves_with_no_focused() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let mut asking = open(
+                None,
+                &question(Kind::Pay),
+                Some(CONFIRM_TIMEOUT),
+                &quiet(),
+                true,
+                true,
+            )
+            .expect("the question opens");
+            let (no, yes) = (asking.state.no_button, asking.state.yes_button);
+            assert_eq!(GetFocus(), no, "No starts focused");
+            let tab = MSG {
+                hwnd: no,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_TAB.0 as usize),
+                ..Default::default()
+            };
+            assert!(asking.intercept(&tab), "the loop takes Tab");
+            assert_eq!(GetFocus(), yes, "Tab moved the real focus");
+            // A press on No that is dragged off and released takes the focus
+            // without clicking the button.
+            SendMessageW(
+                no,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(1)),
+                Some(LPARAM(0x00040004)),
+            );
+            SendMessageW(no, WM_MOUSEMOVE, Some(WPARAM(1)), Some(LPARAM(0x00400004)));
+            SendMessageW(no, WM_LBUTTONUP, Some(WPARAM(0)), Some(LPARAM(0x00400004)));
+            asking.pump();
+            assert!(asking.is_open(), "the cancelled press clicked nothing");
+            assert_eq!(asking.answer(), None);
+            assert_eq!(GetFocus(), no, "No has the real focus");
+            let space = MSG {
+                hwnd: no,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_SPACE.0 as usize),
+                ..Default::default()
+            };
+            assert!(asking.intercept(&space), "the loop takes Space");
+            assert_eq!(
+                asking.answer(),
+                Some(false),
+                "Space presses the button that really has the focus"
+            );
+        }
+    }
+
+    #[test]
+    fn alt_space_is_not_consent() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let mut asking = open(
+                None,
+                &question(Kind::Pay),
+                Some(CONFIRM_TIMEOUT),
+                &quiet(),
+                true,
+                true,
+            )
+            .expect("the question opens");
+            let tab = MSG {
+                hwnd: asking.state.no_button,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_TAB.0 as usize),
+                ..Default::default()
+            };
+            assert!(asking.intercept(&tab), "the Yes button is focused");
+            // Alt+Space opens the window menu: it reaches the dialog as a system key.
+            let alt_space = MSG {
+                hwnd: asking.state.yes_button,
+                message: WM_SYSKEYDOWN,
+                wParam: WPARAM(VK_SPACE.0 as usize),
+                lParam: LPARAM(0x20390001),
+                ..Default::default()
+            };
+            assert!(
+                !asking.intercept(&alt_space),
+                "a system shortcut is not the dialog's key"
+            );
+            assert_eq!(asking.answer(), None, "Alt+Space approved nothing");
+            assert!(asking.is_open());
+        }
+    }
+
+    #[test]
+    fn a_job_question_fails_closed_when_its_timer_cannot_be_made() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let check = StopCheck::job(Arc::new(AtomicBool::new(false)));
+        FAIL_TIMER.set(true);
+        let job = unsafe {
+            open(
+                None,
+                &question(Kind::Send),
+                Some(CONFIRM_TIMEOUT),
+                &check,
+                false,
+                false,
+            )
+        };
+        FAIL_TIMER.set(false);
+        assert!(job.is_none(), "a question that cannot time out never opens");
+        assert!(
+            unsafe { FindWindowW(CLASS, None) }.is_err(),
+            "no window is left behind"
+        );
+    }
+
+    #[test]
+    fn dismissing_owned_question_restores_owner_activation() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, IsWindowEnabled};
+        unsafe extern "system" fn plain(
+            window: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                hInstance: instance,
+                lpszClassName: w!("HowlPCOwnerTest"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let make = |title: PCWSTR| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("HowlPCOwnerTest"),
+                    title,
+                    WS_OVERLAPPED | WS_VISIBLE,
+                    0,
+                    0,
+                    100,
+                    100,
+                    None,
+                    None,
+                    Some(instance),
+                    None,
+                )
+                .unwrap()
+            };
+            let owner = make(w!("owner"));
+            let other = make(w!("other"));
+            let _ = SetForegroundWindow(owner);
+            let _ = SetActiveWindow(owner);
+            let asking = open(
+                Some(owner),
+                &question(Kind::Send),
+                Some(CONFIRM_TIMEOUT),
+                &quiet(),
+                true,
+                true,
+            )
+            .expect("the question opens");
+            assert!(
+                !IsWindowEnabled(owner).as_bool(),
+                "the owner waits disabled"
+            );
+            let _ = PostMessageW(
+                Some(asking.window()),
+                WM_COMMAND,
+                WPARAM(NO_ID as usize),
+                LPARAM(0),
+            );
+            asking.pump();
+            assert!(
+                IsWindowEnabled(owner).as_bool(),
+                "the owner is given back before the dialog goes"
+            );
+            assert_eq!(GetActiveWindow(), owner, "and takes activation back");
+            let _ = DestroyWindow(owner);
+            let _ = DestroyWindow(other);
+        }
+    }
+
+    #[test]
+    fn background_question_only_advertises_working_controls() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let job = open(
+                None,
+                &question(Kind::Send),
+                Some(CONFIRM_TIMEOUT),
+                &quiet(),
+                false,
+                false,
+            )
+            .expect("the job question opens");
+            let mut text = [0u16; 512];
+            let control = GetDlgItem(Some(job.window()), HELP_ID).expect("the help control");
+            let length = GetWindowTextW(control, &mut text);
+            let help = String::from_utf16_lossy(&text[..length as usize]);
+            assert!(!help.contains("Enter"), "{help}");
+            assert!(!help.contains("Esc"), "{help}");
+            assert!(help.contains("Don't send"), "{help}");
+            assert!(help.contains("30 seconds"), "{help}");
+        }
+    }
+
+    #[test]
+    fn job_close_declines_without_activation() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let front = GetForegroundWindow();
+            let job = open(
+                None,
+                &question(Kind::Send),
+                Some(CONFIRM_TIMEOUT),
+                &quiet(),
+                false,
+                false,
+            )
+            .expect("the job question opens");
+            assert!(
+                !job.state.close_button.is_invalid(),
+                "a background question offers Close"
+            );
+            assert_eq!(GetForegroundWindow(), front, "it stays in the background");
+            let _ = PostMessageW(Some(job.state.close_button), BM_CLICK, WPARAM(0), LPARAM(0));
+            job.pump();
+            assert_eq!(job.answer(), Some(false), "Close declines");
+            assert!(!job.is_open());
+            assert_eq!(GetForegroundWindow(), front, "closing it took no focus");
+        }
+    }
+
+    #[test]
+    fn two_long_delete_targets_render_differently() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let render = |suffix: &str| unsafe {
+            let asked = Question::of(Kind::Delete)
+                .action(format!("Delete {} {suffix}", "annual report ".repeat(48)));
+            let asking = open(None, &asked, Some(CONFIRM_TIMEOUT), &quiet(), true, true)
+                .expect("the question opens");
+            let (width, height, pixels) = capture(&asking);
+            (width, height, pixels)
+        };
+        let draft = render("Draft");
+        let final_ = render("Final");
+        assert_ne!(
+            draft.2, final_.2,
+            "two distinct deletion targets produced identical dialogs"
+        );
+    }
+
+    #[test]
+    fn a_live_hint_fits_the_painted_help() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe {
+            let mut asked = question(Kind::Send);
+            asked.add_hint(crate::live_session::ANSWER_ON_SCREEN);
+            let asking = open(None, &asked, Some(CONFIRM_TIMEOUT), &quiet(), true, true)
+                .expect("the question opens");
+            let state = &asking.state;
+            let line = help(&state.question, state.limit, true);
+            let dc = GetDC(None);
+            let measured = measure(dc, state.fonts.small, state.metrics.text_width(), &line);
+            let painted = state.layout.help.bottom - state.layout.help.top;
+            ReleaseDC(None, dc);
+            assert!(
+                painted >= measured,
+                "the hint is clipped: {measured} px of text in {painted} px: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_approval_exposes_its_action_and_risk_to_accessibility() {
+        use windows::{
+            Win32::{
+                System::{
+                    Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+                    Variant::VARIANT,
+                },
+                UI::Accessibility::{AccessibleObjectFromWindow, IAccessible},
+            },
+            core::{BOOL, Interface},
+        };
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+            unsafe {
+                let names = &mut *(param.0 as *mut Vec<String>);
+                let mut raw = std::ptr::null_mut();
+                if AccessibleObjectFromWindow(
+                    hwnd,
+                    OBJID_CLIENT.0 as u32,
+                    &IAccessible::IID,
+                    &mut raw,
+                )
+                .is_ok()
+                    && !raw.is_null()
+                {
+                    let acc = IAccessible::from_raw(raw);
+                    if let Ok(name) = acc.get_accName(&VARIANT::from(0i32)) {
+                        names.push(name.to_string());
+                    }
+                }
+                BOOL(1)
+            }
+        }
+        unsafe fn names(hwnd: HWND) -> Vec<String> {
+            let mut result = Vec::<String>::new();
+            let param = LPARAM(&mut result as *mut _ as isize);
+            unsafe {
+                let _ = visit(hwnd, param);
+                let _ = EnumChildWindows(Some(hwnd), Some(visit), param);
+            }
+            result
+        }
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let approval = open(
+                None,
+                &question(Kind::Send),
+                Some(CONFIRM_TIMEOUT),
+                &quiet(),
+                true,
+                true,
+            )
+            .expect("the approval opens");
+            let job = open(
+                None,
+                &question(Kind::Send),
+                Some(CONFIRM_TIMEOUT),
+                &quiet(),
+                false,
+                false,
+            )
+            .expect("the job question opens");
+            let approval_names = names(approval.window());
+            let job_names = names(job.window());
+            drop(job);
+            drop(approval);
+            CoUninitialize();
+            for names in [&approval_names, &job_names] {
+                eprintln!("names: {names:?}");
+                assert!(
+                    names.iter().any(|name| name.contains("Inbox - Mail")),
+                    "the exact action is readable: {names:?}"
+                );
+                assert!(
+                    names.iter().any(|name| name.contains("may send")),
+                    "the risk is readable: {names:?}"
+                );
+                assert!(
+                    names.iter().any(|name| name == "Don't send"),
+                    "the No button keeps its name: {names:?}"
+                );
+            }
+        }
+    }
+
+    /// The real clear-log question: it counts down like every other approval, and a
+    /// click after the deadline keeps the log.
+    #[test]
+    #[ignore = "waits out the real 30 s deadline: the Windows CI job runs it with --ignored"]
+    fn clear_log_expires_and_rejects_a_late_click() {
+        use std::sync::atomic::AtomicU32;
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        static TICKS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn late(_: HWND, _: u32, _: usize, _: u32) {
+            unsafe {
+                let Ok(window) = FindWindowW(CLASS, None) else {
+                    return;
+                };
+                let state = state(window).unwrap();
+                if TICKS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert_eq!(state.limit, Some(CONFIRM_TIMEOUT));
+                    assert!(state.left > 0, "the caption starts at {} s", state.left);
+                    assert!(
+                        question_help(state.question.kind.no(), state.limit)
+                            .contains("No answer in 30 seconds"),
+                    );
+                    // Keep it open past its deadline, so only the answer check can
+                    // refuse the late click.
+                    let _ = KillTimer(Some(window), TIMER);
+                    return;
+                }
+                if state.started.elapsed() < Duration::from_secs(31) {
+                    return;
+                }
+                let _ = PostMessageW(Some(state.yes_button), BM_CLICK, WPARAM(0), LPARAM(0));
+            }
+        }
+        unsafe {
+            let timer = SetTimer(None, 0, 500, Some(late));
+            assert_ne!(timer, 0);
+            let clear = crate::safety_controls::native::confirm_clear(HWND::default());
+            let _ = KillTimer(None, timer);
+            assert!(!clear, "a click after the deadline keeps the log");
+        }
+    }
+
     /// The real window painted into a DIB and saved as PNG, one per kind, for a
     /// reviewer to compare with the design preview.
     #[test]
@@ -1315,17 +1888,12 @@ mod tests {
         let dir = Path::new("target").join("approval-dialog");
         std::fs::create_dir_all(&dir).expect("the render directory");
         for kind in Kind::ALL {
-            let asking = unsafe {
-                open(
-                    None,
-                    &question(kind),
-                    Some(CONFIRM_TIMEOUT),
-                    &quiet(),
-                    true,
-                    true,
-                )
-            }
-            .expect("the question opens");
+            let asked = match kind {
+                Kind::Clear => Question::of(kind),
+                _ => question(kind),
+            };
+            let asking = unsafe { open(None, &asked, Some(CONFIRM_TIMEOUT), &quiet(), true, true) }
+                .expect("the question opens");
             let (width, height, rgba) = capture(&asking);
             write_png(
                 &dir.join(format!("{}.png", kind_name(kind))),
@@ -1340,7 +1908,33 @@ mod tests {
         }
     }
 
+    unsafe extern "system" fn print_child(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
+        unsafe {
+            let (dc, origin) = &mut *(param.0 as *mut (HDC, POINT));
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return windows::core::BOOL(1);
+            }
+            let child = GetDC(Some(hwnd));
+            let _ = BitBlt(
+                *dc,
+                rect.left - origin.x,
+                rect.top - origin.y,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                Some(child),
+                0,
+                0,
+                SRCCOPY,
+            );
+            ReleaseDC(Some(hwnd), child);
+            windows::core::BOOL(1)
+        }
+    }
+
     fn capture(asking: &Asking) -> (i32, i32, Vec<u8>) {
+        // Let the child controls paint themselves before they are copied.
+        asking.pump();
         unsafe {
             let mut client = RECT::default();
             GetClientRect(asking.window(), &mut client).expect("the client size");
@@ -1352,6 +1946,14 @@ mod tests {
             let _ = PrintWindow(asking.window(), memory, PW_CLIENTONLY);
             let mut origin = POINT::default();
             let _ = ClientToScreen(asking.window(), &mut origin);
+            // PrintWindow leaves out the child controls, so each prints itself.
+            let mut pass = (memory, origin);
+            let _ = EnumChildWindows(
+                Some(asking.window()),
+                Some(print_child),
+                LPARAM(&mut pass as *mut _ as isize),
+            );
+            origin = pass.1;
             for (id, button) in [
                 (NO_ID, asking.state.no_button),
                 (YES_ID, asking.state.yes_button),
@@ -1431,8 +2033,9 @@ mod tests {
     use windows::Win32::{
         Foundation::POINT,
         Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
-            DIB_RGB_COLORS, DeleteDC, GetDIBits, RestoreDC, SaveDC, SetViewportOrgEx,
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, GetDIBits, RestoreDC, SRCCOPY, SaveDC,
+            SetViewportOrgEx,
         },
         Storage::Xps::{PW_CLIENTONLY, PrintWindow},
     };

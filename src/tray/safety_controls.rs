@@ -841,6 +841,18 @@ pub fn question_help(no: &str, limit: Option<Duration>) -> String {
     }
 }
 
+/// The same line for a background question, which takes no keys: the keys belong to
+/// the app the user is working in, so it names the click and the countdown instead.
+pub fn background_help(no: &str, limit: Option<Duration>) -> String {
+    match limit {
+        Some(limit) => format!(
+            "Click \"{no}\" to keep it from running. No answer in {} seconds cancels it.",
+            limit.as_secs()
+        ),
+        None => format!("Click \"{no}\" to keep it from running."),
+    }
+}
+
 /// Where the Stop bar goes: the bottom-right corner of the work area, above the tray,
 /// kept inside the work area even on a small screen.
 pub fn bar_origin(work: [i32; 4], size: (i32, i32), margin: i32) -> (i32, i32) {

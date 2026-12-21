@@ -39,21 +39,18 @@ impl SavedStepQuestion {
             Impact::Install => "installs something",
             _ => "may have an effect Howl cannot judge",
         };
-        let mut note = "Howl asks every time this step replays.".to_owned();
+        let mut note = format!(
+            "Saved task \"{}\", step {}. Howl asks every time this step replays.",
+            self.task,
+            self.request.step + 1
+        );
         if let Some(value) = &self.request.value {
             note.push_str(&format!(" It will type: {}", brief(value, 200)));
         }
-        Question::titled(
-            Kind::of_product(self.request.impact),
-            format!(
-                "Saved task \"{}\", step {}?",
-                self.task,
-                self.request.step + 1
-            ),
-        )
-        .action(self.request.description.to_string())
-        .reason(format!("This step {class}."))
-        .note(note)
+        Question::of(Kind::of_product(self.request.impact))
+            .action(self.request.description.to_string())
+            .reason(format!("This step {class}."))
+            .note(note)
     }
 
     /// The activity log's record of the answer. Text the step would type, or the replay
@@ -536,6 +533,55 @@ mod tests {
         for wrong in ["approved", "declined", "no answer in"] {
             assert!(!line.contains(wrong), "{line}");
         }
+    }
+
+    #[test]
+    fn job_and_replay_titles_identify_the_action_kind() {
+        let titles = |kind: Kind, impact: Impact| {
+            let job = crate::jobs::job_question(
+                "process the invoices",
+                &crate::planner::Question {
+                    kind,
+                    description: format!("Click {}", kind.yes()),
+                    reason: kind.reason(),
+                    model_note: None,
+                },
+            );
+            let saved = SavedStepQuestion {
+                task: "weekly invoices".into(),
+                request: Confirmation {
+                    step: 0,
+                    description: Description::default().words(format!("Click {}", kind.yes())),
+                    impact,
+                    value: None,
+                },
+                typed: Typed::default(),
+                reply: mpsc::channel().0,
+            }
+            .dialog();
+            (job, saved)
+        };
+        let (pay_job, pay_saved) = titles(Kind::Pay, Impact::Pay);
+        let (delete_job, delete_saved) = titles(Kind::Delete, Impact::Delete);
+        assert_eq!(pay_job.title, Kind::Pay.title());
+        assert_eq!(delete_job.title, Kind::Delete.title());
+        assert_ne!(pay_job.title, delete_job.title);
+        assert_eq!(pay_saved.title, Kind::Pay.title());
+        assert_eq!(delete_saved.title, Kind::Delete.title());
+        assert_ne!(pay_saved.title, delete_saved.title);
+        // The context stays visible, separately from the question.
+        assert!(
+            pay_job
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("process the invoices"))
+        );
+        assert!(
+            pay_saved
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("weekly invoices") && note.contains("step 1"))
+        );
     }
 
     #[test]

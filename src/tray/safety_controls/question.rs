@@ -3,6 +3,7 @@
 //! from the window that draws it so the rules run and are tested on every platform.
 
 use howlpc::{planner::Impact, safety::contract::Impact as ProductImpact};
+use std::time::{Duration, Instant};
 
 /// The kind of approval, which names the dialog's title and its two buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +74,7 @@ impl Kind {
             Kind::Install => "Install software?",
             Kind::Permissions => "Change a setting?",
             Kind::Move => "Move something?",
-            Kind::Unknown => "Do this?",
+            Kind::Unknown => "Allow this unknown action?",
             Kind::Unrequested => "Type this text?",
             Kind::Routine => "Do this?",
             Kind::Clear => "Clear the activity log?",
@@ -247,12 +248,75 @@ impl Dialog {
         self.decide(false)
     }
 
+    /// Moves the focus to one button: the window keeps it on the button that really
+    /// has the OS focus, so the painted ring and the answer agree.
+    pub fn focus(&mut self, button: Button) {
+        self.focused = button;
+    }
+
     fn decide(&mut self, yes: bool) -> Option<bool> {
         if self.answer.is_none() {
             self.answer = Some(yes);
         }
         self.answer
     }
+}
+
+/// The action as the dialog can show it: hard-wrapped at `columns` so no word runs
+/// off the edge, and when it needs more than `lines`, the middle is left out so the
+/// start and the end - what tells two actions apart - both stay readable.
+pub fn fit_action(action: &str, columns: usize, lines: usize) -> String {
+    let columns = columns.max(8);
+    let lines = lines.max(2);
+    let mut wrapped: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in action.split_whitespace() {
+        let mut rest = word;
+        loop {
+            let room = columns.saturating_sub(line.chars().count() + usize::from(!line.is_empty()));
+            if rest.chars().count() <= room {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(rest);
+                break;
+            }
+            if !line.is_empty() {
+                wrapped.push(std::mem::take(&mut line));
+                continue;
+            }
+            let head: String = rest.chars().take(columns).collect();
+            let taken = head.len();
+            wrapped.push(head);
+            rest = &rest[taken..];
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    if !line.is_empty() {
+        wrapped.push(line);
+    }
+    if wrapped.len() <= lines {
+        return wrapped.join("\n");
+    }
+    let mut kept: Vec<String> = wrapped[..lines - 1].to_vec();
+    let tail: String = action
+        .chars()
+        .rev()
+        .take(columns.saturating_sub(2))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    kept.push(format!("… {tail}"));
+    kept.join("\n")
+}
+
+/// Whether a question that started at `started` with `limit` to answer is out of
+/// time: an answer after that is no answer, and keeps the first No.
+pub fn expired(started: Instant, limit: Option<Duration>, now: Instant) -> bool {
+    limit.is_some_and(|limit| now.saturating_duration_since(started) >= limit)
 }
 
 /// The dialog's sizes at 96 DPI, scaled to the system DPI.
@@ -269,6 +333,7 @@ pub struct Metrics {
     pub small_line: i32,
     pub mono_line: i32,
     pub button: i32,
+    pub close: i32,
     pub button_gap: i32,
     pub buttons_pad: i32,
     pub title_font: i32,
@@ -294,6 +359,7 @@ impl Metrics {
             small_line: px(18),
             mono_line: px(18),
             button: px(36),
+            close: px(22),
             button_gap: px(8),
             buttons_pad: px(16),
             title_font: px(20),
@@ -327,6 +393,11 @@ impl Metrics {
     /// The height of the button row, with its padding above and below.
     pub fn buttons_height(&self) -> i32 {
         2 * self.buttons_pad + self.button
+    }
+
+    /// The Close control of a background question, in its caption.
+    pub fn close_width(&self) -> i32 {
+        56 * self.width / 480
     }
 }
 
@@ -407,6 +478,17 @@ mod tests {
     }
 
     #[test]
+    fn routine_and_unknown_have_distinct_titles() {
+        assert_eq!(Kind::Routine.title(), "Do this?");
+        assert_eq!(Kind::Unknown.title(), "Allow this unknown action?");
+        let mut titles = Kind::ALL.map(Kind::title).to_vec();
+        let count = titles.len();
+        titles.sort_unstable();
+        titles.dedup();
+        assert_eq!(titles.len(), count, "every kind has its own headline");
+    }
+
+    #[test]
     fn a_question_takes_its_title_and_risk_from_its_kind() {
         let question = Question::of(Kind::Pay);
         assert_eq!(question.title, "Spend money?");
@@ -424,6 +506,45 @@ mod tests {
         assert_eq!(
             question.hint.as_deref(),
             Some("Answer on screen, or say stop")
+        );
+    }
+
+    #[test]
+    fn a_long_action_keeps_the_end_that_tells_two_apart() {
+        let prefix = format!("Delete {}", "annual report ".repeat(48));
+        let draft = fit_action(&format!("{prefix}Draft"), 60, 6);
+        let final_ = fit_action(&format!("{prefix}Final"), 60, 6);
+        assert_ne!(draft, final_, "two targets are distinguishable");
+        assert!(draft.contains("Draft"), "{draft}");
+        assert!(final_.contains("Final"), "{final_}");
+        for line in draft.lines() {
+            assert!(line.chars().count() <= 60, "{line:?}");
+        }
+        assert_eq!(draft.lines().count(), 6, "{draft}");
+        assert_eq!(
+            fit_action("Click \"Send\" (button) in \"Inbox - Mail\"", 60, 6),
+            "Click \"Send\" (button) in \"Inbox - Mail\"",
+            "a short action is kept whole"
+        );
+        let unbroken = "x".repeat(500);
+        let shown = fit_action(&unbroken, 40, 3);
+        assert_eq!(shown.lines().count(), 3, "{shown}");
+        for line in shown.lines() {
+            assert!(line.chars().count() <= 40, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_answer_is_not_an_answer() {
+        let started = Instant::now();
+        let limit = Some(Duration::from_secs(30));
+        assert!(!expired(started, limit, started));
+        assert!(!expired(started, limit, started + Duration::from_secs(29)));
+        assert!(expired(started, limit, started + Duration::from_secs(30)));
+        assert!(expired(started, limit, started + Duration::from_secs(31)));
+        assert!(
+            !expired(started, None, started + Duration::from_secs(300)),
+            "a question with no countdown never expires"
         );
     }
 

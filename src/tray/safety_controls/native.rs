@@ -1065,18 +1065,19 @@ pub fn ask_without_focus(question: &Question, limit: Duration, stop: &StopCheck)
 }
 
 /// Ask before clearing the log: it is the user's record and cannot be brought back.
+/// Like every other approval it has CONFIRM_TIMEOUT to answer; no answer, or a click
+/// after that, keeps the log.
 pub unsafe fn confirm_clear(owner: HWND) -> bool {
     let question = Question::of(Kind::Clear);
+    let stop = StopCheck::never();
+    let limit = crate::safety_controls::CONFIRM_TIMEOUT;
     unsafe {
-        question_window::ask(
-            Some(owner),
-            &question,
-            None,
-            &StopCheck::never(),
-            true,
-            false,
-        )
-        .0
+        ask_timed(
+            &stop,
+            limit,
+            || question_window::ask(Some(owner), &question, Some(limit), &stop, true, false),
+            || {},
+        ) == Answer::Approved
     }
 }
 
