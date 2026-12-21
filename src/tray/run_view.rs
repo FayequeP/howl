@@ -498,7 +498,10 @@ impl Runs {
 pub struct PanelLayout {
     pub header: Rect,
     pub request: Rect,
+    /// The state and the target.
     pub meta: Rect,
+    /// The clock and the progress, on its own line so no target can crowd it.
+    pub time: Rect,
     /// The Stop button, while the shown run is running.
     pub stop: Rect,
     pub steps: Rect,
@@ -552,26 +555,6 @@ fn kept_preview(text: &str) -> String {
     text.to_owned()
 }
 
-/// The meta line's two parts: the state and target on the left, the clock and
-/// progress on the right in their own fixed-width rect, so a long target never
-/// crowds them out.
-pub fn meta_parts(rect: Rect, dpi: i32) -> (Rect, Rect) {
-    let s = |value: i32| crate::models_picker::scale(dpi, value);
-    let right = Rect {
-        left: (rect.right - s(160)).max(rect.left),
-        top: rect.top,
-        right: rect.right,
-        bottom: rect.bottom,
-    };
-    let left = Rect {
-        left: rect.left,
-        top: rect.top,
-        right: (right.left - s(6)).max(rect.left),
-        bottom: rect.bottom,
-    };
-    (left, right)
-}
-
 /// Lay the run view out for a `width` by `height` panel at `dpi`, with `recent`
 /// runs listed.
 pub fn layout(width: i32, height: i32, dpi: i32, recent: usize) -> PanelLayout {
@@ -591,11 +574,19 @@ pub fn layout(width: i32, height: i32, dpi: i32, recent: usize) -> PanelLayout {
         stop.left - s(8),
         header.top + s(22),
     );
+    // The state and the time are never cut by the Stop button: the state
+    // word comes first on its line, and the time has the next one.
     let meta = boxed(
         header.left,
-        header.top + s(24),
-        stop.left - s(8),
-        header.top + s(44),
+        header.top + s(22),
+        header.right,
+        header.top + s(41),
+    );
+    let time = boxed(
+        header.left,
+        header.top + s(41),
+        header.right,
+        header.top + s(60),
     );
     let steps_top = header.bottom + s(8);
     let rest = (height - steps_top).max(0);
@@ -650,6 +641,7 @@ pub fn layout(width: i32, height: i32, dpi: i32, recent: usize) -> PanelLayout {
         header,
         request,
         meta,
+        time,
         stop,
         steps,
         rows,
@@ -910,35 +902,40 @@ mod ui {
                 &run.request,
                 SINGLE | END_ELLIPSIS,
             );
-            let (glyph, color) = state_look(run);
-            let word = if run.waiting {
-                "Waiting for you"
-            } else {
-                run.end.word()
+            let (word, target, time) = meta_lines(run);
+            let (_, color) = state_look(run);
+            // Only the target may be cut: the state word is measured and always
+            // kept whole, the target takes what is left before the Stop button,
+            // and the clock and the progress have their own line.
+            let width = text_width(hdc, self.fonts.small, &word);
+            let word_rect = Rect {
+                right: (layout.meta.left + width).min(layout.meta.right),
+                ..layout.meta
             };
-            let (left, right) = meta_parts(layout.meta, self.dpi);
+            draw(hdc, self.fonts.small, color, word_rect, &word, SINGLE);
+            let target_rect = Rect {
+                left: (word_rect.right + s(8)).min(layout.meta.right),
+                right: (layout.stop.left - s(8)).max(layout.meta.left),
+                ..layout.meta
+            };
+            if target_rect.left < target_rect.right {
+                draw(
+                    hdc,
+                    self.fonts.small,
+                    color,
+                    target_rect,
+                    &format!("·  {target}"),
+                    SINGLE | END_ELLIPSIS,
+                );
+            }
             draw(
                 hdc,
                 self.fonts.small,
-                color,
-                left,
-                &format!(
-                    "{glyph} {word}  ·  {}",
-                    run.target.as_deref().unwrap_or("no app window")
-                ),
-                SINGLE | END_ELLIPSIS,
+                INK_2,
+                layout.time,
+                &time,
+                SINGLE | RIGHT,
             );
-            // The state and the clock stay readable whatever the target is.
-            let time = format!(
-                "{}  ·  {}",
-                clock_of(run.started),
-                if run.is_running() {
-                    format!("{} elapsed", clock(run.elapsed(Instant::now())))
-                } else {
-                    format!("{} of {} steps done", run.done_steps(), run.step_count())
-                }
-            );
-            draw(hdc, self.fonts.small, INK_2, right, &time, SINGLE | RIGHT);
             // The steps, as many as fit from the scroll position. A run waiting
             // for an answer is scrolled to its end, so the waiting row shows.
             let shown = layout.rows.len();
@@ -1243,6 +1240,18 @@ mod ui {
         text.encode_utf16().collect()
     }
 
+    /// How wide `text` is in `font` on `hdc`, by the font's own metrics.
+    fn text_width(hdc: HDC, font: HFONT, text: &str) -> i32 {
+        use windows::Win32::{Foundation::SIZE, Graphics::Gdi::GetTextExtentPoint32W};
+        unsafe {
+            let old = SelectObject(hdc, HGDIOBJ(font.0));
+            let mut size = SIZE::default();
+            let _ = GetTextExtentPoint32W(hdc, &wide(text), &mut size);
+            SelectObject(hdc, old);
+            size.cx
+        }
+    }
+
     fn fill(hdc: HDC, rect: Rect, color: COLORREF) {
         unsafe {
             let brush = CreateSolidBrush(color);
@@ -1361,6 +1370,34 @@ mod ui {
         let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
         let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
         (x, y)
+    }
+
+    /// The header's lines: the state word, the target, and the clock with the
+    /// progress. All are drawn with the small font.
+    fn meta_lines(run: &Run) -> (String, String, String) {
+        let (glyph, _) = state_look(run);
+        let word = format!(
+            "{glyph} {}",
+            if run.waiting {
+                "Waiting for you"
+            } else {
+                run.end.word()
+            }
+        );
+        let target = run
+            .target
+            .clone()
+            .unwrap_or_else(|| "no app window".to_owned());
+        let time = format!(
+            "{}  ·  {}",
+            clock_of(run.started),
+            if run.is_running() {
+                format!("{} elapsed", clock(run.elapsed(Instant::now())))
+            } else {
+                format!("{} of {} steps done", run.done_steps(), run.step_count())
+            }
+        );
+        (word, target, time)
     }
 
     /// The panel's handle.
@@ -1507,6 +1544,33 @@ mod ui {
             state_of(self.window)
                 .and_then(|holder| holder.try_borrow().ok().map(|state| state.stop))
                 .unwrap_or_default()
+        }
+
+        /// The header's state word, target and time, for tests.
+        #[cfg(test)]
+        pub fn meta_lines(self) -> Option<(String, String, String)> {
+            let holder = state_of(self.window)?;
+            let state = holder.try_borrow().ok()?;
+            let log = state.runs.lock();
+            Some(meta_lines(log.shown()?))
+        }
+
+        /// How wide `text` is in the header's own font, for tests.
+        #[cfg(test)]
+        pub fn text_width(self, text: &str) -> i32 {
+            use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+            let Some(holder) = state_of(self.window) else {
+                return 0;
+            };
+            let Ok(state) = holder.try_borrow() else {
+                return 0;
+            };
+            unsafe {
+                let dc = GetDC(Some(self.window));
+                let width = text_width(dc, state.fonts.small, text);
+                ReleaseDC(Some(self.window), dc);
+                width
+            }
         }
     }
 
@@ -2149,6 +2213,51 @@ mod ui_tests {
         close(window);
     }
 
+    /// The whole state word and the elapsed time stay readable at every
+    /// scale, measured in the header's own font: only the target may be cut.
+    #[test]
+    #[ignore = "needs a Windows desktop for its fonts: the Windows CI job runs it with --ignored"]
+    fn the_status_and_the_time_fit_their_lines_at_every_scale() {
+        // The window's own size at 100 and 125%, and the CI screen's actual
+        // 1008x681 client at 150%, where the status used to be lost.
+        for (width, height, dpi) in [(960, 600, 96), (1200, 750, 120), (1008, 681, 144)] {
+            let runs = Arc::new(Runs::default());
+            let (window, panel) = open(dpi, &runs);
+            let home =
+                crate::app_window::layout(width, height, dpi, crate::app_window::Section::Home);
+            let composed = layout(
+                home.content.width(),
+                home.content.height(),
+                dpi,
+                RECENT_LIMIT,
+            );
+            {
+                let mut log = runs.lock();
+                log.begin(7, Some("notes - Notepad"), at(), now());
+                log.preview("Step 1 of 3: click File (menu)");
+                log.entry(&done_step("click File", "File"));
+            }
+            for waiting in [false, true] {
+                runs.lock().waiting(waiting);
+                let (word, _, time) = panel.meta_lines().expect("a shown run");
+                let (word_width, time_width) = (panel.text_width(&word), panel.text_width(&time));
+                // The Stop button overlaps the top of this line, so the
+                // state word must fit before it, not just in the line.
+                let before_stop = composed.stop.left - composed.meta.left;
+                assert!(
+                    word_width <= before_stop,
+                    "{width}x{height} at {dpi} dpi: the state {word:?} is {word_width} px, {before_stop} before Stop"
+                );
+                assert!(
+                    time_width <= composed.time.width(),
+                    "{width}x{height} at {dpi} dpi: the time {time:?} is {time_width} px, its line {}",
+                    composed.time.width()
+                );
+            }
+            close(window);
+        }
+    }
+
     #[test]
     #[ignore = "renders the run view to PNGs; needs a Windows desktop"]
     fn run_view_renders_each_state_to_png() {
@@ -2544,6 +2653,7 @@ mod tests {
                     ("header", layout.header),
                     ("request", layout.request),
                     ("meta", layout.meta),
+                    ("time", layout.time),
                     ("stop", layout.stop),
                     ("steps", layout.steps),
                     ("ending", layout.ending),
@@ -2563,6 +2673,8 @@ mod tests {
                 // The header's parts never overlap.
                 assert!(layout.request.right <= layout.stop.left);
                 assert!(layout.request.bottom <= layout.meta.top);
+                assert!(layout.meta.bottom <= layout.time.top);
+                assert!(layout.time.bottom <= layout.header.bottom);
                 // Down the run column in order.
                 assert!(layout.header.bottom <= layout.steps.top);
                 assert!(layout.steps.bottom <= layout.ending.top);
@@ -2583,36 +2695,6 @@ mod tests {
                     assert!(pair[0].bottom <= pair[1].top);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn status_and_time_keep_their_room_whatever_the_target() {
-        let meta = Rect {
-            left: 0,
-            top: 0,
-            right: 600,
-            bottom: 20,
-        };
-        for dpi in [96, 120, 144] {
-            let (left, right) = meta_parts(meta, dpi);
-            // The status and the clock get the same room whatever the target is:
-            // their rect depends only on the meta line.
-            for target in [
-                "",
-                "notes - Notepad",
-                &"a very long window title ".repeat(20),
-            ] {
-                let again = meta_parts(meta, dpi);
-                assert_eq!(again, (left, right), "{target} moved the clock's room");
-            }
-            assert!(left.right <= right.left, "{dpi} dpi: the parts overlap");
-            assert!(right.left >= meta.left && right.right <= meta.right);
-            assert!(
-                right.width() >= crate::models_picker::scale(dpi, 110),
-                "{dpi} dpi: the clock has {} px",
-                right.width()
-            );
         }
     }
 
