@@ -5813,6 +5813,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_single_approval_is_waiting_until_answered() {
+        let _stop = stop_test();
         let mut app = test_app();
         running_app(&mut app);
         let runs = app.runs.clone();
@@ -5835,6 +5836,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn the_header_stop_ends_a_modal_approval() {
+        let _stop = stop_test();
         let mut app = test_app();
         running_app(&mut app);
         let stop = app
@@ -5969,6 +5971,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_saved_step_approval_shows_waiting() {
+        let _stop = stop_test();
         let mut app = test_app();
         running_app(&mut app);
         let runs = app.runs.clone();
@@ -6002,6 +6005,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_spoken_delete_approval_shows_waiting() {
+        let _stop = stop_test();
         let mut app = test_app();
         running_app(&mut app);
         let runs = app.runs.clone();
@@ -6027,6 +6031,7 @@ $form.Controls.Add($edit)
 
     #[test]
     fn a_user_pause_never_opens_home() {
+        let _stop = stop_test();
         let mut app = test_app();
         app.open_app_window();
         app.voice_status = Status::Working;
@@ -6683,6 +6688,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn left_click_on_the_tray_opens_the_app_window() {
+        let _stop = stop_test();
         let mut app = test_app();
         assert!(app.app_window.is_none(), "nothing is made before a click");
         // The mouse's left click on the icon.
@@ -6710,6 +6716,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn right_click_keeps_the_tray_menu_with_open_howl_first() {
+        let _stop = stop_test();
         // The routing: a left click opens the window, a right click the menu.
         assert_eq!(tray_action(NIN_SELECT), TrayAction::OpenApp);
         assert_eq!(tray_action(NIN_KEYSELECT), TrayAction::OpenApp);
@@ -6734,6 +6741,7 @@ $form.Controls.Add($edit)
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn progress_updates_never_bring_the_app_window_forward() -> Result<()> {
+        let _stop = stop_test();
         use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
         let mut app = test_app();
         app.open_app_window();
@@ -6844,6 +6852,7 @@ $form.Height = 320
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_command_typed_in_the_app_window_targets_the_window_that_was_in_front() -> Result<()> {
+        let _stop = stop_test();
         let _a = target_window("Howl D3 target A");
         let _b = target_window("Howl D3 target B");
         let (titles_a, titles_b) = (wide("Howl D3 target A"), wide("Howl D3 target B"));
@@ -7057,6 +7066,7 @@ $form.Height = 320
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_run_refused_while_a_task_runs_says_why_in_the_app_window() {
+        let _stop = stop_test();
         let mut app = test_app();
         app.open_app_window();
         let window = app.app_window.expect("the app window");
@@ -7128,6 +7138,7 @@ $form.Height = 320
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn the_run_button_runs_the_typed_command_through_the_tray_loop() {
+        let _stop = stop_test();
         use crate::app_window::RUN_ID;
         let mut app = test_app();
         app.open_app_window();
@@ -7280,6 +7291,7 @@ $form.Height = 320
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn a_task_started_by_voice_shows_in_the_run_view() {
+        let _stop = stop_test();
         let mut app = test_app();
         app.open_app_window();
         let window = app.app_window.expect("the app window");
@@ -7363,6 +7375,7 @@ $form.Height = 320
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn the_run_view_never_brings_the_app_window_forward_during_a_task() -> Result<()> {
+        let _stop = stop_test();
         use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
         let mut app = test_app();
         app.open_app_window();
@@ -7427,6 +7440,7 @@ $form.Height = 320
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn details_opens_the_app_window_on_that_run() {
+        let _stop = stop_test();
         let mut app = test_app();
         app.runs
             .lock()
@@ -7458,6 +7472,7 @@ $form.Height = 320
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn opus_c_details_from_models_reveals_run() {
+        let _stop = stop_test();
         let mut app = test_app();
         running_app(&mut app);
         app.runs
