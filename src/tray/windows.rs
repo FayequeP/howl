@@ -5593,11 +5593,21 @@ $form.Controls.Add($edit)
                 )
                 .expect("the click");
             }
-            thread::sleep(Duration::from_millis(400));
+            // The click switches the header, then the edit: wait for the edit
+            // itself, so a slow runner is not mistaken for a stale one.
+            let read = || {
+                let mut buffer = [0u16; 32];
+                let len =
+                    unsafe { GetWindowTextW(HWND(edit_hwnd as *mut _), &mut buffer) } as usize;
+                String::from_utf16_lossy(&buffer[..len])
+            };
+            let until = Instant::now() + Duration::from_secs(3);
+            let mut seen = read();
+            while seen != "first reply" && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+                seen = read();
+            }
             let selected = runs.lock().shown().map(|run| run.id);
-            let mut buffer = [0u16; 32];
-            let len = unsafe { GetWindowTextW(HWND(edit_hwnd as *mut _), &mut buffer) } as usize;
-            let seen = String::from_utf16_lossy(&buffer[..len]);
             unsafe {
                 PostMessageW(
                     Some(HWND(command_hwnd as *mut _)),
