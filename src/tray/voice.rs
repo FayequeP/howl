@@ -1090,6 +1090,57 @@ mod tests {
         );
     }
 
+    /// The drag owns the tray's native state - the hooks' watch, the controls and the
+    /// class its window is - so a tray-window test must wait for it, not run inside it.
+    /// Nothing here waits: the contender's answer comes from a try.
+    #[test]
+    fn no_tray_window_test_can_take_the_native_state_while_the_drag_runs() {
+        let (ended, released_at) = drag_through_the_tray(|_, now| {
+            if now == (-400, 385) {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let answer = match crate::windows::try_native_state() {
+                        Ok(guard) => {
+                            drop(guard);
+                            "took it"
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => "waited",
+                        Err(std::sync::TryLockError::Poisoned(_)) => "a poisoned lock",
+                    };
+                    let _ = sender.send(answer);
+                });
+                assert_eq!(
+                    receiver.recv().expect("the contender answers"),
+                    "waited",
+                    "the drag owns the tray's native state until it ends"
+                );
+            }
+            Vec::new()
+        });
+        // The ordinary drag, with nothing interrupted, still completes.
+        assert_eq!(ended, Ok(()));
+        assert_eq!(released_at, Some((-400, 385)));
+    }
+
+    /// The real guard a tray-window test holds excludes the drag probe's lock, so the
+    /// drag can never have its watch replaced under it.
+    #[test]
+    fn the_actual_app_guard_excludes_the_drag_probe() {
+        let _guard = crate::windows::app_guard();
+        let available = std::thread::spawn(|| {
+            matches!(
+                hook_probe::SERIAL.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        })
+        .join()
+        .expect("the contender thread ends");
+        assert!(
+            available,
+            "the actual tray guard left the drag's lock available"
+        );
+    }
+
     #[test]
     fn a_drag_echoed_over_remote_desktop_drops_on_its_target_in_the_tray() {
         // Windows echoes each point after Howl moved on, and the last one in the hold.
