@@ -38,7 +38,10 @@ use crate::{
     reply_speech,
     reply_speech::Speaking,
     run_view::RunFacts,
-    safety_controls::{GuardedPresenter, PREVIEW_DWELL, PREVIEW_LIMIT, StopCheck, TaskControls},
+    safety_controls::{
+        GuardedPresenter, PREVIEW_DWELL, PREVIEW_LIMIT, StopCheck, TaskControls,
+        question::Question as Shown,
+    },
     shell::{ConfirmationDetail, PendingClarification, Presenter, Preview, StepResult},
     skills::{self, Recorder},
     skills_confirm::{DeleteQuestion, SavedStepQuestion},
@@ -477,7 +480,7 @@ fn start_job(
         goal,
         move |context| {
             let stopped = || context.stopped();
-            let mut ask = |question: &str, reason: &'static str| {
+            let mut ask = |question: &Shown| {
                 let post = |ask| {
                     asks(JobEvent::Ask {
                         number: context.number,
@@ -485,7 +488,7 @@ fn start_job(
                         stop: StopCheck::job(context.stop()),
                     })
                 };
-                planner::ask_text_on_ui(&post, &stopped, question.to_owned(), reason)
+                planner::ask_shown_on_ui(&post, &stopped, question)
             };
             planner::run_background(
                 context,

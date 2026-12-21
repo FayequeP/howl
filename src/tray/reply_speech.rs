@@ -532,7 +532,7 @@ pub fn saved_reply(reply: &SkillReply) -> &'static str {
 
 /// The question for a task step that waits for yes or no, from the planner's fixed
 /// reason for it. An unknown reason still asks, in words that claim nothing.
-pub fn step_question(reason: &'static str) -> &'static str {
+pub fn step_question(reason: &str) -> &'static str {
     match reason {
         "The model asked to check with you first." => {
             "The model wants to check with you, so may I go ahead?"

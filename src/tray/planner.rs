@@ -8,7 +8,10 @@ use crate::{
     activity_log::{self, Answer, Entry, Typed},
     correction::CorrectionLine,
     reply_speech,
-    safety_controls::CONFIRM_TIMEOUT,
+    safety_controls::{
+        CONFIRM_TIMEOUT,
+        question::{Kind, Question as Shown},
+    },
     shell::{self, Presenter, Preview, StepResult},
 };
 use howlpc::{
@@ -414,6 +417,8 @@ pub struct Question {
     pub description: String,
     pub reason: &'static str,
     pub model_note: Option<String>,
+    /// What kind of approval it is, which names the dialog's title and buttons.
+    pub kind: Kind,
 }
 
 impl Question {
@@ -422,17 +427,27 @@ impl Question {
             description: request.description.clone(),
             reason: request.impact.reason(),
             model_note: request.model_note.clone(),
+            kind: Kind::of(request.impact),
         }
     }
 
-    pub fn text(&self) -> String {
-        let mut text = format!("{}?\r\n\r\n{}", self.description, self.reason);
-        if let Some(note) = &self.model_note {
-            text.push_str("\r\nThe model's note: ");
-            text.push_str(&shell::brief(note, SUMMARY_LIMIT));
+    /// The dialog's parts: the kind names the title and buttons, the description is
+    /// the exact action, and the model's note is labelled as its own.
+    pub fn dialog(&self) -> Shown {
+        Shown {
+            kind: self.kind,
+            title: self.kind.title().to_owned(),
+            action: Some(self.description.clone()),
+            reason: Some(self.reason.to_owned()),
+            note: self.model_note.as_deref().map(model_note),
+            hint: None,
         }
-        text
     }
+}
+
+/// The model's note as the dialog shows it: labelled as the model's and cut to fit.
+pub fn model_note(note: &str) -> String {
+    format!("The model's note: {}", shell::brief(note, SUMMARY_LIMIT))
 }
 
 /// The user's side of a task.
@@ -1019,6 +1034,7 @@ impl State<'_, '_> {
             description: description.clone(),
             reason: impact.reason(),
             model_note: None,
+            kind: Kind::of(impact),
         });
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
@@ -1212,6 +1228,7 @@ impl State<'_, '_> {
             description: description.clone(),
             reason: impact.reason(),
             model_note: action.confirm.clone(),
+            kind: Kind::of(impact),
         });
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
             self.log_answer(&action.op, answer);
@@ -2056,6 +2073,7 @@ impl Operator for TaskOperator<'_, '_> {
             description: self.description.clone(),
             reason: impact.reason(),
             model_note: self.model_note.clone(),
+            kind: Kind::of(impact),
         });
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
@@ -2190,6 +2208,7 @@ impl Operator for TaskOperator<'_, '_> {
             description: description.clone(),
             reason: impact.reason(),
             model_note: self.model_note.clone(),
+            kind: Kind::of(impact),
         });
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
@@ -2869,6 +2888,7 @@ pub fn quick_carry_out(
             description: format!("Open {}", safety::quote(name, 60)),
             reason: impact.reason(),
             model_note: None,
+            kind: Kind::of(impact),
         });
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
@@ -3018,6 +3038,7 @@ pub fn instant_carry_out(
             description,
             reason,
             model_note: None,
+            kind: Kind::of_product(impact),
         });
         // Stop logs its own line where it closed the question.
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
@@ -17956,7 +17977,7 @@ mod tests {
 pub(super) use tray::LiveDesk;
 #[cfg(windows)]
 pub(super) use tray::{
-    Ask, Tasks, ask_on_ui, ask_text_on_ui, early_step, open_early, run_background, warm_up,
+    Ask, Tasks, ask_on_ui, ask_shown_on_ui, early_step, open_early, run_background, warm_up,
 };
 
 /// The tray's live side: the window and desktop, the chosen model, the question box,
@@ -18028,10 +18049,9 @@ mod tray {
 
     /// A question the worker waits on while the tray window shows it.
     pub struct Ask {
-        pub question: String,
-        /// The fixed reason for the question, from [`Impact::reason`], which is safe to
-        /// say aloud: the question itself can quote what the model meant to type.
-        pub reason: &'static str,
+        /// What the dialog shows: the kind's title and buttons, the exact action, the
+        /// risk and the model's note.
+        pub question: Shown,
         answer: mpsc::SyncSender<Answer>,
     }
 
@@ -18047,10 +18067,11 @@ mod tray {
             reason: &'static str,
         ) -> (Self, std::sync::mpsc::Receiver<Answer>) {
             let (answer, answered) = std::sync::mpsc::sync_channel(1);
+            let mut shown = Shown::titled(Kind::Unknown, question);
+            shown.reason = Some(reason.to_owned());
             (
                 Self {
-                    question: question.to_owned(),
-                    reason,
+                    question: shown,
                     answer,
                 },
                 answered,
@@ -18065,21 +18086,19 @@ mod tray {
         stopped: &dyn Fn() -> bool,
         question: &Question,
     ) -> Option<Answer> {
-        ask_text_on_ui(post, stopped, question.text(), question.reason)
+        ask_shown_on_ui(post, stopped, &question.dialog())
     }
 
     /// [`ask_on_ui`] for a question already worded, such as a background job's, which
     /// names the job.
-    pub fn ask_text_on_ui(
+    pub fn ask_shown_on_ui(
         post: &dyn Fn(Ask) -> bool,
         stopped: &dyn Fn() -> bool,
-        question: String,
-        reason: &'static str,
+        question: &Shown,
     ) -> Option<Answer> {
         let (answer, answered) = mpsc::sync_channel(1);
         if !post(Ask {
-            question,
-            reason,
+            question: question.clone(),
             answer,
         }) {
             return None;
@@ -19213,7 +19232,7 @@ mod tray {
         context: &JobContext,
         goal: &str,
         target: &TargetWindow,
-        ask: &mut dyn FnMut(&str, &'static str) -> Option<Answer>,
+        ask: &mut dyn FnMut(&Shown) -> Option<Answer>,
         log: &dyn Fn(Entry),
         limits: JobLimits,
         changed: &dyn Fn(),

@@ -20,6 +20,7 @@ use crate::{
     safety_controls::{
         CONFIRM_TIMEOUT, PAUSED_HINT, PauseHold, StopCheck, TaskControls,
         native::{self as safety, SafetyControls},
+        question::{Kind, Question as Shown},
     },
     settings::Settings,
     shell::{self, ConfirmationDetail, PendingClarification},
@@ -1781,10 +1782,14 @@ impl App {
         self.runs.lock().waiting(true);
         self.voice_hint_detail = Some("Waiting for your answer".into());
         self.render_voice_status();
-        self.say(reply_speech::step_question(ask.reason));
+        self.say(reply_speech::step_question(
+            ask.question.reason.as_deref().unwrap_or(""),
+        ));
         let stop = self.controls.stop_check(self.active_request);
-        let hint = self.live.is_on().then_some(live_session::ANSWER_ON_SCREEN);
-        let question = live_session::prompt(&ask.question, hint);
+        let mut question = ask.question.clone();
+        if let Some(hint) = self.live.is_on().then_some(live_session::ANSWER_ON_SCREEN) {
+            question.add_hint(hint);
+        }
         self.questions.opened(Instant::now());
         let answer = unsafe {
             let limit = self.step_question_limit();
@@ -2091,13 +2096,15 @@ impl App {
         self.render_voice_status();
         self.say(reply_speech::approval(question.request.impact));
         let stop = self.controls.stop_check(self.active_request);
-        let hint = self.live.is_on().then_some(live_session::ANSWER_ON_SCREEN);
-        let text = live_session::prompt(&question.question(), hint);
+        let mut shown = question.dialog();
+        if let Some(hint) = self.live.is_on().then_some(live_session::ANSWER_ON_SCREEN) {
+            shown.add_hint(hint);
+        }
         self.questions.opened(Instant::now());
         self.runs.lock().waiting(true);
         let answer = unsafe {
             self.safety.confirm_replay_step(
-                &text,
+                &shown,
                 CONFIRM_TIMEOUT,
                 &self.controls.pause,
                 &stop,
@@ -2141,11 +2148,13 @@ impl App {
         self.hint_tour = None;
         self.prompt_opened();
         let stop = self.controls.fresh_any_stop_check();
-        let hint = self.live.is_on().then_some(live_session::ANSWER_ON_SCREEN);
-        let text = live_session::prompt(&question.question, hint);
+        let mut shown = Shown::titled(Kind::Delete, question.question.clone());
+        if let Some(hint) = self.live.is_on().then_some(live_session::ANSWER_ON_SCREEN) {
+            shown.add_hint(hint);
+        }
         self.runs.lock().waiting(true);
         let approved =
-            unsafe { safety::confirm_yes_no(self.command, &text, CONFIRM_TIMEOUT, &stop) };
+            unsafe { safety::confirm_yes_no(self.command, &shown, CONFIRM_TIMEOUT, &stop) };
         self.runs.lock().waiting(false);
         self.wolf = None;
         self.voice_hint_detail = None;
@@ -4317,10 +4326,12 @@ unsafe fn confirm(
     stop: &StopCheck,
     hint: Option<&str>,
 ) -> Answer {
-    let Some(question) = confirmation_question(window_title, prompt) else {
+    let Some(mut question) = confirmation_question(window_title, prompt) else {
         return Answer::Declined;
     };
-    let question = live_session::prompt(&question, hint);
+    if let Some(hint) = hint {
+        question.add_hint(hint);
+    }
     unsafe {
         safety::confirm_timed(owner, &question, CONFIRM_TIMEOUT, stop, || {
             await_second_escape(stop)
@@ -4328,13 +4339,20 @@ unsafe fn confirm(
     }
 }
 
-fn confirmation_question(window_title: &str, prompt: &ConfirmationDetail) -> Option<String> {
+pub(crate) fn confirmation_question(
+    window_title: &str,
+    prompt: &ConfirmationDetail,
+) -> Option<Shown> {
     let target = &prompt.target;
+    let kind = Kind::of_product(prompt.impact);
     if let Some(approval) = &prompt.gesture {
-        return Some(format!(
-            "{} in “{window_title}”?\r\n\r\nThis asks about “{target}”. Safety category: {:?}. This will act on the live window.",
-            approval.words.sentence, prompt.impact
-        ));
+        return Some(
+            Shown::of(kind)
+                .action(format!("{} in “{window_title}”", approval.words.sentence))
+                .note(format!(
+                    "This asks about “{target}”. This will act on the live window."
+                )),
+        );
     }
     let action = match &prompt.operation {
         Operation::Invoke => format!("Activate “{target}”"),
@@ -4350,10 +4368,11 @@ fn confirmation_question(window_title: &str, prompt: &ConfirmationDetail) -> Opt
         Operation::Scroll { .. } => format!("Scroll “{target}”"),
         Operation::Explorer(_) => return None,
     };
-    Some(format!(
-        "{action} in “{window_title}”?\r\n\r\nSafety category: {:?}. This will act on the live window.",
-        prompt.impact
-    ))
+    Some(
+        Shown::of(kind)
+            .action(format!("{action} in “{window_title}”"))
+            .note("This will act on the live window."),
+    )
 }
 
 fn target_rect(bounds: Bounds) -> TargetRect {
@@ -5033,8 +5052,8 @@ $form.Controls.Add($edit)
                 &mut FillFirstEdit { turn: 0 },
                 &mut desk,
                 JobPeople {
-                    ask: &mut |question, _reason| {
-                        questions.push(question.to_owned());
+                    ask: &mut |question| {
+                        questions.push(question.clone());
                         None
                     },
                     log: &|_| {},
@@ -5105,7 +5124,10 @@ $form.Controls.Add($edit)
                 let stop = StopCheck::job(stop.clone());
                 thread::spawn(move || {
                     safety::ask_without_focus(
-                        "Howl Jr job 1 (\"test\") wants to press Send. Run this step?",
+                        &crate::safety_controls::question::Question::titled(
+                            Kind::Send,
+                            "Howl Jr job 1 (\"test\") wants to press Send. Run this step?",
+                        ),
                         CONFIRM_TIMEOUT,
                         &stop,
                     )
@@ -5113,7 +5135,7 @@ $form.Controls.Add($edit)
             };
             let started = Instant::now();
             let question = loop {
-                if let Ok(found) = FindWindowW(w!("HowlPCJobQuestion"), None)
+                if let Ok(found) = FindWindowW(w!("HowlPCQuestion"), None)
                     && !found.is_invalid()
                     && IsWindowVisible(found).as_bool()
                 {
@@ -5143,7 +5165,14 @@ $form.Controls.Add($edit)
 
             let quiet = StopCheck::job(Arc::new(AtomicBool::new(false)));
             assert_eq!(
-                safety::ask_without_focus("Nobody answers this.", Duration::from_secs(1), &quiet),
+                safety::ask_without_focus(
+                    &crate::safety_controls::question::Question::titled(
+                        Kind::Send,
+                        "Nobody answers this."
+                    ),
+                    Duration::from_secs(1),
+                    &quiet,
+                ),
                 Answer::TimedOut,
                 "an unanswered question is a no"
             );
