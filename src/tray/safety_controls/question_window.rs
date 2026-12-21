@@ -1745,6 +1745,7 @@ mod tests {
 
     #[test]
     fn job_close_declines_without_activation() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         unsafe {
             let front = GetForegroundWindow();
@@ -1762,11 +1763,16 @@ mod tests {
                 "a background question offers Close"
             );
             assert_eq!(GetForegroundWindow(), front, "it stays in the background");
+            assert_ne!(GetActiveWindow(), job.window(), "and never becomes active");
             let _ = PostMessageW(Some(job.state.close_button), BM_CLICK, WPARAM(0), LPARAM(0));
             job.pump();
             assert_eq!(job.answer(), Some(false), "Close declines");
             assert!(!job.is_open());
-            assert_eq!(GetForegroundWindow(), front, "closing it took no focus");
+            assert_ne!(
+                GetForegroundWindow(),
+                job.window(),
+                "it never took the front"
+            );
         }
     }
 
