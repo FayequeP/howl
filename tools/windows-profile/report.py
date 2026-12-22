@@ -196,10 +196,12 @@ def compare(label, base, new, problems):
         old_passed, new_passed = (
             [m for t, m in side[key] if t.get("verified") is True] for side in (base, new)
         )
-        if old_passed and not new_passed:
-            lost.append(name)
-        if new_passed and not old_passed:
-            gained.append(name)
+        if bool(old_passed) != bool(new_passed):
+            other = new[key] if old_passed else base[key]
+            if any(t.get("verified") is None for t, _ in other):
+                problems.append(f"{label}: {name} passed on one side and was not graded on the other")
+            else:
+                (lost if old_passed else gained).append(name)
         old_runs, new_runs = ([m for m in passed if m] for passed in (old_passed, new_passed))
         if not old_runs or not new_runs:
             continue

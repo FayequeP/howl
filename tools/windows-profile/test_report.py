@@ -255,6 +255,44 @@ class Matched(unittest.TestCase):
             self.assertEqual((got["pairs"], got["lost"], got["gained"]), (0, [], []))
             self.assertEqual(len(summary["problems"]), 1)
 
+    def test_an_ungraded_case_is_named_as_unknown_and_never_as_lost_or_gained(self):
+        def rows(*grades):
+            return [
+                trial(1000 + i * 3000, 3000 + i * 3000, verified=grade, case=f"T0{i + 1}")
+                for i, grade in enumerate(grades)
+            ]
+        for grades, failed, ungraded in (
+            ((None, False), ["T02 warm"], ["T01 warm"]),
+            ((False, None), ["T01 warm"], ["T02 warm"]),
+            ((None, None), [], ["T01 warm", "T02 warm"]),
+            ((False, False), ["T01 warm", "T02 warm"], []),
+            ((True, False), ["T02 warm"], []),
+            ((True, True), [], []),
+        ):
+            for direction, sides in (
+                ("lost", (rows(True, True), rows(*grades))), ("gained", (rows(*grades), rows(True, True))),
+            ):
+                with self.subTest(grades=grades, direction=direction):
+                    summary = self.pair(*sides)
+                    other = {"lost": "gained", "gained": "lost"}[direction]
+                    self.assertEqual(summary["matched"]["new"][direction], failed)
+                    self.assertEqual(summary["matched"]["new"][other], [])
+                    self.assertEqual(
+                        summary["problems"],
+                        [f"new: {name} passed on one side and was not graded on the other" for name in ungraded],
+                    )
+
+    def test_repeats_of_a_case_are_judged_together(self):
+        passed = [trial(1000, 3000)]
+        for grades, lost, problems in (
+            ((False, None), [], 1), ((False, False), ["T01 warm"], 0), ((None, True), [], 0),
+        ):
+            with self.subTest(grades=grades):
+                repeats = [trial(1000 + i * 3000, 3000 + i * 3000, verified=v) for i, v in enumerate(grades)]
+                summary = self.pair(passed, repeats)
+                self.assertEqual(summary["matched"]["new"]["lost"], lost)
+                self.assertEqual(len(summary["problems"]), problems)
+
     def test_an_unmeasured_success_is_still_gained_over_a_failure(self):
         got = self.pair([trial(1000, 3000, verified=False)], [trial(1010, 1080)])["matched"]["new"]
         self.assertEqual((got["lost"], got["gained"]), ([], ["T01 warm"]))

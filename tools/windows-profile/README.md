@@ -72,9 +72,9 @@ python $tool report (Get-ChildItem $out\*.json).FullName --trials $out\trials.js
   the report says so. For a tail estimate collect well over 20 per state.
 - With `--baseline`, each case is compared with itself in the same state, and
   the median of those ratios is shown. Cases that only one side completed are
-  listed as lost or gained.
-  This follows the grades alone; an attempt that was not measured is never lost
-  for that reason.
+  listed as lost or gained. This follows the grades alone. A case that passed on
+  one side and has an ungraded attempt but no pass on the other is a problem,
+  not a loss or gain. Not being measured never makes a case lost.
 - "–" means unknown, not zero. "Unmeasured" counts attempts without CPU and
   memory: no session covered them, more than one did, or no Howl process was
   seen. A runner whose program name does not start with `howl` is such a case.
