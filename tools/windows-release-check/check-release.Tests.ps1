@@ -217,11 +217,12 @@ Describe 'check-release.ps1 with a simulated Setup' {
         (Get-Content -LiteralPath (Join-Path $realPackaging 'product.ini')) -replace '^CliExe=howl\.exe$', 'CliExe=howl.ps1' |
             Set-Content -LiteralPath (Join-Path $files 'packaging/product.ini')
         Set-Content -LiteralPath (Join-Path $files 'packaging/test-installer.ps1') -Value @'
-if (!('InstallerProbe' -as [type])) {
-    Add-Type 'public static class InstallerProbe {
+if (!('SimulatedProbe' -as [type])) {
+    Add-Type 'public static class SimulatedProbe {
         public static System.IntPtr Window(string name, int id) { return new System.IntPtr(1); }
         public static string[] Windows(int id) { return new string[0]; } }'
 }
+[psobject].Assembly.GetType('System.Management.Automation.TypeAccelerators')::Add('InstallerProbe', [SimulatedProbe])
 '@
         $savedEnvironment = $env:OS, $env:LOCALAPPDATA, $env:GITHUB_ACTIONS, $env:RUNNER_ENVIRONMENT
         $env:OS = 'Windows_NT'
@@ -273,6 +274,8 @@ if (!('InstallerProbe' -as [type])) {
 
     AfterEach {
         $env:OS, $env:LOCALAPPDATA, $env:GITHUB_ACTIONS, $env:RUNNER_ENVIRONMENT = $savedEnvironment
+        # An alias, because the Windows-only test above may have loaded the real type already.
+        [psobject].Assembly.GetType('System.Management.Automation.TypeAccelerators')::Remove('InstallerProbe') | Out-Null
     }
 
     It 'passes every step when nothing is lost or left behind' {
