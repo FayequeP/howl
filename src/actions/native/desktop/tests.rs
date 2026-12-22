@@ -252,8 +252,8 @@ if ($env:HOWL_TITLE -like '*notes*') {
     $timer = New-Object Windows.Forms.Timer
     $timer.Interval = 300
     $timer.Add_Tick({ $timer.Stop(); $form.Activate() })
-    Add-Button 'Come forward' 10 { Count-Click; $form.Activate() }
-    Add-Button 'Come forward later' 50 { Count-Click; $timer.Start() }
+    Add-Button 'Raise now' 10 { Count-Click; $form.Activate() }
+    Add-Button 'Raise later' 50 { Count-Click; $timer.Start() }
 }
 [Windows.Forms.Application]::Run($form)
 "#;
@@ -402,7 +402,7 @@ fn attach(app: &SelfActivating) -> WindowScope {
                 .snapshot()
                 .elements
                 .iter()
-                .any(|element| element.name == "Come forward later")
+                .any(|element| element.name == "Raise later")
         {
             return scope;
         }
@@ -434,7 +434,7 @@ fn a_background_click_leaves_the_user_typing_where_they_were() {
     let clipboard = unsafe { GetClipboardSequenceNumber() };
 
     // The app's title changes with each click, so the second one meets a changed window.
-    for (clicks, button) in [(1, "Come forward"), (2, "Come forward later")] {
+    for (clicks, button) in [(1, "Raise now"), (2, "Raise later")] {
         assert_eq!(click_in_background(&mut scope, button), CLICKED, "{button}");
         assert_eq!(
             front_after(Duration::from_secs(1)),
@@ -477,7 +477,7 @@ fn a_window_brought_forward_on_purpose_after_a_background_click_stays() {
     let _idle = ExpiredForegroundLock::new();
 
     bring_to_front(notes.window);
-    assert_eq!(click_in_background(&mut scope, "Come forward"), CLICKED);
+    assert_eq!(click_in_background(&mut scope, "Raise now"), CLICKED);
     let target = WindowSelector::Window(window_ref(app.window).unwrap());
     let report = switch_to(&target, None).expect("Howl switches to the app");
     assert!(report.activated());
@@ -488,7 +488,7 @@ fn a_window_brought_forward_on_purpose_after_a_background_click_stays() {
     );
 
     bring_to_front(notes.window);
-    assert_eq!(click_in_background(&mut scope, "Come forward"), CLICKED);
+    assert_eq!(click_in_background(&mut scope, "Raise now"), CLICKED);
     // `bring_to_front` taps a key, as a user going to the app would.
     bring_to_front(app.window);
     assert_eq!(
