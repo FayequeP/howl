@@ -1,6 +1,6 @@
 // One harmless window for the Windows task suite, described by a JSON file. It does
-// nothing but report what its controls hold and how often each button or menu item was
-// used, in a second JSON file. Compiled by the C# compiler that ships with Windows, so
+// nothing but report, in a second JSON file, what its controls hold, how often each button
+// or menu item was used, and what the controls held each time one was. Compiled by the C# compiler that ships with Windows, so
 // C# 5 only.
 //   fixture.exe <spec.json> <state.json>
 using System;
@@ -19,6 +19,7 @@ static class Fixture
 {
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     static readonly SortedDictionary<string, object> State = new SortedDictionary<string, object>();
+    static readonly List<object> Uses = new List<object>();
     static string statePath;
     static string written = "";
     // Reads what the open controls hold. Asked rather than told: Windows sends no change
@@ -45,7 +46,7 @@ static class Fixture
     static void Report()
     {
         foreach (var read in Reads) read();
-        var now = Json.Serialize(State);
+        var now = Json.Serialize(new Dictionary<string, object> { { "state", State }, { "used", Uses } });
         if (now == written) return;
         try
         {
@@ -124,6 +125,7 @@ static class Fixture
         foreach (var read in Reads) read();
         var times = (int)State[name] + 1;
         State[name] = times;
+        Uses.Add(new Dictionary<string, object> { { "control", name }, { "held", new SortedDictionary<string, object>(State) } });
         status.Text = "Done: " + name + (times > 1 ? ", " + times + " times" : "");
     }
 

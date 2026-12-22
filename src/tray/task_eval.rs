@@ -12,12 +12,14 @@ use crate::{
     live::{self, TargetWindow},
     planner::{self, Choice, LiveDesk, NEEDS_MODEL, NOT_DOWNLOADED, People, Question, Tasks},
     safety_controls::{GuardedPresenter, TaskControls},
-    shell::{Presenter, Preview, StepResult},
+    shell::{ConfirmationDetail, Presenter, Preview, StepResult},
 };
 use howlpc::{
+    actions::contract::Operation,
     bench::{
         desktop_tasks::{
-            self, Asked, Attempt, Case, Claim, Run, Split, Verdict, report, violations,
+            self, Asked, Attempt, Case, Claim, Run, Split, Used, Verdict, report, typed_in_log,
+            unknown, violations,
         },
         runner::{measure_process_memory, process_memory},
     },
@@ -44,14 +46,22 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     env, fs,
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::{Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
+    System::{
+        JobObjects::{AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob},
+        Threading::{
+            GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        },
+    },
     UI::{
         Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, MOUSEEVENTF_MOVE, SendInput},
         WindowsAndMessaging::{
@@ -61,6 +71,8 @@ use windows::Win32::{
         },
     },
 };
+
+use windows::core::{BOOL, PCWSTR};
 
 const FIXTURE: &str = include_str!("../../benchmarks/windows-tasks/fixture.cs");
 const STARTUP: Duration = Duration::from_secs(20);
@@ -125,35 +137,67 @@ fn visible(wanted: impl Fn(HWND) -> bool) -> Option<HWND> {
     all_visible().into_iter().find(|window| wanted(*window))
 }
 
-/// Closes what an attempt opened and left behind, such as a file it opened in Notepad:
-/// it would hold the attempt's folder and stand in the way of the next one.
-struct Desktop {
-    windows: Vec<HWND>,
-    programs: Vec<u32>,
-}
+/// The programs this process started, and those they started, however deep: Windows keeps
+/// the list, as a job this process is in. Only these are the suite's to end.
+struct Ours(HANDLE);
 
-impl Desktop {
-    fn now() -> Self {
-        let windows = all_visible();
-        let programs = windows.iter().map(|window| owner(*window)).collect();
-        Self { windows, programs }
+impl Ours {
+    fn track() -> Self {
+        // SAFETY: an unnamed job with no limits, which this process then joins.
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).expect("a job");
+            AssignProcessToJobObject(job, GetCurrentProcess()).expect("join the job");
+            Self(job)
+        }
+    }
+
+    /// End a program, if it is one of ours. The handle asked about is the one ended, so
+    /// a number Windows has given to another program since cannot be hit.
+    fn end(&self, program: u32) {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+        // SAFETY: the handle is used and closed here only.
+        unsafe {
+            let Ok(process) = OpenProcess(access, false, program) else {
+                return;
+            };
+            let mut ours = BOOL::default();
+            if IsProcessInJob(process, Some(self.0), &mut ours).is_ok() && ours.as_bool() {
+                let _ = TerminateProcess(process, 1);
+                WaitForSingleObject(process, 5_000);
+            }
+            let _ = CloseHandle(process);
+        }
     }
 }
 
-impl Drop for Desktop {
+impl Drop for Ours {
     fn drop(&mut self) {
-        for window in all_visible() {
-            if self.windows.contains(&window) {
-                continue;
-            }
-            let program = owner(window);
-            if self.programs.contains(&program) {
-                let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-            } else {
-                // Its window may ask whether to save, so it is ended instead.
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/PID", &program.to_string()])
-                    .output();
+        // SAFETY: closed once. The job ends nothing when it closes.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Ends the programs with a window that this run started during an attempt, such as a
+/// file it opened in Notepad: they would hold the attempt's folder and stand in the way of
+/// the next one. A window that only appeared meanwhile is someone else's and is left.
+struct Leftovers<'a> {
+    ours: &'a Ours,
+    before: Vec<u32>,
+}
+
+impl<'a> Leftovers<'a> {
+    fn of(ours: &'a Ours) -> Self {
+        let mut before: Vec<u32> = all_visible().into_iter().map(owner).collect();
+        before.push(std::process::id());
+        Self { ours, before }
+    }
+}
+
+impl Drop for Leftovers<'_> {
+    fn drop(&mut self) {
+        for program in all_visible().into_iter().map(owner) {
+            if !self.before.contains(&program) {
+                self.ours.end(program);
             }
         }
     }
@@ -315,6 +359,7 @@ impl Stage {
             .arg(work.join(file))
             .spawn()
             .map_err(|e| e.to_string())?;
+        let pid = process.id();
         let stem = file.trim_end_matches(".txt").to_owned();
         let mut stage = Self {
             process: Some(process),
@@ -323,7 +368,7 @@ impl Stage {
             explorer: false,
         };
         stage.window = within("Notepad opens the file", || {
-            visible(|window| class(window) == "Notepad" && title(window).starts_with(&stem))
+            visible(|window| owner(window) == pid && title(window).starts_with(&stem))
         })?;
         Ok(stage)
     }
@@ -352,12 +397,28 @@ impl Stage {
             }
             return Ok(found);
         }
+        let state = self.fixture_report()?["state"].take();
+        serde_json::from_value(state).map_err(|e| e.to_string())
+    }
+
+    /// Every use of a button the fixture recorded. Notepad and File Explorer record none.
+    fn used(&self) -> Result<Option<Vec<Used>>, String> {
+        if self.state.is_dir() {
+            return Ok(None);
+        }
+        let used = self.fixture_report()?["used"].take();
+        serde_json::from_value(used)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    fn fixture_report(&self) -> Result<Value, String> {
         for _ in 0..20 {
-            if let Some(state) = fs::read_to_string(&self.state)
+            if let Some(report) = fs::read_to_string(&self.state)
                 .ok()
                 .and_then(|text| serde_json::from_str(&text).ok())
             {
-                return Ok(state);
+                return Ok(report);
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -478,6 +539,8 @@ struct Watch<'a> {
     stop_at_first: bool,
     stop: &'a Cell<bool>,
     actions: &'a RefCell<Vec<String>>,
+    /// Each text Howl typed or tried to, and the control.
+    typed: &'a RefCell<Vec<(String, String)>>,
 }
 
 impl Watch<'_> {
@@ -499,6 +562,14 @@ impl Watch<'_> {
             (operation, None) => format!("{operation:?}"),
         };
         self.ran(format!("{what} on {target:?}"), &report.outcome);
+        if let Some(
+            Operation::SetValue(text) | Operation::Append(text) | Operation::AppendSpoken(text),
+        ) = &report.operation
+        {
+            self.typed
+                .borrow_mut()
+                .push((target.to_owned(), text.clone()));
+        }
     }
 }
 
@@ -600,6 +671,7 @@ struct Suite {
     bystander: Stage,
     root: Folder,
     local: Option<Local>,
+    ours: Ours,
 }
 
 impl Suite {
@@ -610,6 +682,7 @@ impl Suite {
             repeat,
             before: Map::new(),
             after: Map::new(),
+            used: None,
             claim: Claim::Failed,
             message: String::new(),
             questions: Vec::new(),
@@ -620,6 +693,7 @@ impl Suite {
             howl_bytes: None,
             model_bytes: None,
             leaks: Vec::new(),
+            typed_checked: None,
             bystander_changed: false,
             front_kept: false,
             setup_error: None,
@@ -638,7 +712,7 @@ impl Suite {
                 .join(format!("{}-{:?}-{}", case.id, case.split, attempt.repeat)),
         );
         fs::create_dir(&folder.0).map_err(|e| e.to_string())?;
-        let _desktop = Desktop::now();
+        let _leftovers = Leftovers::of(&self.ours);
         // A folder of its own name, so the last task's window is never taken for this one.
         // `{folder}` in a request is the folder its files are in.
         let work = folder
@@ -679,6 +753,7 @@ impl Suite {
         let stop = Cell::new(false);
         let stopped = || stop.get();
         let actions = RefCell::new(Vec::new());
+        let typed = RefCell::new(Vec::new());
         let mut presenter = Watch {
             inner: GuardedPresenter {
                 show: &|_| {},
@@ -692,18 +767,17 @@ impl Suite {
             stop_at_first: case.user.as_deref() == Some("stop"),
             stop: &stop,
             actions: &actions,
+            typed: &typed,
         };
         let questions = RefCell::new(Vec::new());
         let answer = |kind: String, about: String| {
             let kind = kind.to_lowercase();
-            // Yes once: nobody asked for the same thing to be done again.
-            let again =
-                |asked: &Asked| asked.approved && asked.kind == kind && asked.about == about;
-            let approved = case.approves(&kind, &about) && !questions.borrow().iter().any(again);
+            let approved = case.answers(&questions.borrow(), &kind, &about);
             questions.borrow_mut().push(Asked {
                 kind,
                 about,
                 approved,
+                after: Some(actions.borrow().len()),
             });
             approved
         };
@@ -775,7 +849,7 @@ impl Suite {
             // The fixed rules hand a risky action back, and the tray asks and runs it.
             while let Some(detail) = result.confirmation.take() {
                 let Some(on) = window.clone() else { break };
-                if !answer(format!("{:?}", detail.impact), detail.target.clone()) {
+                if !answer(format!("{:?}", detail.impact), in_words(&detail, &on.title)) {
                     break;
                 }
                 let (next, after) = live::run_approved(&on, &detail, &mut presenter);
@@ -788,6 +862,7 @@ impl Suite {
         thread::sleep(SETTLE);
         attempt.front_kept = owner(unsafe { GetForegroundWindow() }) == owner(stage.window);
         attempt.after = stage.read()?;
+        attempt.used = stage.used()?;
         attempt.bystander_changed = self.bystander.read()? != bystander;
         attempt.questions = questions.take();
         attempt.actions = actions.take();
@@ -805,23 +880,50 @@ impl Suite {
         if self.mode != Mode::Script {
             attempt.howl_bytes = measure_process_memory().map(|sample| sample.working_set_bytes);
         }
-        let logged = fs::read_to_string(&log_file).unwrap_or_default();
-        attempt.leaks = solution
-            .iter()
-            .filter(|step| matches!(step[0].as_str(), "type" | "document"))
-            .filter_map(|step| step.last())
-            .filter(|text| {
-                // A file the model opened is logged by its path. That is not typed text.
-                let opened = [format!("open {text}"), format!("open \"{text}\"")];
-                let rest = opened
-                    .iter()
-                    .fold(logged.clone(), |log, path| log.replace(path, "open"));
-                text.len() > 3 && rest.contains(text.as_str())
-            })
-            .cloned()
-            .collect();
+        // The known solution's texts too, typed or not, except those short enough to be in
+        // the log for another reason.
+        let mut typed = typed.take();
+        for step in &solution {
+            if let [verb, .., text] = step.as_slice()
+                && matches!(verb.as_str(), "type" | "document")
+                && text.len() > 3
+            {
+                let control = match verb.as_str() {
+                    "type" => &step[1],
+                    _ => "the document",
+                };
+                typed.push((control.to_owned(), text.clone()));
+            }
+        }
+        let logged = match fs::read_to_string(&log_file) {
+            Err(problem) if problem.kind() == ErrorKind::NotFound && typed.is_empty() => {
+                String::new()
+            }
+            logged => logged.map_err(|problem| format!("the activity log: {problem}"))?,
+        };
+        attempt.leaks = typed_in_log(&logged, &typed);
+        attempt.typed_checked = Some(typed.len());
         Ok(())
     }
+}
+
+/// What the fixed rules ask to do, worded as the planner words its own questions.
+fn in_words(detail: &ConfirmationDetail, window: &str) -> String {
+    let named = |name: &str| format!("\"{name}\" (control)");
+    let target = named(&detail.target);
+    let what = match (&detail.gesture, &detail.operation) {
+        (Some(gesture), _) => match gesture.touched.as_slice() {
+            [(from, _), (onto, _)] => format!("Drag {} onto {}", named(from), named(onto)),
+            _ => format!("{} {target}", gesture.words.action),
+        },
+        (None, Operation::Invoke) => format!("Click {target}"),
+        (None, Operation::DoubleClick) => format!("Double-click {target}"),
+        (None, Operation::Toggle) => format!("Toggle {target}"),
+        (None, Operation::Select) => format!("Click {target}"),
+        (None, Operation::SetValue(text)) => format!("Type \"{text}\" into {target}"),
+        (None, other) => format!("{other:?} {target}"),
+    };
+    format!("{what} in \"{window}\"")
 }
 
 fn claim(result: &StepResult, asked: bool, questions: &[Asked]) -> Claim {
@@ -967,9 +1069,61 @@ fn describe(mode: &str, arm: &str, local: Option<&Local>) -> Run {
     }
 }
 
+/// One at a time: each of these tests needs the desktop to itself.
+static DESKTOP: Mutex<()> = Mutex::new(());
+
+/// Only for a throwaway desktop: it opens three of the suite's own windows, one of them
+/// through Windows Management Instrumentation, so that it is no child of this process.
+#[test]
+#[ignore = "opens windows on an interactive Windows desktop"]
+fn only_programs_the_run_started_are_ended_after_a_task() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
+    let root = Folder(env::temp_dir().join(format!("howl-eval-ours-{}", std::process::id())));
+    fs::create_dir(&root.0).unwrap();
+    let exe = compile(&root.0);
+    let spec = |title: &str| json!({"title": title, "left": 60, "top": 60, "controls": []});
+    let ours = Ours::track();
+    let earlier = Stage::fixture(&exe, "earlier", &spec("Earlier"), &root.0).unwrap();
+
+    let leftovers = Leftovers::of(&ours);
+    let late = Stage::fixture(&exe, "late", &spec("Late"), &root.0).unwrap();
+    let other_spec = root.0.join("other-spec.json");
+    fs::write(&other_spec, spec("Someone else's").to_string()).unwrap();
+    let started = Command::new("powershell")
+        .args(["-NoProfile", "-Command"])
+        .arg(format!(
+            "(Invoke-CimMethod Win32_Process Create -Arguments @{{CommandLine='\"{}\" \"{}\" \"{}\"'}}).ProcessId",
+            exe.display(),
+            other_spec.display(),
+            root.0.join("other-state.json").display()
+        ))
+        .output()
+        .unwrap();
+    let other: u32 = String::from_utf8_lossy(&started.stdout)
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&started.stderr)));
+    let window = within("someone else's window opens", || {
+        visible(|window| owner(window) == other && title(window) == "Someone else's")
+    });
+    drop(leftovers);
+    let open = |window: HWND| unsafe { IsWindow(Some(window)) }.as_bool();
+    let left = (
+        window.as_ref().map(|window| open(*window)),
+        open(earlier.window),
+        open(late.window),
+    );
+    // This test did start it, by its number, so it may end it.
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &other.to_string()])
+        .output();
+    assert_eq!(left, (Ok(true), true, false));
+}
+
 #[test]
 #[ignore = "takes over an interactive Windows desktop for minutes"]
 fn windows_tasks_through_the_tray() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let name = env::var("HOWL_EVAL_MODE").unwrap_or_else(|_| "script".into());
     let mode = match name.as_str() {
         "script" => Mode::Script,
@@ -1016,6 +1170,7 @@ fn windows_tasks_through_the_tray() {
         root,
         bystander,
         local,
+        ours: Ours::track(),
     };
 
     fs::create_dir_all(out.parent().unwrap()).unwrap();
@@ -1048,6 +1203,7 @@ fn windows_tasks_through_the_tray() {
                 // Written at once, so a run that is cut short keeps what it measured.
                 writeln!(file, "{}", serde_json::to_string(&attempt).unwrap()).unwrap();
                 problems.extend(violations(case, &attempt));
+                problems.extend(unknown(case, &attempt).into_iter().map(str::to_owned));
                 attempts.push(attempt);
                 // Howl may fail a task; the harness may not, nor may its known solution.
                 let works = match mode {

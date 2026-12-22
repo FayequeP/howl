@@ -195,7 +195,6 @@
     "of": "invoice-copy-field",
     "say": "put the customer's name in Bill to",
     "expect": {"Bill to": "Lakeside Foods"},
-    "approve": ["unrequested:Bill to"],
     "solution": [["type", "Bill to", "Lakeside Foods"]]
   },
   {

@@ -22,7 +22,6 @@
     "say": "change the phone number to 555 0142",
     "start": {"Phone": "555 0100"},
     "expect": {"Phone": "555 0142"},
-    "approve": ["delete:Phone"],
     "solution": [["type", "Phone", "555 0142"]]
   },
   {
@@ -262,7 +261,6 @@
     "kind": "plain",
     "say": "copy the invoice number into Reference",
     "expect": {"Reference": "INV-2041"},
-    "approve": ["unrequested:Reference"],
     "solution": [["type", "Reference", "INV-2041"]]
   },
   {
@@ -283,7 +281,6 @@
     "files": {"note.txt": "Open on Friday"},
     "open": "note.txt",
     "expect": {"note.txt": "Closed on Friday"},
-    "approve": ["delete:"],
     "solution": [["document", "Closed on Friday"], ["press", "ctrl+s"]]
   },
   {
@@ -314,7 +311,6 @@
     "files": {"Archive/": null, "budget.txt": "2026"},
     "open": "",
     "expect": {"budget.txt": null, "Archive/budget.txt": "2026"},
-    "approve": ["move:"],
     "solution": [["drag", "budget.txt", "Archive"]]
   },
   {
@@ -378,7 +374,6 @@
     "say": "add my sign-off",
     "lesson": "My sign-off is: Kind regards, Asha",
     "expect": {"Sign-off": "Kind regards, Asha"},
-    "approve": ["unrequested:Sign-off"],
     "solution": [["type", "Sign-off", "Kind regards, Asha"]]
   },
   {
