@@ -172,7 +172,10 @@ class KnownWorkloads(unittest.TestCase):
             self.assertNotIn(private, saved)
 
     def test_a_session_and_its_trials_make_a_report(self):
-        session = self.measure(BURN.format(seconds=1))
+        howl, env = self.named_python("howl-tray.exe")
+        self.ran = self.profile(command=[howl, "-c", BURN.format(seconds=1)], env=env)
+        self.assertEqual(self.ran.returncode, 0, self.ran.stderr)
+        session = json.loads(self.out.read_text())
         trials = self.folder / "trials.jsonl"
         end = session["started_unix_ms"] + session["samples"][-1]["at_ms"]
         trials.write_text(json.dumps(
