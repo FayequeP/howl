@@ -273,13 +273,6 @@ fn names(session: &Session, opener: Option<&str>, hidden: bool) -> Vec<String> {
 /// A repeated name must stay repeated, so that choosing it is refused as ambiguous.
 #[test]
 fn a_combo_lists_plain_and_grouped_items_in_order_with_repeats() {
-    both(
-        "a_combo_lists_plain_and_grouped_items_in_order_with_repeats",
-        a_combo_lists_plain_and_grouped_items_in_order_with_repeats_case,
-    );
-}
-
-fn a_combo_lists_plain_and_grouped_items_in_order_with_repeats_case() {
     let sizes = vec![
         row("Small"),
         group(vec![row("Small"), group(vec![row("Medium")])]),
@@ -299,15 +292,39 @@ fn a_combo_lists_plain_and_grouped_items_in_order_with_repeats_case() {
     });
 }
 
+/// Groups take no room from the items, so none is cut off and a repeat stays a repeat.
 #[test]
-fn combos_and_lists_never_list_another_menus_items() {
-    both(
-        "combos_and_lists_never_list_another_menus_items",
-        combos_and_lists_never_list_another_menus_items_case,
+fn a_long_combo_lists_every_item_however_many_groups_it_has() {
+    let rows = |count: usize| {
+        let mut names = vec!["Row"; count];
+        names[0] = "Small";
+        names[count - 2] = "Medium";
+        names[count - 1] = "Small";
+        names
+    };
+    let sizes = |count, groups| {
+        let mut parts: Vec<Node> = rows(count).into_iter().map(row).collect();
+        parts.splice(1..1, (0..groups).map(|_| group(Vec::new())));
+        parts
+    };
+    let window = node(
+        UIA_WindowControlTypeId,
+        "Window",
+        vec![
+            combo("Many items", sizes(511, 4)),
+            combo("Many groups", sizes(3, 520)),
+            combo("Over 512 items", sizes(600, 1)),
+        ],
     );
+    with_windows(vec![window], |session| {
+        assert_eq!(names(session, Some("Many items"), true), rows(511));
+        assert_eq!(names(session, Some("Many groups"), true), rows(3));
+        assert_eq!(names(session, Some("Over 512 items"), true), rows(600));
+    });
 }
 
-fn combos_and_lists_never_list_another_menus_items_case() {
+#[test]
+fn combos_and_lists_never_list_another_menus_items() {
     let list = |name, rows| node(UIA_ListControlTypeId, name, rows);
     let window = node(
         UIA_WindowControlTypeId,
@@ -330,14 +347,4 @@ fn combos_and_lists_never_list_another_menus_items_case() {
         assert_eq!(names(session, Some("Options"), false), ["Print", "Paste"]);
         assert_eq!(names(session, None, false), ["Print", "Paste"]);
     });
-}
-
-fn both(name: &str, case: fn()) {
-    use std::io::Write;
-    for old in [true, false] {
-        read_probe::OLD.store(old, Ordering::Relaxed);
-        let result =
-            std::panic::catch_unwind(case).map_err(|e| e.downcast_ref::<String>().cloned());
-        let _ = writeln!(std::io::stderr(), "PROBE {name} db1c802={old}: {result:?}");
-    }
 }

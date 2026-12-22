@@ -390,9 +390,6 @@ impl InvokeState {
     }
 }
 
-#[path = "read_probe.rs"]
-pub mod read_probe;
-
 struct Apartment;
 
 impl Drop for Apartment {
@@ -1227,9 +1224,6 @@ impl Session {
         opener: Option<&IUIAutomationElement>,
         hidden: bool,
     ) -> Vec<(IUIAutomationElement, String)> {
-        if read_probe::OLD.load(Ordering::Relaxed) {
-            return self.menu_items_old(opener, hidden);
-        }
         let control = |id: UIA_CONTROLTYPE_ID| unsafe {
             self.automation
                 .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
@@ -1264,8 +1258,7 @@ impl Session {
                 }
             }
         };
-        let kind =
-            opener.and_then(|opener| unsafe { read_probe::n(opener).CurrentControlType() }.ok());
+        let kind = opener.and_then(|opener| unsafe { opener.CurrentControlType() }.ok());
         let own_items = kind
             .is_some_and(|kind| [UIA_ComboBoxControlTypeId, UIA_ListControlTypeId].contains(&kind));
         if let Some(combo) = opener.filter(|_| kind == Some(UIA_ComboBoxControlTypeId)) {
@@ -1275,22 +1268,16 @@ impl Session {
         {
             add(
                 elements(unsafe {
-                    read_probe::n(&opener).FindAllBuildCache(TreeScope_Descendants, &items, &cache)
+                    opener.FindAllBuildCache(TreeScope_Descendants, &items, &cache)
                 }),
                 hidden,
             );
         }
         if !own_items {
-            for popup in
-                elements(unsafe { read_probe::n(&self.root).FindAll(TreeScope_Descendants, &menu) })
-            {
+            for popup in elements(unsafe { self.root.FindAll(TreeScope_Descendants, &menu) }) {
                 add(
                     elements(unsafe {
-                        read_probe::n(&popup).FindAllBuildCache(
-                            TreeScope_Children,
-                            &menu_item,
-                            &cache,
-                        )
+                        popup.FindAllBuildCache(TreeScope_Children, &menu_item, &cache)
                     }),
                     false,
                 );
@@ -1305,150 +1292,11 @@ impl Session {
             && let Ok(popups) = unsafe { self.automation.CreateAndCondition(&process, &menu) }
             && let Ok(desktop) = unsafe { self.automation.GetRootElement() }
         {
-            for popup in
-                elements(unsafe { read_probe::n(&desktop).FindAll(TreeScope_Children, &popups) })
-            {
+            for popup in elements(unsafe { desktop.FindAll(TreeScope_Children, &popups) }) {
                 add(
                     elements(unsafe {
-                        read_probe::n(&popup).FindAllBuildCache(
-                            TreeScope_Children,
-                            &menu_item,
-                            &cache,
-                        )
+                        popup.FindAllBuildCache(TreeScope_Children, &menu_item, &cache)
                     }),
-                    false,
-                );
-            }
-        }
-        found
-            .into_iter()
-            .filter_map(|item| {
-                let name = unsafe { item.CachedName() }.ok()?.to_string();
-                let name = name
-                    .split('\t')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                Some((item, name))
-            })
-            .collect()
-    }
-
-    pub(crate) fn menu_items_old(
-        &self,
-        opener: Option<&IUIAutomationElement>,
-        hidden: bool,
-    ) -> Vec<(IUIAutomationElement, String)> {
-        let control = |id: UIA_CONTROLTYPE_ID| unsafe {
-            self.automation
-                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
-        };
-        let (Ok(menu_item), Ok(list_item), Ok(list), Ok(menu), Ok(cache)) = (
-            control(UIA_MenuItemControlTypeId),
-            control(UIA_ListItemControlTypeId),
-            control(UIA_ListControlTypeId),
-            control(UIA_MenuControlTypeId),
-            unsafe { self.automation.CreateCacheRequest() },
-        ) else {
-            return Vec::new();
-        };
-        if unsafe { cache.AddProperty(UIA_NamePropertyId) }.is_err()
-            || unsafe { cache.AddProperty(UIA_IsOffscreenPropertyId) }.is_err()
-        {
-            return Vec::new();
-        }
-        let mut found: Vec<IUIAutomationElement> = Vec::new();
-        let mut add = |list: Result<IUIAutomationElementArray>, hidden: bool| {
-            for item in elements(list) {
-                let shown = !unsafe { item.CachedIsOffscreen() }
-                    .map(|offscreen| offscreen.as_bool())
-                    .unwrap_or(true);
-                if (hidden || shown)
-                    && !found.iter().any(|known| {
-                        unsafe { self.automation.CompareElements(known, &item) }
-                            .is_ok_and(|same| same.as_bool())
-                    })
-                {
-                    found.push(item);
-                }
-            }
-            !found.is_empty()
-        };
-        let kind =
-            opener.and_then(|opener| unsafe { read_probe::n(opener).CurrentControlType() }.ok());
-        let mut complete = false;
-        // The descendants of an open Win32 combo box lead back to its window and that
-        // window's other menus, so its items are read from its own list.
-        if let Some(combo) = opener.filter(|_| kind == Some(UIA_ComboBoxControlTypeId)) {
-            complete = add(
-                unsafe {
-                    read_probe::n(&combo).FindAllBuildCache(TreeScope_Children, &list_item, &cache)
-                },
-                hidden,
-            );
-            for list in
-                elements(unsafe { read_probe::n(&combo).FindAll(TreeScope_Children, &list) })
-            {
-                complete = add(
-                    unsafe {
-                        read_probe::n(&list).FindAllBuildCache(
-                            TreeScope_Children,
-                            &list_item,
-                            &cache,
-                        )
-                    },
-                    hidden,
-                );
-            }
-        }
-        if !complete
-            && let Some(opener) = opener
-            && let Ok(items) = unsafe { self.automation.CreateOrCondition(&menu_item, &list_item) }
-        {
-            complete = add(
-                unsafe {
-                    read_probe::n(&opener).FindAllBuildCache(TreeScope_Descendants, &items, &cache)
-                },
-                hidden,
-            ) && kind == Some(UIA_ListControlTypeId);
-        }
-        if !complete {
-            for popup in
-                elements(unsafe { read_probe::n(&self.root).FindAll(TreeScope_Descendants, &menu) })
-            {
-                add(
-                    unsafe {
-                        read_probe::n(&popup).FindAllBuildCache(
-                            TreeScope_Children,
-                            &menu_item,
-                            &cache,
-                        )
-                    },
-                    false,
-                );
-            }
-        }
-        if !complete
-            && let Some(pid) = self.process_id()
-            && let Ok(process) = unsafe {
-                self.automation
-                    .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(pid as i32))
-            }
-            && let Ok(popups) = unsafe { self.automation.CreateAndCondition(&process, &menu) }
-            && let Ok(desktop) = unsafe { self.automation.GetRootElement() }
-        {
-            for popup in
-                elements(unsafe { read_probe::n(&desktop).FindAll(TreeScope_Children, &popups) })
-            {
-                add(
-                    unsafe {
-                        read_probe::n(&popup).FindAllBuildCache(
-                            TreeScope_Children,
-                            &menu_item,
-                            &cache,
-                        )
-                    },
                     false,
                 );
             }
@@ -1497,13 +1345,12 @@ impl Session {
                 .ok()?
         };
         let children = |holder: &IUIAutomationElement| {
-            let mut found = match unsafe {
-                read_probe::n(holder).FindAllBuildCache(TreeScope_Children, &parts, cache)
-            } {
-                // No match is a null array, which reads as an error that succeeded.
-                Err(error) if error.code().is_err() => return None,
-                found => elements(found),
-            };
+            let mut found =
+                match unsafe { holder.FindAllBuildCache(TreeScope_Children, &parts, cache) } {
+                    // No match is a null array, which reads as an error that succeeded.
+                    Err(error) if error.code().is_err() => return None,
+                    found => elements(found),
+                };
             found.reverse();
             Some(found)
         };
