@@ -329,7 +329,7 @@ Open License v1.0, which limits commercial use; read it first.
    `{"enabled": true, "model": "LFM3-1.7B-DFlash2"}`
 
 It needs 2 GB of free memory. Howl checks both files against their pinned
-SHA-256 at each start of the model. If a file is missing or different, or the
+SHA-256 each time the model loads, also after it was unloaded idle. If a file is missing or different, or the
 runtime does not take the drafter, tasks stop with the reason; Howl does not
 switch to another model. To go back, choose a model in **Models...**.
 

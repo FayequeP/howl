@@ -53,6 +53,10 @@ const REPLY: [&str; 3] = [
     r#"{"done":"Typed Priya into First name."}"#,
 ];
 
+/// How soon the server may unload the model in mode "late_sleep", where
+/// `/props` still says it is awake: it slept just after it was asked.
+const LATE_SLEEP: Duration = Duration::from_secs(5);
+
 struct Rig {
     root: PathBuf,
 }
@@ -106,11 +110,15 @@ impl Rig {
         let mut config = LocalModelConfig::new(LocalInstall::new(&self.root), spec);
         config.start_timeout = Duration::from_secs(5);
         config.reply_timeout = reply_timeout;
+        if mode == "late_sleep" {
+            config.idle_unload = LATE_SLEEP;
+        }
         let mode = mode.to_owned();
         let requests = self.record("requests.jsonl");
         let starts = self.record("starts.txt");
         let slots = self.record("slots.txt");
         let arguments = self.record("arguments.txt");
+        let low_memory = self.record("low-memory");
         LocalModel::with_hooks(
             config,
             Box::new(move |installed, config, endpoint: Endpoint| {
@@ -147,7 +155,7 @@ impl Rig {
             Box::new(move || {
                 Some(Memory {
                     total: 8 * GIB,
-                    available: free,
+                    available: if low_memory.is_file() { GIB } else { free },
                 })
             }),
         )
@@ -880,6 +888,10 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, sta
         return;
     }
     if request_line.starts_with("GET /props ") {
+        if mode == "silent_props" {
+            respond(&mut stream, "500 Internal Server Error", "{}");
+            return;
+        }
         let props = serde_json::json!({"is_sleeping": SLEEPING.load(Ordering::SeqCst)});
         respond(&mut stream, "200 OK", &props.to_string());
         return;
@@ -893,7 +905,9 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, sta
         let slots = serde_json::json!([{
             "id": 0,
             "n_ctx": 4096,
-            "speculative": asked && mode != "drafter_refused",
+            "speculative": asked
+                && mode != "drafter_refused"
+                && !requests.with_file_name("target-only").is_file(),
             "is_processing": false,
         }]);
         respond(&mut stream, "200 OK", &slots.to_string());
@@ -1148,4 +1162,133 @@ fn lfm3_draft_preserves_planner_grammar_and_stop() {
         "a stop mid-reply reaches the server"
     );
     assert!(model.is_running());
+}
+
+/// A pair that answered one task and was then unloaded by its idle server.
+fn idle_pair(label: &str) -> (Rig, LocalModel) {
+    let rig = Rig::new(label).installed().draft(b"draft");
+    let mut model = rig.pair("idle");
+    assert_eq!(reply(&mut model).unwrap(), REPLY.join("\n"));
+    assert!(model.is_running() && !model.is_loaded(), "idle");
+    (rig, model)
+}
+
+/// The next task is refused with `expected` before the server sees any of it.
+fn refuses_the_next_task(rig: &Rig, model: &mut LocalModel, expected: &str) {
+    let slots = rig.lines("slots.txt");
+    let answer = reply(model);
+    assert!(
+        answer.as_ref().is_err_and(|error| error.contains(expected)),
+        "{expected}: {answer:?}"
+    );
+    assert_eq!(rig.requests().len(), 1, "{expected}: no second task");
+    assert_eq!(rig.lines("slots.txt"), slots, "{expected}: no warm-up");
+    assert!(!model.is_running(), "{expected}: nothing stays loaded");
+}
+
+#[test]
+fn valid_pair_drafts_after_idle() {
+    let (rig, mut model) = idle_pair("idle-valid");
+    let stopped: Vec<_> = model.reply_if(&prompt(), &mut || false).collect();
+    assert_eq!(stopped, [Err(ModelError::not_sent())]);
+    assert_eq!(
+        rig.requests().len(),
+        1,
+        "a stop while it loads sends nothing"
+    );
+
+    assert_eq!(reply(&mut model).unwrap(), REPLY.join("\n"));
+    assert_eq!(rig.requests().len(), 2);
+    let ports = rig.ports();
+    assert_eq!(ports.len(), 2, "loaded again by a checked start");
+    assert!(!listening(ports[0]), "the idle server is gone");
+    assert_eq!(after(&rig.arguments(), "--spec-type"), "draft-dflash2");
+    let state = rig.states().remove(0);
+    assert_eq!(
+        rig.lines("slots.txt"),
+        [
+            "prime".to_owned(),
+            format!("save {state}"),
+            format!("restore {state}")
+        ]
+    );
+}
+
+#[test]
+fn idle_pair_refuses_changed_files_before_next_task() {
+    for (file, changed, original, expected) in [
+        ("tiny.gguf", "ggml", "gguf", "tiny.gguf: its SHA-256"),
+        (
+            "tiny-draft.gguf",
+            "other",
+            "draft",
+            "tiny-draft.gguf: its SHA-256",
+        ),
+        (
+            "tiny-draft.gguf",
+            "drafts",
+            "draft",
+            "is 6 bytes, expected 5",
+        ),
+    ] {
+        let (rig, mut model) = idle_pair("idle-changed");
+        let path = rig.root.join("models").join(file);
+        fs::write(&path, changed).unwrap();
+        refuses_the_next_task(&rig, &mut model, expected);
+        assert_eq!(rig.ports().len(), 1, "{expected}: no server starts");
+
+        fs::write(&path, original).unwrap();
+        assert_eq!(reply(&mut model).unwrap(), REPLY.join("\n"));
+    }
+}
+
+#[test]
+fn idle_pair_refuses_low_memory_before_next_task() {
+    let (rig, mut model) = idle_pair("idle-memory");
+    fs::write(rig.record("low-memory"), b"").unwrap();
+    refuses_the_next_task(&rig, &mut model, "needs 3072 MB of free memory");
+    assert_eq!(rig.ports().len(), 1, "no server starts");
+}
+
+#[test]
+fn idle_pair_refuses_target_only_wake_before_next_task() {
+    let (rig, mut model) = idle_pair("idle-target-only");
+    fs::write(rig.record("target-only"), b"").unwrap();
+    refuses_the_next_task(&rig, &mut model, "did not take the drafter");
+}
+
+/// b13335 may fall asleep between the answer that it is awake and the next
+/// request, once it has been idle for as long as it was told to wait.
+#[test]
+fn a_pair_near_its_idle_limit_is_checked_again_though_it_says_it_is_awake() {
+    let rig = Rig::new("idle-late").installed().draft(b"draft");
+    let mut model = rig.pair("late_sleep");
+    for _ in 0..3 {
+        reply(&mut model).unwrap();
+        thread::sleep(LATE_SLEEP / 2);
+    }
+    assert_eq!(rig.ports().len(), 1, "a pair in use keeps its server");
+    assert_eq!(after(&rig.arguments(), "--sleep-idle-seconds"), "5");
+
+    thread::sleep(LATE_SLEEP / 2);
+    fs::write(rig.root.join("models").join("tiny-draft.gguf"), b"other").unwrap();
+    let error = reply(&mut model).unwrap_err();
+    assert!(error.contains("its SHA-256 is not"), "{error}");
+    assert_eq!(rig.requests().len(), 3, "no fourth task");
+}
+
+#[test]
+fn a_pair_that_does_not_say_it_is_awake_is_checked_again() {
+    let rig = Rig::new("idle-silent").installed().draft(b"draft");
+    let mut model = rig.pair("silent_props");
+    reply(&mut model).unwrap();
+    fs::write(rig.root.join("models").join("tiny-draft.gguf"), b"other").unwrap();
+    refuses_the_next_task(&rig, &mut model, "its SHA-256 is not");
+
+    let ordinary = Rig::new("idle-silent-ordinary").installed();
+    let mut model = ordinary.model("silent_props");
+    reply(&mut model).unwrap();
+    assert!(model.is_loaded());
+    reply(&mut model).unwrap();
+    assert_eq!(ordinary.ports().len(), 1, "other models keep their server");
 }

@@ -55,6 +55,8 @@ pub struct LocalModelConfig {
     /// How long one reply may take, prompt reading included. On an old
     /// laptop CPU the first reply of a task can take over a minute.
     pub reply_timeout: Duration,
+    /// How long the server keeps the model loaded without requests.
+    pub idle_unload: Duration,
 }
 
 impl LocalModelConfig {
@@ -68,6 +70,7 @@ impl LocalModelConfig {
             max_reply_tokens: 600,
             start_timeout: Duration::from_secs(180),
             reply_timeout: Duration::from_secs(240),
+            idle_unload: IDLE_UNLOAD,
         }
     }
 }
@@ -91,7 +94,7 @@ pub type MemoryProbe = Box<dyn Fn() -> Option<Memory> + Send>;
 
 /// The llama-server command line: loopback only, offline, one slot, no web
 /// UI, no thinking, and weights left unrepacked to save memory. The model
-/// unloads after [`IDLE_UNLOAD`] without requests and reloads on the next.
+/// unloads after `idle_unload` without requests and reloads on the next.
 pub fn llama_command(
     installed: &Installed,
     config: &LocalModelConfig,
@@ -109,7 +112,10 @@ pub fn llama_command(
         .args(["--cache-ram", "0"])
         .args(["--reasoning", "off"])
         .args(["--fit", "off"])
-        .args(["--sleep-idle-seconds", &IDLE_UNLOAD.as_secs().to_string()])
+        .args([
+            "--sleep-idle-seconds",
+            &config.idle_unload.as_secs().to_string(),
+        ])
         .arg("--slot-save-path")
         .arg(prompt_state_dir(config))
         .args(["--no-repack", "--no-webui", "--offline"]);
@@ -139,15 +145,27 @@ struct Server {
     installed: Installed,
     /// The saved state the slot holds, if it holds the system prompt's.
     prompt_state: Option<String>,
+    /// When the last task it took was sent, or the server started.
+    last_task: Instant,
 }
 
 impl Server {
-    /// Whether the server unloaded the model after [`IDLE_UNLOAD`]. The
-    /// question itself does not wake it.
-    fn sleeping(&self) -> bool {
-        self.get("/props")
-            .and_then(|props| props.get("is_sleeping").and_then(Value::as_bool))
-            .unwrap_or(false)
+    /// Whether the server unloaded the model after its idle time, if it says.
+    /// The question itself does not wake it.
+    fn sleeping(&self) -> Option<bool> {
+        self.get("/props")?.get("is_sleeping")?.as_bool()
+    }
+
+    /// Whether the model that was checked is still the one loaded. A sleeping
+    /// server loads its files again by itself, unchecked, on the next request,
+    /// so a pair must say it is awake. It may fall asleep right after that, but
+    /// not before `idle` has passed since its last task, so a fifth of `idle` is
+    /// left for the next one to reach it.
+    fn holds_model(&self, idle: Duration) -> bool {
+        match self.installed.draft {
+            None => self.sleeping() != Some(true),
+            Some(_) => self.last_task.elapsed() < idle * 4 / 5 && self.sleeping() == Some(false),
+        }
     }
 
     /// The JSON the server answers a GET of `path` with, if it does.
@@ -344,10 +362,12 @@ impl LocalModel {
     }
 
     /// Whether the next reply can start without loading the model first: the
-    /// server runs and has not unloaded the model after [`IDLE_UNLOAD`].
+    /// server runs and has not unloaded the model after its idle time.
     pub fn is_loaded(&mut self) -> bool {
         match &mut self.server {
-            Some(server) => server.exited().is_none() && !server.sleeping(),
+            Some(server) => {
+                server.exited().is_none() && server.holds_model(self.config.idle_unload)
+            }
             None => false,
         }
     }
@@ -358,12 +378,17 @@ impl LocalModel {
     }
 
     /// Start the server and wait until it reports healthy. Does nothing if it
-    /// already runs.
+    /// already runs, except that a pair whose server may have unloaded it is
+    /// started anew, so every load of a pair is checked.
     pub fn start(&mut self) -> Result<(), LocalModelError> {
         if let Some(server) = &mut self.server {
             match server.exited() {
-                None => return Ok(()),
-                Some(_) => self.server = None,
+                None if server.installed.draft.is_none()
+                    || server.holds_model(self.config.idle_unload) =>
+                {
+                    return Ok(());
+                }
+                _ => self.server = None,
             }
         }
         let installed = self.config.install.check(&self.config.model)?;
@@ -416,6 +441,7 @@ impl LocalModel {
             agent,
             installed,
             prompt_state: None,
+            last_task: Instant::now(),
         };
         wait_healthy(&mut server, self.config.start_timeout)?;
         if server.installed.draft.is_some() && !server.drafts() {
@@ -450,7 +476,7 @@ impl LocalModel {
         self.start()?;
         let dir = prompt_state_dir(&self.config);
         let server = self.server.as_mut().expect("started");
-        if server.sleeping() {
+        if server.sleeping() == Some(true) {
             server.prompt_state = None;
         }
         if server.prompt_state.is_none() {
@@ -477,6 +503,7 @@ impl LocalModel {
         let body = request_body(self.config.max_reply_tokens, prompt);
         let timeout = self.config.reply_timeout;
         let server = self.server.as_mut().expect("started");
+        let sent_at = Instant::now();
         let sent = server
             .agent
             .post(format!("{}/v1/chat/completions", server.base))
@@ -506,6 +533,7 @@ impl LocalModel {
                 server_message(&text)
             )));
         }
+        server.last_task = sent_at;
         let reader = BufReader::new(response.into_body().into_reader());
         Ok(Some(ReplyStream {
             reader: Box::new(reader),
