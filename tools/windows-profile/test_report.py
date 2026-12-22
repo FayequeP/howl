@@ -1,0 +1,189 @@
+"""Portable checks for joining sampled sessions to independently graded trials."""
+import unittest
+
+from report import InputError, percentile, render, summarize
+
+MIB = 1024 ** 2
+START = 1_000_000
+
+
+def role(working_set, cpu_ms, processes=1):
+    return {
+        "processes": processes, "cpu_ms": cpu_ms, "working_set": working_set * MIB,
+        "private_working_set": working_set * MIB // 2, "commit": working_set * MIB // 4,
+    }
+
+
+def session(label="base", started=START, model_from=0, model_mib=1000, seconds=10, **changes):
+    """Ten samples a second. Howl uses 10% of one core, the model a whole core."""
+    samples = []
+    for at in range(0, seconds * 1000 + 1, 100):
+        roles = {"howl": role(50, at / 10)}
+        if at >= model_from:
+            roles["model"] = role(model_mib, at - model_from)
+        samples.append({"at_ms": at, "job_cpu_ms": at / 10 + max(0, at - model_from), "roles": roles})
+    return {
+        "format": 1, "label": label, "session": f"{label}-{started}", "started_unix_ms": started,
+        "interval_ms": 100, "machine": {"os_build": "10.0.26100", "logical_cpus": 8, "memory_mib": 16384},
+        "ended": "exit", "exit_code": 0, "samples": samples,
+    } | changes
+
+
+def trial(start, end, verified=True, case="T01", state="warm", label="base", **changes):
+    row = {
+        "label": label, "case": case, "state": state, "verified": verified,
+        "started_unix_ms": START + start, "ended_unix_ms": START + end,
+    }
+    return row | changes
+
+
+def group(summary, label="base", state="warm"):
+    return summary["groups"][label, state]
+
+
+class Trials(unittest.TestCase):
+    def test_a_trial_gets_the_time_cpu_and_peak_memory_of_its_own_window(self):
+        got = group(summarize([session(model_mib=1000)], [trial(2000, 4000)]))
+        self.assertEqual(got["elapsed_ms"], {"p50": 2000, "p95": 2000, "max": 2000})
+        self.assertAlmostEqual(got["cpu_ms_per_verified"], 2200)
+        self.assertEqual(got["peak_working_set"], 1050 * MIB)
+
+    def test_window_edges_between_samples_are_interpolated(self):
+        got = group(summarize([session()], [trial(2050, 2150)]))
+        self.assertAlmostEqual(got["cpu_ms_per_verified"], 110)
+
+    def test_memory_and_cpu_of_apps_howl_opened_are_not_charged_to_howl(self):
+        measured = session()
+        for sample in measured["samples"]:
+            sample["roles"]["other"] = role(4000, sample["at_ms"] * 5)
+        got = group(summarize([measured], [trial(2000, 4000)]))
+        self.assertEqual(got["peak_working_set"], 1050 * MIB)
+        self.assertAlmostEqual(got["cpu_ms_per_verified"], 2200)
+
+    def test_a_fast_failure_stays_in_the_denominator_and_out_of_the_latency(self):
+        got = group(summarize([session()], [trial(1000, 3000), trial(4000, 4100, verified=False)]))
+        self.assertEqual((got["verified"], got["attempts"]), (1, 2))
+        self.assertEqual(got["elapsed_ms"]["p50"], 2000)
+        self.assertAlmostEqual(got["cpu_ms_per_verified"], 2310)
+
+    def test_a_missing_grade_is_not_a_pass(self):
+        got = group(summarize([session()], [trial(1000, 3000, verified=None)]))
+        self.assertEqual((got["verified"], got["ungraded"], got["attempts"]), (0, 1, 1))
+        self.assertIsNone(got["elapsed_ms"])
+        self.assertIsNone(got["cpu_ms_per_verified"])
+
+    def test_a_trial_outside_every_session_is_kept_and_reported_as_unmeasured(self):
+        summary = summarize([session()], [trial(1000, 3000), trial(9000, 12000)])
+        got = group(summary)
+        self.assertEqual((got["attempts"], got["unmeasured"]), (2, 1))
+        self.assertIsNone(got["cpu_ms_per_verified"])
+        self.assertEqual(len(summary["problems"]), 1)
+
+    def test_a_trial_never_borrows_the_session_of_another_label(self):
+        summary = summarize([session(label="base")], [trial(1000, 3000, label="new")])
+        self.assertEqual(group(summary, label="new")["unmeasured"], 1)
+
+    def test_leaving_out_the_start_measures_from_the_launch(self):
+        row = trial(0, 3000, state="cold")
+        del row["started_unix_ms"]
+        got = group(summarize([session(model_from=500)], [row]), state="cold")
+        self.assertEqual(got["elapsed_ms"]["p50"], 3000)
+
+    def test_cold_with_the_model_already_running_is_a_problem(self):
+        summary = summarize([session()], [trial(2000, 4000, state="cold")])
+        self.assertIn("model was already running", summary["problems"][0])
+
+    def test_warm_before_the_model_started_is_a_problem(self):
+        summary = summarize([session(model_from=3000)], [trial(2000, 4000, state="warm")])
+        self.assertIn("model was not running", summary["problems"][0])
+
+    def test_warm_without_any_model_in_the_session_is_fine(self):
+        summary = summarize([session(model_from=99_999)], [trial(2000, 4000)])
+        self.assertEqual(summary["problems"], [])
+
+    def test_idle_windows_report_memory_and_are_not_attempts(self):
+        idle = trial(5000, 9000, state="idle", case="after-task")
+        del idle["verified"]
+        summary = summarize([session()], [trial(1000, 3000), idle])
+        self.assertEqual(group(summary)["attempts"], 1)
+        got = summary["idle"]["base", "after-task"]
+        self.assertEqual(got["working_set"], 1050 * MIB)
+        self.assertAlmostEqual(got["cpu_percent_of_one_core"], 110)
+
+
+class Percentiles(unittest.TestCase):
+    def test_nearest_rank(self):
+        self.assertEqual(percentile(range(1, 101), 95), 95)
+        self.assertEqual(percentile(range(1, 21), 95), 19)
+        self.assertEqual(percentile([7, 1, 3], 50), 3)
+
+    def test_the_report_says_when_p95_is_only_the_slowest_run(self):
+        rows = [trial(1000 + i * 100, 1050 + i * 100) for i in range(19)]
+        self.assertIn("p95 is the slowest run", render(summarize([session()], rows)))
+        rows.append(trial(5000, 5050))
+        self.assertNotIn("p95 is the slowest run", render(summarize([session()], rows)))
+
+
+class Matched(unittest.TestCase):
+    later = 20_000
+
+    def pair(self, base_rows, new_rows, **changes):
+        new = session(label="new", started=START + self.later, **changes)
+        shifted = [
+            row | {"label": "new", "started_unix_ms": row["started_unix_ms"] + self.later,
+                   "ended_unix_ms": row["ended_unix_ms"] + self.later}
+            for row in new_rows
+        ]
+        return summarize([session(), new], base_rows + shifted, baseline="base")
+
+    def test_ratios_compare_the_same_case_and_state(self):
+        summary = self.pair(
+            [trial(1000, 3000), trial(4000, 5000, case="T02")],
+            [trial(1000, 2000), trial(4000, 6000, case="T02")], model_mib=500,
+        )
+        got = summary["matched"]["new"]
+        self.assertEqual((got["pairs"], got["faster"], got["slower"]), (2, 1, 1))
+        self.assertAlmostEqual(got["elapsed_ratio"], 1.25)
+        self.assertAlmostEqual(got["peak_working_set_ratio"], 550 / 1050)
+
+    def test_a_case_only_the_baseline_completed_is_lost_not_dropped(self):
+        summary = self.pair(
+            [trial(1000, 3000), trial(4000, 5000, case="T02")],
+            [trial(1000, 2000), trial(4000, 4010, case="T02", verified=False)],
+        )
+        got = summary["matched"]["new"]
+        self.assertEqual((got["pairs"], got["lost"], got["gained"]), (1, ["T02 warm"], []))
+
+    def test_a_case_that_one_side_never_ran_is_a_problem(self):
+        summary = self.pair([trial(1000, 3000), trial(4000, 5000, case="T02")], [trial(1000, 2000)])
+        self.assertIn("T02 warm", summary["problems"][0])
+
+    def test_different_machines_are_refused(self):
+        with self.assertRaisesRegex(InputError, "same machine"):
+            self.pair([trial(1000, 3000)], [trial(1000, 3000)],
+                      machine={"os_build": "10.0.26100", "logical_cpus": 4, "memory_mib": 8192})
+
+
+class Inputs(unittest.TestCase):
+    def test_free_text_is_refused_without_being_repeated(self):
+        for field in ("label", "case", "state"):
+            with self.subTest(field), self.assertRaises(InputError) as caught:
+                summarize([session()], [trial(1000, 2000) | {field: "email Priya the salary sheet"}])
+            self.assertNotIn("Priya", str(caught.exception))
+            self.assertIn(field, str(caught.exception))
+
+    def test_text_in_other_fields_never_reaches_the_report(self):
+        text = render(summarize([session()], [trial(1000, 2000, command="email Priya")]))
+        self.assertNotIn("Priya", text)
+
+    def test_a_window_that_ends_before_it_starts_is_refused(self):
+        with self.assertRaises(InputError):
+            summarize([session()], [trial(3000, 1000)])
+
+    def test_a_grade_that_is_not_true_false_or_null_is_refused(self):
+        with self.assertRaises(InputError):
+            summarize([session()], [trial(1000, 2000, verified="done")])
+
+
+if __name__ == "__main__":
+    unittest.main()
