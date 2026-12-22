@@ -1280,11 +1280,11 @@ const BEFORE_NAME: [&str; 3] = ["the", "my", "saved task"];
 fn polite_replay(text: &str, store: &dyn TaskStore) -> Option<String> {
     let text = text.trim().trim_end_matches(['.', '?', '!']);
     let request = successors(Some(text), |text| without_start(text, &COURTESY_BEFORE)).last()?;
-    let said = without_start(request, &["run", "replay"])
-        .or_else(|| without_start(request, &["do"]).filter(|said| !starts_with_a_no(said)))?;
+    let run = without_start(request, &["run", "replay"]);
+    let said = run.or_else(|| without_start(request, &["do"]))?;
     let known = |name| {
-        let name = without_quotes(name);
-        store.task(name).map(|task| (name, &task.name))
+        let task = store.task(without_quotes(name))?;
+        Some((name, &task.name))
     };
     let (name, stored) = known(said).or_else(|| {
         let mut fits = successors(Some(said), |name| without_end(name, &AFTER_NAME))
@@ -1292,24 +1292,30 @@ fn polite_replay(text: &str, store: &dyn TaskStore) -> Option<String> {
             .filter_map(known);
         fits.next().filter(|_| fits.next().is_none())
     })?;
-    same_as_written(name, stored).then(|| stored.clone())
+    if run.is_none() && starts_with_a_no(said) && !is_quoted(name) {
+        return None;
+    }
+    same_as_written(without_quotes(name), stored).then(|| stored.clone())
 }
 
 /// Whether what follows "do" begins with "not" or "never", whatever punctuation is around
-/// it: "do not: run X" is a no, not a request to do "not: run X". One quoted name is still
-/// a name.
+/// it: "do not: run X" is a no, not a request to do "not: run X".
 fn starts_with_a_no(said: &str) -> bool {
-    const QUOTES: [char; 6] = ['"', '\'', '\u{201c}', '\u{201d}', '\u{2018}', '\u{2019}'];
-    let quoted = said.starts_with(QUOTES) && said.matches(QUOTES).count() == 2;
-    let first = said
-        .split(|c: char| !c.is_alphanumeric())
-        .find(|word| !word.is_empty());
-    !quoted
-        && first.is_some_and(|word| {
-            ["not", "never"]
-                .iter()
-                .any(|no| word.eq_ignore_ascii_case(no))
-        })
+    said.split(|c: char| !c.is_alphanumeric())
+        .find(|word| !word.is_empty())
+        .is_some_and(|word| word.eq_ignore_ascii_case("not") || word.eq_ignore_ascii_case("never"))
+}
+
+/// Whether one pair of quotation marks is around all of `name`, unlike the two pairs in
+/// `"not" run "X"`. An apostrophe between double marks is part of the name.
+fn is_quoted(name: &str) -> bool {
+    let inside = without_quotes(name);
+    let marks = if name.starts_with(['\'', '\u{2018}']) {
+        ['\'', '\u{2018}', '\u{2019}']
+    } else {
+        ['"', '\u{201c}', '\u{201d}']
+    };
+    inside != name && !inside.contains(marks)
 }
 
 /// Whether two names differ only in case, spacing and the end of a sentence. The store
@@ -1661,5 +1667,72 @@ mod tests {
         assert!(runs("please do never mind", &["never mind"]).is_empty());
         assert_eq!(runs("please run not run weekly note", &[name]), [name]);
         assert_eq!(runs("please do \"not run weekly note\"", &[name]), [name]);
+    }
+
+    /// The name kept in the file after `text` saves one key press.
+    fn saved_name(text: &str) -> String {
+        let path = std::env::temp_dir().join(format!("howl-saved-name-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = FileSkills::open(&path).unwrap();
+        let mut journal = Journal::default();
+        journal.note_step(
+            Some(WindowView {
+                title: "Panel".into(),
+                class: "Panel".into(),
+                process: "panel.exe".into(),
+            }),
+            Executed::Press("ctrl+f".into()),
+            &StepOutcome::Completed(Verification::Verified),
+            Impact::Routine,
+            Instant::now(),
+        );
+        let Some(SkillCommand::Save(name)) = read_command(text, &store) else {
+            panic!("{text} saves a task");
+        };
+        let reply = save(&mut store, &mut journal, &name);
+        assert!(reply.done, "{}", reply.message);
+        let store = FileSkills::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        store.list()[0].name.clone()
+    }
+
+    #[test]
+    fn quoting_only_part_of_a_refusal_never_runs_a_task() {
+        let nested = saved_name("remember this as ' \" \"not\" run weekly note \" '");
+        assert_eq!(nested, "\"not\" run weekly note");
+        for (text, name) in [
+            ("please do \"not\" run weekly note", nested.as_str()),
+            ("please do \"not\" run weekly note, thanks", &nested),
+            ("please do 'not' run weekly note", "'not' run weekly note"),
+            (
+                "please do \u{201c}never\u{201d} run weekly note",
+                "\u{201c}never\u{201d} run weekly note",
+            ),
+            ("please do \"not\" again", "\"not\" again"),
+            (
+                "please do \"not\u{201d} run \u{201c}weekly note\"",
+                "not\u{201d} run \u{201c}weekly note",
+            ),
+        ] {
+            assert!(runs(text, &[name]).is_empty(), "{text}");
+        }
+        for (text, name) in [
+            ("please run \"not\" run weekly note", nested.as_str()),
+            ("please do '\"not\" run weekly note'", &nested),
+            (
+                "please do \"not run weekly note\" again, please",
+                "not run weekly note",
+            ),
+            (
+                "please do \"not John's weekly note\"",
+                "not John's weekly note",
+            ),
+            (
+                "please do \u{201c}not John\u{2019}s weekly note\u{201d}",
+                "not John\u{2019}s weekly note",
+            ),
+        ] {
+            assert_eq!(runs(text, &[name]), [name], "{text}");
+        }
     }
 }
