@@ -118,16 +118,18 @@ jobs:
 
   # 50 tasks scored from the app's own state (benchmarks/windows-tasks). `script` checks
   # the harness and `rules` is Howl without a model; neither says what a model can do.
-  # `local` downloads the pinned model and takes hours, so it runs only when asked for.
+  # `local` downloads the pinned model, with the practice tasks' lessons saved or not. It
+  # is slow, so it runs only when the workflow is started by hand.
   windows-task-suite:
     strategy:
       fail-fast: false
       matrix:
-        mode: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["script", "rules", "local"]' || '["script", "rules"]') }}
+        run: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["script-off", "rules-off", "local-off", "local-on"]' || '["script-off", "rules-off"]') }}
     runs-on: windows-latest
-    timeout-minutes: ${{ matrix.mode == 'local' && 350 || 20 }}
+    timeout-minutes: ${{ startsWith(matrix.run, 'local') && 350 || 20 }}
     env:
-      HOWL_EVAL_MODE: ${{ matrix.mode }}
+      HOWL_EVAL_MODE: ${{ startsWith(matrix.run, 'script') && 'script' || startsWith(matrix.run, 'rules') && 'rules' || 'local' }}
+      HOWL_EVAL_ARM: ${{ endsWith(matrix.run, '-on') && 'on' || 'off' }}
       HOWL_EVAL_DOWNLOAD: "1"
     steps:
       - uses: actions/checkout@v4
@@ -141,11 +143,11 @@ jobs:
       - name: Report
         if: always()
         shell: pwsh
-        run: cargo run --locked --bin howl-bench -- tasks "target/windows-tasks/$env:HOWL_EVAL_MODE.jsonl" >> $env:GITHUB_STEP_SUMMARY
+        run: cargo run --locked --bin howl-bench -- tasks target/windows-tasks/${{ matrix.run }}.jsonl >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-task-suite-${{ matrix.mode }}
+          name: windows-task-suite-${{ matrix.run }}
           path: target/windows-tasks/*.jsonl
           if-no-files-found: warn
 

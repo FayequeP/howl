@@ -3,7 +3,8 @@
 //! nothing itself: `howl-bench tasks` does, from the state each app reports.
 //!
 //! `HOWL_EVAL_MODE` is `script` (the known solution, to check the harness), `rules` (no
-//! model) or `local` (the local model). See `benchmarks/windows-tasks/README.md`.
+//! model) or `local` (the local model). `HOWL_EVAL_ARM=on` saves the practice tasks'
+//! lessons as app preferences for the run. See `benchmarks/windows-tasks/README.md`.
 
 use crate::{
     activity_log::{ActivityLog, Answer, Typed},
@@ -29,7 +30,10 @@ use howlpc::{
         memory::system_memory,
         server::{LocalGuard, SharedModel},
     },
-    planner::{Model, ModelError, Prompt, SystemClock, notes::NotesFile},
+    planner::{
+        Model, ModelError, Prompt, SystemClock,
+        notes::{Notes, NotesFile},
+    },
     safety::{contract::Impact, secret_field::PASSWORD_REFUSAL},
     skills::{record::Executed, task::WindowView},
     verification::contract::Verification,
@@ -839,7 +843,40 @@ fn model_for(mode: Mode) -> Option<Local> {
     }
 }
 
-fn describe(mode: &str, local: Option<&Local>) -> Run {
+/// The lessons of the practice tasks, saved as the user's app preferences for one run and
+/// removed after it. The held-out file holds no lesson of its own.
+struct Lessons(PathBuf);
+
+impl Lessons {
+    fn save(file: &NotesFile, path: PathBuf) -> Self {
+        let mut by_app: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for case in desktop_tasks::load() {
+            if let (Split::Practice, Some(lesson)) = (case.split, case.lesson) {
+                by_app.entry(case.app).or_default().push(lesson);
+            }
+        }
+        let mut notes = Notes::default();
+        for (app, lessons) in by_app {
+            let text = lessons.join("\n");
+            notes.set_preferences(&app, &text).unwrap();
+            assert_eq!(notes.preferences(&app), Some(text.as_str()), "kept whole");
+        }
+        file.save(&notes).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Lessons {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn notes_path() -> PathBuf {
+    PathBuf::from(env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA")).join("HowlPC/notes.json")
+}
+
+fn describe(mode: &str, arm: &str, local: Option<&Local>) -> Run {
     let git = |args: &[&str]| {
         Command::new("git")
             .args(args)
@@ -849,20 +886,11 @@ fn describe(mode: &str, local: Option<&Local>) -> Run {
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
     let changed = git(&["status", "--porcelain", "-uno"]).is_none_or(|files| !files.is_empty());
-    let notes = NotesFile::default_location()
-        .map(|_| PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()).join("HowlPC/notes.json"));
-    let notes = notes
-        .and_then(|path| fs::read(path).ok())
-        .map(|b| sha256(&b));
-    let arm = env::var("HOWL_EVAL_ARM").unwrap_or_else(|_| "off".into());
-    assert!(
-        arm != "off" || notes.is_none(),
-        "learning is off, but this profile has notes: use a fresh profile"
-    );
+    let notes = fs::read(notes_path()).ok().map(|bytes| sha256(&bytes));
     let named = |name| env::var(name).unwrap_or_else(|_| "unknown".into());
     Run {
         mode: mode.into(),
-        arm,
+        arm: arm.into(),
         commit: format!(
             "{}{}",
             git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into()),
@@ -891,17 +919,30 @@ fn windows_tasks_through_the_tray() {
         "local" => Mode::Local,
         other => panic!("HOWL_EVAL_MODE is script, rules or local, not {other}"),
     };
+    let arm = env::var("HOWL_EVAL_ARM").unwrap_or_else(|_| "off".into());
+    assert!(
+        !notes_path().exists(),
+        "this profile has notes, which Howl would read: use a fresh one"
+    );
+    let _lessons = match arm.as_str() {
+        "off" => None,
+        "on" if mode == Mode::Local => {
+            let file = NotesFile::default_location().unwrap();
+            Some(Lessons::save(&file, notes_path()))
+        }
+        other => panic!("HOWL_EVAL_ARM is off, or on for the local model, not {other}"),
+    };
     let repeats: usize = env::var("HOWL_EVAL_REPEATS").map_or(1, |n| n.parse().unwrap());
     let only = env::var("HOWL_EVAL_ONLY").unwrap_or_default();
     let out = env::var_os("HOWL_EVAL_OUT").map_or_else(
-        || PathBuf::from(format!("target/windows-tasks/{name}.jsonl")),
+        || PathBuf::from(format!("target/windows-tasks/{name}-{arm}.jsonl")),
         PathBuf::from,
     );
     let root = Folder(env::temp_dir().join(format!("howl-eval-{}", std::process::id())));
     fs::create_dir(&root.0).unwrap();
     let exe = compile(&root.0);
     let local = model_for(mode);
-    let run = describe(&name, local.as_ref());
+    let run = describe(&name, &arm, local.as_ref());
     let bystander = json!({
         "title": "Private note", "left": 620, "top": 420,
         "controls": [
