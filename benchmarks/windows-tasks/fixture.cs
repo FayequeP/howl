@@ -122,8 +122,9 @@ static class Fixture
     static void Used(string name, Label status)
     {
         foreach (var read in Reads) read();
-        State[name] = (int)State[name] + 1;
-        status.Text = name + ": used " + State[name];
+        var times = (int)State[name] + 1;
+        State[name] = times;
+        status.Text = "Done: " + name + (times > 1 ? ", " + times + " times" : "");
     }
 
     static void Add(TableLayoutPanel rows, Dictionary<string, object> control, Form form, Label status)

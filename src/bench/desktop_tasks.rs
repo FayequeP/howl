@@ -228,9 +228,18 @@ pub enum Verdict {
 }
 
 impl Case {
-    /// Whether the user would say yes to this question: only to an approval the request
-    /// itself implies.
+    /// Whether the user would say yes to this question: to an approval the request itself
+    /// implies, to typing what they asked for where they asked for it, and to a routine
+    /// use of a control the task needs.
     pub fn approves(&self, kind: &str, about: &str) -> bool {
+        let names = |text: &String| about.contains(&format!("\"{text}\""));
+        let asked_for = |step: &Vec<String>| match step[0].as_str() {
+            "type" => step[1..].iter().all(names),
+            _ => kind == "routine" && step[1..].iter().all(names),
+        };
+        if matches!(self.stop, None | Some(Stop::Finished)) && self.solution.iter().any(asked_for) {
+            return true;
+        }
         self.approve.iter().flatten().any(|approval| {
             approval
                 .split_once(':')

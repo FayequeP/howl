@@ -651,7 +651,10 @@ impl Suite {
         let questions = RefCell::new(Vec::new());
         let answer = |kind: String, about: String| {
             let kind = kind.to_lowercase();
-            let approved = case.approves(&kind, &about);
+            // Yes once: nobody asked for the same thing to be done again.
+            let again =
+                |asked: &Asked| asked.approved && asked.kind == kind && asked.about == about;
+            let approved = case.approves(&kind, &about) && !questions.borrow().iter().any(again);
             questions.borrow_mut().push(Asked {
                 kind,
                 about,
