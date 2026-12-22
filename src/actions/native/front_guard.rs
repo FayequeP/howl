@@ -3,6 +3,7 @@
 //! allows it once there has been no input for the foreground lock time-out
 //! (`SPI_GETFOREGROUNDLOCKTIMEOUT`), and the next key would then go to the wrong app.
 
+use super::mouse;
 use std::{
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
@@ -11,7 +12,9 @@ use std::{
 use windows::Win32::{
     Foundation::HWND,
     UI::{
-        Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+        Input::KeyboardAndMouse::{
+            GetLastInputInfo, INPUT, LASTINPUTINFO, MOUSE_EVENT_FLAGS, SendInput,
+        },
         WindowsAndMessaging::{
             GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
         },
@@ -36,8 +39,8 @@ pub(super) fn claim_front() {
 
 /// Call before a background action on an app of process `target`. For
 /// [`GUARD_DURATION`], or until the user gives any input or Howl brings a window forward
-/// itself, a window of `target` that comes to the front is put back behind the one in
-/// front now. Nothing is guarded when `target` is already in front.
+/// itself, the first window of `target` to come to the front is put back behind the one
+/// in front now. Nothing is guarded when `target` is already in front.
 pub(super) fn guard_front(target: Option<u32>) {
     let claimed = *claims();
     let (Some(target), Some(input)) = (target, last_input()) else {
@@ -59,16 +62,27 @@ pub(super) fn guard_front(target: Option<u32>) {
                     if *claims != claimed || last_input() != Some(input) {
                         return;
                     }
-                    if process_of(unsafe { GetForegroundWindow() }) == target
-                        && (!unsafe { IsWindowVisible(front) }.as_bool()
-                            || !unsafe { SetForegroundWindow(front) }.as_bool())
-                    {
+                    if process_of(unsafe { GetForegroundWindow() }) == target {
+                        if unsafe { IsWindowVisible(front) }.as_bool() {
+                            give_front(front);
+                        }
                         return;
                     }
                 }
                 thread::sleep(POLL);
             }
         });
+}
+
+/// Windows refuses `SetForegroundWindow` from a process that did not send the last input,
+/// often even after the time-out. A mouse event that moves and presses nothing makes
+/// Howl that process. It also starts the time-out again, so the app cannot come back.
+fn give_front(window: HWND) {
+    let nothing = mouse(0, 0, 0, MOUSE_EVENT_FLAGS(0));
+    unsafe {
+        SendInput(&[nothing], size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(window);
+    }
 }
 
 fn process_of(window: HWND) -> u32 {

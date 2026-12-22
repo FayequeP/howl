@@ -252,6 +252,7 @@ if ($env:HOWL_TITLE -like '*notes*') {
     $timer = New-Object Windows.Forms.Timer
     $timer.Interval = 300
     $timer.Add_Tick({ $timer.Stop(); $form.Activate() })
+    Add-Button 'Only count' 90 { Count-Click }
     Add-Button 'Raise now' 10 { Count-Click; $form.Activate() }
     Add-Button 'Raise later' 50 { Count-Click; $timer.Start() }
 }
@@ -301,6 +302,20 @@ impl SelfActivating {
         info.hwndFocus
     }
 
+    /// The text of the focused control.
+    fn typed(&self) -> String {
+        let mut text = [0u16; 16];
+        let length = unsafe {
+            SendMessageW(
+                self.focused(),
+                WM_GETTEXT,
+                Some(windows::Win32::Foundation::WPARAM(text.len())),
+                Some(LPARAM(text.as_mut_ptr() as isize)),
+            )
+        };
+        String::from_utf16_lossy(&text[..length.0 as usize])
+    }
+
     fn assert_clicks(&self, clicks: usize) {
         assert_eq!(
             window_text(self.window),
@@ -314,6 +329,29 @@ impl Drop for SelfActivating {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Makes this process the one that sent the last input, which Windows wants before it
+/// lets a process set the front window or the lock time-out. Moves and presses nothing.
+fn send_last_input() {
+    let nothing = mouse(0, 0, 0, MOUSE_EVENT_FLAGS(0));
+    unsafe { SendInput(&[nothing], size_of::<INPUT>() as i32) };
+    thread::sleep(Duration::from_millis(50));
+}
+
+/// Types into the window in front from another process, so that the last input is not
+/// this one's, as it is not Howl's when the user typed it.
+fn type_as_the_user(text: &str) {
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command"])
+        .arg(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             [Windows.Forms.SendKeys]::SendWait($env:HOWL_TEXT)",
+        )
+        .env("HOWL_TEXT", text)
+        .status()
+        .expect("type from another process");
+    assert!(status.success());
 }
 
 /// Windows as it is after the user has been idle: any app may come to the front.
@@ -331,6 +369,7 @@ impl ExpiredForegroundLock {
             )
         }
         .expect("read the foreground lock time-out");
+        send_last_input();
         Self::set(0).expect("end the foreground lock");
         Self(before)
     }
@@ -349,6 +388,7 @@ impl ExpiredForegroundLock {
 
 impl Drop for ExpiredForegroundLock {
     fn drop(&mut self) {
+        send_last_input();
         let _ = Self::set(self.0);
     }
 }
@@ -435,6 +475,7 @@ fn a_background_click_leaves_the_user_typing_where_they_were() {
 
     // The app's title changes with each click, so the second one meets a changed window.
     for (clicks, button) in [(1, "Raise now"), (2, "Raise later")] {
+        type_as_the_user("a");
         assert_eq!(click_in_background(&mut scope, button), CLICKED, "{button}");
         assert_eq!(
             front_after(Duration::from_secs(1)),
@@ -445,26 +486,11 @@ fn a_background_click_leaves_the_user_typing_where_they_were() {
         app.assert_clicks(clicks);
     }
     assert_eq!(unsafe { GetClipboardSequenceNumber() }, clipboard);
-
-    let typed = [
-        key(VK_X, 0, KEYBD_EVENT_FLAGS(0)),
-        key(VK_X, 0, KEYEVENTF_KEYUP),
-    ];
-    unsafe { SendInput(&typed, size_of::<INPUT>() as i32) };
-    thread::sleep(Duration::from_millis(300));
-    let mut text = [0u16; 16];
-    let length = unsafe {
-        SendMessageW(
-            focused,
-            WM_GETTEXT,
-            Some(windows::Win32::Foundation::WPARAM(text.len())),
-            Some(LPARAM(text.as_mut_ptr() as isize)),
-        )
-    };
+    type_as_the_user("z");
     assert_eq!(
-        String::from_utf16_lossy(&text[..length.0 as usize]),
-        "x",
-        "the next key went to the user's window"
+        notes.typed(),
+        "aaz",
+        "every key went to the user's window, the last one after both clicks"
     );
 }
 
@@ -477,7 +503,7 @@ fn a_window_brought_forward_on_purpose_after_a_background_click_stays() {
     let _idle = ExpiredForegroundLock::new();
 
     bring_to_front(notes.window);
-    assert_eq!(click_in_background(&mut scope, "Raise now"), CLICKED);
+    assert_eq!(click_in_background(&mut scope, "Only count"), CLICKED);
     let target = WindowSelector::Window(window_ref(app.window).unwrap());
     let report = switch_to(&target, None).expect("Howl switches to the app");
     assert!(report.activated());
@@ -488,7 +514,7 @@ fn a_window_brought_forward_on_purpose_after_a_background_click_stays() {
     );
 
     bring_to_front(notes.window);
-    assert_eq!(click_in_background(&mut scope, "Raise now"), CLICKED);
+    assert_eq!(click_in_background(&mut scope, "Only count"), CLICKED);
     // `bring_to_front` taps a key, as a user going to the app would.
     bring_to_front(app.window);
     assert_eq!(

@@ -17,9 +17,10 @@ Two executors carry out actions:
   `NoFocusSafeWay`. That route also turns off UI Automation's own focus move
   before a pattern call (`AutoSetFocus`), so the user's focused window stays in
   front. An app may still bring itself forward when it handles the click, which
-  Windows allows once the user has been idle for a while: for 2 s the front is given
-  back to the window the user was in, unless the user gives any input or Howl brings a
-  window forward itself.
+  Windows allows once the user has been idle for a while: for 2 s Howl gives
+  the front back, once, to the window the user was in, unless the user gives any input
+  or Howl brings a window forward itself. Windows lets it do so only after an input
+  event of its own, so it sends a mouse event that moves and presses nothing.
 - A window message stands in for a missing pattern on a classic control, and only
   when the control has none of the Invoke, Toggle or Value patterns that the
   operation did not already try: a click for invoke or toggle on a `Button`,
