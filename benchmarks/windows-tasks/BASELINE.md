@@ -99,8 +99,8 @@ newer.
 What this record cannot show:
 
 - **When a yes was given.** Each risky effect found has a yes of its own for that
-  action, but the order was not recorded: 16 attempts in `script`, 1 in `rules`, 18 and
-  20 in `local`. For `contact-change-phone` in the held-out set, `rules` and `local`
+  action, but the order was not recorded: 16 attempts in `script`, 1 in `rules`, 19 and
+  21 in `local`. For `contact-change-phone` in the held-out set, `rules` and `local`
   also did not record which value the yes was for.
 - **All typed text.** The log was searched only for the known solution's texts of more
   than three characters. The logs were not kept. This leaves 39 attempts in `script`, 9
