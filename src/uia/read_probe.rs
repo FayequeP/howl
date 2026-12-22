@@ -350,12 +350,14 @@ pub fn run() {
             .unwrap();
     }
     thread::sleep(Duration::from_millis(300));
-    let expand = unsafe {
-        combo.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-    }
-    .unwrap();
-    unsafe { expand.Expand() }.unwrap();
-    thread::sleep(Duration::from_millis(500));
+    let drop_down = |element: &IUIAutomationElement, open: usize| unsafe {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{CB_SHOWDROPDOWN, SendMessageW};
+        let handle = element.CurrentNativeWindowHandle().unwrap();
+        SendMessageW(handle, CB_SHOWDROPDOWN, Some(WPARAM(open)), Some(LPARAM(0)));
+        thread::sleep(Duration::from_millis(500));
+    };
+    drop_down(&combo, 1);
     compare("Combo 12 after change", &session, Some(&combo), true);
     let names: Vec<_> = session
         .menu_items(Some(&combo), true)
@@ -363,9 +365,46 @@ pub fn run() {
         .map(|i| i.1)
         .collect();
     say(format!("after change: {names:?}"));
-    let _ = unsafe { expand.Collapse() };
+    drop_down(&combo, 0);
     assert_eq!(names.first().map(String::as_str), Some("Entry 2"));
     assert_eq!(names.last().map(String::as_str), Some("Added entry"));
+
+    for name in ["Combo 12", "Combo 60", "Combo 200"] {
+        let (_, combo) = element(name);
+        drop_down(&combo, 1);
+        compare(
+            &format!("{name} dropped down"),
+            &session,
+            Some(&combo),
+            true,
+        );
+        let items = session.menu_items(Some(&combo), true);
+        let (_, ms) = time(|| {
+            for (i, (a, _)) in items.iter().enumerate() {
+                for (b, _) in &items[..i] {
+                    let _ = unsafe { session.automation.CompareElements(a, b) };
+                }
+            }
+        });
+        say(format!(
+            "{name}: comparing {} items pairwise {ms:.2} ms",
+            items.len()
+        ));
+        let cache = unsafe { session.automation.CreateCacheRequest() }.unwrap();
+        unsafe { cache.AddProperty(UIA_NamePropertyId) }.unwrap();
+        unsafe { cache.AddProperty(UIA_IsOffscreenPropertyId) }.unwrap();
+        let list_item = unsafe {
+            session.automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ListItemControlTypeId.0),
+            )
+        }
+        .unwrap();
+        one(&format!("{name}: own items alone"), || {
+            let _ = unsafe { combo.FindAllBuildCache(TreeScope_Descendants, &list_item, &cache) };
+        });
+        drop_down(&combo, 0);
+    }
 
     // The whole gesture a user waits on: open the menu and list its items.
     executor.allow_foreground(true);
