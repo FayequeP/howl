@@ -8,12 +8,11 @@
 
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -45,9 +44,13 @@ pub fn is_speaking(running_state: u32) -> bool {
     running_state & SPRS_IS_SPEAKING.0 as u32 != 0
 }
 
+/// How long a reply waiting to start hides the one still being cut off. The hands-free
+/// mute gives a reply the same 2 s to start; after that, what is heard is the old one.
+const START_WAIT: Duration = Duration::from_secs(2);
+
 enum Command {
-    /// The reply's number and its words.
-    Say(u64, String),
+    /// When the reply was asked for, and its words.
+    Say(Instant, String),
     Stop,
 }
 
@@ -55,17 +58,17 @@ enum Command {
 #[derive(Clone)]
 pub struct Speech {
     commands: Sender<Command>,
-    replies: Arc<Replies>,
+    state: Arc<Mutex<State>>,
 }
 
-/// Replies are numbered from 1, so the sound of one being cut off is never taken for
-/// the one that replaces it: cutting off can take a while.
+/// What can be heard and what is still to come are kept apart: cutting off a reply can
+/// take a while, and its sound is not the start of the one that replaces it.
 #[derive(Default)]
-struct Replies {
-    /// The last reply asked for.
-    asked: AtomicU64,
-    /// The reply last seen playing, or 0 for none.
-    playing: AtomicU64,
+struct State {
+    /// When the reply still waiting for the voice was asked for.
+    waiting: Option<Instant>,
+    /// The voice was last seen playing, and has not been cut off since.
+    playing: bool,
 }
 
 impl Speech {
@@ -76,34 +79,43 @@ impl Speech {
     /// Speech through the voice `run` opens on the speech thread, where it must stay.
     fn with(run: impl FnOnce(&dyn Fn(&dyn Voice)) + Send + 'static) -> Self {
         let (commands, work) = mpsc::channel();
-        let replies = Arc::new(Replies::default());
-        let thread_replies = Arc::clone(&replies);
+        let state = Arc::new(Mutex::new(State::default()));
+        let thread_state = Arc::clone(&state);
         // No thread, or no voice on it, drops the receiver, so say/stop report it.
         let _ = thread::Builder::new()
             .name("howl-speech".into())
-            .spawn(move || run(&|voice| serve(&work, &thread_replies, voice)));
-        Self { commands, replies }
+            .spawn(move || run(&|voice| serve(&work, &thread_state, voice)));
+        Self { commands, state }
     }
 
     /// Speak `text`, cutting off whatever was being said.
     pub fn say(&self, text: &str) -> bool {
-        let reply = self.replies.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        let asked = Instant::now();
+        locked(&self.state).waiting = Some(asked);
         self.commands
-            .send(Command::Say(reply, text.to_owned()))
+            .send(Command::Say(asked, text.to_owned()))
             .is_ok()
     }
 
     /// Silence the voice.
     pub fn stop(&self) -> bool {
+        locked(&self.state).waiting = None;
         self.commands.send(Command::Stop).is_ok()
     }
 
-    /// Whether the last reply asked for may still be playing. The speech thread keeps
-    /// it current, so it is at most one pump (20 ms) old.
+    /// Whether the voice may still be speaking, at most one pump (20 ms) ago. While a
+    /// new reply waits to start, the one being cut off for it does not count.
     pub fn speaking(&self) -> bool {
-        let playing = self.replies.playing.load(Ordering::Relaxed);
-        playing != 0 && playing == self.replies.asked.load(Ordering::Relaxed)
+        let state = locked(&self.state);
+        state.playing
+            && state
+                .waiting
+                .is_none_or(|asked| asked.elapsed() >= START_WAIT)
     }
+}
+
+fn locked(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Default for Speech {
@@ -153,36 +165,38 @@ fn on_system_voice(serve: &dyn Fn(&dyn Voice)) {
     }
 }
 
-fn serve(work: &Receiver<Command>, replies: &Replies, voice: &dyn Voice) {
-    let mut current = 0;
+fn serve(work: &Receiver<Command>, state: &Mutex<State>, voice: &dyn Voice) {
     loop {
         // Only the last command waiting counts: a reply stopped or replaced before its
         // turn is never heard. A stop is carried out first, because cutting off can take
         // a while and the reply behind it may be stopped by then.
         let command = match work.recv_timeout(PUMP) {
-            Ok(Command::Say(reply, text)) => {
-                Ok(work.try_iter().last().unwrap_or(Command::Say(reply, text)))
+            Ok(Command::Say(asked, text)) => {
+                Ok(work.try_iter().last().unwrap_or(Command::Say(asked, text)))
             }
             other => other,
         };
         match command {
             // Asking the voice to speak is not playback: a reply plays only once the
             // voice's own running state says so, in the poll below.
-            Ok(Command::Say(reply, text)) => {
+            Ok(Command::Say(asked, text)) => {
                 voice.replace(Some(&text));
-                current = reply;
+                let mut state = locked(state);
+                state.playing = false;
+                // A newer reply may have been asked for meanwhile: that one still waits.
+                state.waiting = state.waiting.filter(|waiting| *waiting != asked);
             }
             Ok(Command::Stop) => {
                 voice.replace(None);
-                replies.playing.store(0, Ordering::Relaxed);
+                locked(state).playing = false;
             }
             Err(RecvTimeoutError::Timeout) => {
-                let playing = if voice.playing() { current } else { 0 };
-                replies.playing.store(playing, Ordering::Relaxed);
+                let playing = voice.playing();
+                locked(state).playing = playing;
             }
             Err(RecvTimeoutError::Disconnected) => {
                 voice.replace(None);
-                replies.playing.store(0, Ordering::Relaxed);
+                locked(state).playing = false;
                 break;
             }
         }
@@ -203,9 +217,9 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        sync::{Condvar, Mutex, atomic::AtomicBool},
-        time::Instant,
+    use std::sync::{
+        Condvar,
+        atomic::{AtomicBool, Ordering},
     };
     use windows::Win32::{
         Foundation::HGLOBAL,
@@ -360,6 +374,41 @@ mod tests {
         drop(speech);
         until("the speech thread ends", || Arc::strong_count(&voice) == 1);
         assert_eq!(voice.said(), ["Done."], "a stopped reply was still said");
+    }
+
+    /// A voice busy cutting off a reply that still plays, with the next one waiting.
+    fn cutting_off() -> (Speech, Arc<Slow>) {
+        let (speech, voice) = slow_voice();
+        speech.say("Done.");
+        until("the first reply is said", || voice.said() == ["Done."]);
+        voice.playing.store(true, Ordering::SeqCst);
+        until("the first reply plays", || speech.speaking());
+        voice.hold(true);
+        speech.stop();
+        speech.say("Here it is.");
+        until("the cut-off starts", || {
+            voice.cutting.load(Ordering::SeqCst)
+        });
+        (speech, voice)
+    }
+
+    #[test]
+    fn a_reply_still_being_cut_off_is_speaking_once_nothing_waits_behind_it() {
+        let (speech, voice) = cutting_off();
+        speech.stop();
+        assert!(speech.speaking(), "the first reply can still be heard");
+        voice.hold(false);
+        until("the voice is quiet", || !speech.speaking());
+        assert_eq!(voice.said(), ["Done."], "a stopped reply was still said");
+    }
+
+    #[test]
+    fn a_reply_that_outlasts_the_next_ones_wait_is_speaking() {
+        let (speech, voice) = cutting_off();
+        assert!(!speech.speaking(), "the next reply has not started");
+        until("the first reply is heard again", || speech.speaking());
+        voice.hold(false);
+        until("the voice is quiet", || !speech.speaking());
     }
 
     #[test]
