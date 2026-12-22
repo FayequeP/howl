@@ -81,9 +81,11 @@ class KnownWorkloads(unittest.TestCase):
         weights = self.folder / "weights"
         weights.write_bytes(bytes(200 * MIB))
         session = self.measure(
-            f"import mmap, time\nview = mmap.mmap(open({str(weights)!r}, 'rb').fileno(), 0, access=mmap.ACCESS_READ)\n"
+            f"import mmap, time\nfile = open({str(weights)!r}, 'rb')\n"
+            "view = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)\n"
             "sum(view[at] for at in range(0, len(view), 4096))\ntime.sleep(1)\n"
         )
+        self.assertEqual(self.ran.returncode, 0, self.ran.stderr)
         seen = [s["roles"]["other"] for s in session["samples"] if "other" in s["roles"]]
         self.assertGreater(max(role["working_set"] for role in seen), 200 * MIB)
         self.assertLess(max(role["commit"] for role in seen), 100 * MIB)
