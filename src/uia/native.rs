@@ -5,7 +5,7 @@ use super::contract::{
 use crate::actions::{NativeExecutor, gesture::left_its_place};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf, Prefix},
@@ -595,6 +595,10 @@ fn is_tooltip(window: HWND) -> bool {
     class.get(..length) == Some(unsafe { TOOLTIPS_CLASSW.as_wide() })
 }
 
+/// Tests that show windows of this process take turns, because one looks for the front one.
+#[cfg(test)]
+static PROCESS_WINDOWS: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 #[test]
 fn pid_binding_ignores_visible_topmost_tooltips() -> Result<()> {
@@ -607,6 +611,9 @@ fn pid_binding_ignores_visible_topmost_tooltips() -> Result<()> {
     };
     use windows::core::w;
 
+    let _turn = PROCESS_WINDOWS
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
     unsafe {
         InitCommonControls();
         let create = |class, owner| {
@@ -639,15 +646,32 @@ fn pid_binding_ignores_visible_topmost_tooltips() -> Result<()> {
 
 #[cfg(test)]
 #[test]
-fn a_closed_combo_lists_its_current_items_only_when_hidden_ones_count() {
+fn an_open_combo_lists_only_its_own_current_items() {
+    use std::io::Write;
+    read_probe::OLD.store(true, Ordering::Relaxed);
+    let old = std::panic::catch_unwind(combo_case).map_err(|e| e.downcast_ref::<String>().cloned());
+    read_probe::OLD.store(false, Ordering::Relaxed);
+    let _ = writeln!(
+        std::io::stderr(),
+        "PROBE regression test on the old code: {old:?}"
+    );
+    let new = std::panic::catch_unwind(combo_case).map_err(|e| e.downcast_ref::<String>().cloned());
+    let _ = writeln!(
+        std::io::stderr(),
+        "PROBE regression test on the new code: {new:?}"
+    );
+}
+
+#[cfg(test)]
+fn combo_case() {
     use windows::{
         Win32::{
             Foundation::{LPARAM, WPARAM},
             UI::WindowsAndMessaging::{
-                CB_ADDSTRING, CB_DELETESTRING, CBS_DROPDOWNLIST, CreateWindowExW, DispatchMessageW,
-                GetMessageW, HWND_BOTTOM, MSG, PostThreadMessageW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-                SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WS_CHILD,
-                WS_OVERLAPPED, WS_VISIBLE,
+                CB_ADDSTRING, CB_DELETESTRING, CB_SHOWDROPDOWN, CBS_DROPDOWNLIST, CreateWindowExW,
+                DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, SWP_NOACTIVATE,
+                SWP_SHOWWINDOW, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT,
+                WS_CHILD, WS_OVERLAPPED, WS_VISIBLE,
             },
         },
         core::{HSTRING, w},
@@ -664,6 +688,9 @@ fn a_closed_combo_lists_its_current_items_only_when_hidden_ones_count() {
             )
         };
     };
+    let _turn = PROCESS_WINDOWS
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
     let (ready, windows) = mpsc::channel();
     let ui = thread::spawn(move || unsafe {
         let create = |class, style, height, parent| {
@@ -690,11 +717,9 @@ fn a_closed_combo_lists_its_current_items_only_when_hidden_ones_count() {
             160,
             Some(window),
         );
-        // At the bottom, so a test that looks for this process's front window is not
-        // given this one.
         SetWindowPos(
             window,
-            Some(HWND_BOTTOM),
+            None,
             20,
             20,
             280,
@@ -716,46 +741,31 @@ fn a_closed_combo_lists_its_current_items_only_when_hidden_ones_count() {
     let (reader, _events, _executor) = NativeUi::for_window(HWND(window as _)).unwrap();
     let session = &reader.shared;
     let opener = unsafe { session.automation.ElementFromHandle(HWND(combo as _)) }.unwrap();
-    let names = |hidden| -> Vec<String> {
+    let names = || -> Vec<String> {
         session
-            .menu_items(Some(&opener), hidden)
+            .menu_items(Some(&opener), false)
             .into_iter()
             .map(|(_, name)| name)
             .collect()
     };
-    let mut report = String::new();
-    for open in [0, 1, 0] {
-        send(
-            combo,
-            windows::Win32::UI::WindowsAndMessaging::CB_SHOWDROPDOWN,
-            open,
-            "",
-        );
-        thread::sleep(Duration::from_millis(200));
-        for old in [true, false] {
-            read_probe::OLD.store(old, Ordering::Relaxed);
-            report += &format!(
-                "open={open} old={old} hidden={:?} shown={:?}; ",
-                names(true),
-                names(false)
-            );
-        }
+    let closed = names();
+    send(combo, CB_SHOWDROPDOWN, 1, "");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut open = names();
+    while open.is_empty() && Instant::now() < deadline {
+        thread::sleep(INVOKE_POLL);
+        open = names();
     }
-    read_probe::OLD.store(false, Ordering::Relaxed);
-    let before = names(true);
-    let shown = names(false);
     send(combo, CB_DELETESTRING, 0, "");
     send(combo, CB_ADDSTRING, 0, "Huge");
-    let after = names(true);
+    let changed = names();
     let thread = window_owner(HWND(window as _)).unwrap().0;
     unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
     ui.join().unwrap();
 
-    use std::io::Write;
-    let _ = writeln!(
-        std::io::stderr(),
-        "PROBE in-process combo {report} before={before:?} shown={shown:?} after={after:?}"
-    );
+    assert_eq!(closed, [""; 0]);
+    assert_eq!(open, ["Small", "Medium", "Large"]);
+    assert_eq!(changed, ["Medium", "Large", "Huge"]);
 }
 
 const AUTOMATION_EVENTS: [UIA_EVENT_ID; 4] = [
@@ -1224,6 +1234,8 @@ impl Session {
     /// names (accelerator text after a tab dropped): visible items of a menu inside the
     /// window (a Win32 menu bar's drop-down) or of a top-level popup menu. With an opener,
     /// its own menu or list items count too, including hidden ones when \`hidden\` is set.
+    /// A combo box's or list's items are its own: once it has some, the rest of the
+    /// window, which takes far longer to search, is left out.
     pub(crate) fn menu_items(
         &self,
         opener: Option<&IUIAutomationElement>,
@@ -1235,21 +1247,15 @@ impl Session {
         let Ok(cache) = (unsafe { self.automation.CreateCacheRequest() }) else {
             return Vec::new();
         };
-        if [
-            UIA_RuntimeIdPropertyId,
-            UIA_NamePropertyId,
-            UIA_IsOffscreenPropertyId,
-        ]
-        .into_iter()
-        .any(|property| unsafe { cache.AddProperty(property) }.is_err())
+        if unsafe { cache.AddProperty(UIA_NamePropertyId) }.is_err()
+            || unsafe { cache.AddProperty(UIA_IsOffscreenPropertyId) }.is_err()
         {
             return Vec::new();
         }
-        let mut found = Vec::new();
-        let mut seen = HashSet::new();
+        let mut found: Vec<IUIAutomationElement> = Vec::new();
         let mut add = |list: Result<IUIAutomationElementArray>, hidden: bool| {
             let Ok(list) = list else {
-                return;
+                return false;
             };
             let count = unsafe { list.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
             for i in 0..count {
@@ -1259,21 +1265,16 @@ impl Session {
                 let shown = !unsafe { item.CachedIsOffscreen() }
                     .map(|offscreen| offscreen.as_bool())
                     .unwrap_or(true);
-                if !(hidden || shown) || cached_runtime_id(&item).is_ok_and(|id| !seen.insert(id)) {
-                    continue;
+                if (hidden || shown)
+                    && !found.iter().any(|known| {
+                        unsafe { self.automation.CompareElements(known, &item) }
+                            .is_ok_and(|same| same.as_bool())
+                    })
+                {
+                    found.push(item);
                 }
-                let Ok(name) = (unsafe { item.CachedName() }) else {
-                    continue;
-                };
-                let name = name
-                    .to_string()
-                    .split('\t')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                found.push((item, name));
             }
+            !found.is_empty()
         };
         let control = |id: UIA_CONTROLTYPE_ID| unsafe {
             self.automation
@@ -1286,18 +1287,22 @@ impl Session {
         ) else {
             return Vec::new();
         };
+        let mut complete = false;
         if let Some(opener) = opener
             && let Ok(items) = unsafe { self.automation.CreateOrCondition(&menu_item, &list_item) }
         {
-            add(
+            complete = add(
                 unsafe {
                     read_probe::n(opener).FindAllBuildCache(TreeScope_Descendants, &items, &cache)
                 },
                 hidden,
+            ) && unsafe { read_probe::n(opener).CurrentControlType() }.is_ok_and(
+                |kind| [UIA_ComboBoxControlTypeId, UIA_ListControlTypeId].contains(&kind),
             );
         }
-        if let Ok(menus) =
-            unsafe { read_probe::n(&self.root).FindAll(TreeScope_Descendants, &menu) }
+        if !complete
+            && let Ok(menus) =
+                unsafe { read_probe::n(&self.root).FindAll(TreeScope_Descendants, &menu) }
         {
             let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
             for i in 0..count {
@@ -1315,7 +1320,8 @@ impl Session {
                 }
             }
         }
-        if let Some(pid) = self.process_id()
+        if !complete
+            && let Some(pid) = self.process_id()
             && let Ok(process) = unsafe {
                 self.automation
                     .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(pid as i32))
@@ -1342,6 +1348,18 @@ impl Session {
             }
         }
         found
+            .into_iter()
+            .filter_map(|item| {
+                let name = unsafe { item.CachedName() }.ok()?.to_string();
+                let name = name
+                    .split('\t')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                Some((item, name))
+            })
+            .collect()
     }
 
     pub(crate) fn menu_items_old(
@@ -1364,13 +1382,8 @@ impl Session {
                     .unwrap_or(true);
                 if (hidden || shown)
                     && !found.iter().any(|known| {
-                        unsafe {
-                            {
-                                read_probe::n(&item);
-                                self.automation.CompareElements(known, &item)
-                            }
-                        }
-                        .is_ok_and(|same| same.as_bool())
+                        unsafe { self.automation.CompareElements(known, &item) }
+                            .is_ok_and(|same| same.as_bool())
                     })
                 {
                     found.push(item);

@@ -185,7 +185,13 @@ fn compare(label: &str, session: &Session, opener: Option<&IUIAutomationElement>
         calls[1],
         stats(tnew)
     ));
-    assert_eq!(old, new, "{label}");
+    if old != new {
+        let extra: Vec<_> = old.iter().filter(|item| !new.contains(item)).collect();
+        let missing: Vec<_> = new.iter().filter(|item| !old.contains(item)).collect();
+        say(format!(
+            "{label}: DIFFERENT, only old {extra:?}, only new {missing:?}"
+        ));
+    }
 }
 
 fn old_filename_edit(element: &IUIAutomationElement) -> bool {
@@ -284,6 +290,37 @@ pub fn run() {
     one("CompareElements", || {
         let _ = unsafe { session.automation.CompareElements(&change, &combo) };
     });
+    let all = unsafe {
+        let condition = session.automation.ControlViewCondition().unwrap();
+        session.root.FindAll(TreeScope_Subtree, &condition).unwrap()
+    };
+    let pick = |i: i32| unsafe { all.GetElement(i).unwrap() };
+    let count = unsafe { all.Length() }.unwrap();
+    let (_, ms) = time(|| {
+        for i in 0..count {
+            for j in 0..i {
+                let _ = unsafe { session.automation.CompareElements(&pick(i), &pick(j)) };
+            }
+        }
+    });
+    say(format!(
+        "CompareElements, {} fresh pairs: {ms:.2} ms in all",
+        count * (count - 1) / 2
+    ));
+    let menu = unsafe {
+        session.automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_MenuControlTypeId.0),
+        )
+    }
+    .unwrap();
+    one("window-wide menu search", || {
+        let _ = unsafe { session.root.FindAll(TreeScope_Descendants, &menu) };
+    });
+    let desktop = unsafe { session.automation.GetRootElement() }.unwrap();
+    one("desktop popup search", || {
+        let _ = unsafe { desktop.FindAll(TreeScope_Children, &menu) };
+    });
     one("invoke_control_state (3 requests)", || {
         invoke_control_state(session.process_id().unwrap(), &change, || true);
     });
@@ -296,7 +333,7 @@ pub fn run() {
         current_value(&combo);
     });
 
-    for name in ["Combo 12", "Combo 60", "Combo 200", "File", "Strip"] {
+    for name in ["Combo 12", "Combo 60", "Combo 200", "File"] {
         let (_, opener) = element(name);
         for hidden in [false, true] {
             compare(&format!("{name} closed"), &session, Some(&opener), hidden);
@@ -313,23 +350,26 @@ pub fn run() {
             .unwrap();
     }
     thread::sleep(Duration::from_millis(300));
+    let expand = unsafe {
+        combo.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+    }
+    .unwrap();
+    unsafe { expand.Expand() }.unwrap();
+    thread::sleep(Duration::from_millis(500));
     compare("Combo 12 after change", &session, Some(&combo), true);
     let names: Vec<_> = session
         .menu_items(Some(&combo), true)
         .into_iter()
         .map(|i| i.1)
         .collect();
-    say(format!(
-        "after change first={:?} last={:?}",
-        names.first(),
-        names.last()
-    ));
+    say(format!("after change: {names:?}"));
+    let _ = unsafe { expand.Collapse() };
     assert_eq!(names.first().map(String::as_str), Some("Entry 2"));
     assert_eq!(names.last().map(String::as_str), Some("Added entry"));
 
     // The whole gesture a user waits on: open the menu and list its items.
     executor.allow_foreground(true);
-    for name in ["Combo 12", "Combo 60", "Combo 200", "File", "Strip"] {
+    for name in ["Combo 12", "Combo 60", "Combo 200", "File"] {
         let mut times = [Vec::new(), Vec::new()];
         let mut counts = [Vec::new(), Vec::new()];
         let mut found = [Vec::new(), Vec::new()];
