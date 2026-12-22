@@ -88,6 +88,9 @@ pub struct StepQueue {
     /// The steps that held the plan when the reply being read began: only these has
     /// the model seen fail, so only these may be retried by an action alone.
     held_at_start: Vec<StepId>,
+    /// The steps a correction left with nothing to play and the model has not written
+    /// again since.
+    superseded: Vec<StepId>,
 }
 
 impl StepQueue {
@@ -142,6 +145,8 @@ impl StepQueue {
                 Record::Act(action) => Some(action.step),
                 Record::Cancel(_) | Record::Ask(_) | Record::Done(_) => None,
             };
+            let written = self.open;
+            self.superseded.retain(|&step| Some(step) != written);
         }
         result
     }
@@ -396,23 +401,44 @@ impl StepQueue {
         let Some(held) = self.act(at).map(|act| act.action.step) else {
             return;
         };
-        let stale: Vec<ActId> = self
-            .acts
-            .iter()
-            .filter(|act| act.state == ActState::Queued)
-            .map(|act| act.action.id)
-            .collect();
+        self.drop_pending();
+        if let Some(step) = self.step_mut(held) {
+            step.state = StepState::Failed(reason);
+        }
+    }
+
+    /// The user corrected the task: drop every action that has not played, all planned
+    /// before the correction, so none plays unless the model plans it again. Their steps
+    /// stay in the plan for the model to plan again or cancel; one that had begun is held,
+    /// so the rest of it is not taken as done.
+    pub fn supersede(&mut self) {
+        for (step, act) in self.drop_pending() {
+            let Some(left) = self.step_mut(step) else {
+                continue;
+            };
+            if left.acts.is_empty() {
+                self.superseded.push(step);
+            } else if left.state == StepState::Queued {
+                left.state = StepState::Failed(format!(
+                    "a later instruction came before act {act} played; what played before it stays done, so plan only the rest"
+                ));
+            }
+        }
+    }
+
+    /// Drop every queued action, leaving its step in the plan without it.
+    fn drop_pending(&mut self) -> Vec<(StepId, ActId)> {
+        let mut dropped = Vec::new();
         for act in &mut self.acts {
-            if stale.contains(&act.action.id) {
+            if act.state == ActState::Queued {
                 act.state = ActState::Dropped;
+                dropped.push((act.action.step, act.action.id));
             }
         }
         for step in &mut self.steps {
-            step.acts.retain(|act| !stale.contains(act));
-            if step.id == held {
-                step.state = StepState::Failed(reason.clone());
-            }
+            step.acts.retain(|act| !dropped.contains(&(step.id, *act)));
         }
+        dropped
     }
 
     /// Confirm an action Howl could see only later, such as an inspect once its
@@ -578,6 +604,9 @@ impl StepQueue {
                         "unverified (act {} showed no change)",
                         act.copied().unwrap_or_default()
                     )
+                }
+                (StepState::Queued, None) if self.superseded.contains(&step.id) => {
+                    "queued, not started: the latest instruction came first. Cancel it if that instruction replaces it, or plan it again if it is still wanted".to_owned()
                 }
                 (StepState::Queued, None) => "queued, no actions yet".to_owned(),
                 (StepState::Queued, Some(_)) => {
@@ -891,6 +920,30 @@ mod tests {
         );
         assert_eq!(queue.next(), Next::Idle);
         assert_eq!(queue.done_refusal(), None);
+    }
+
+    #[test]
+    fn a_superseded_action_behind_a_held_step_stays_dropped_once_that_step_is_cancelled() {
+        for corrected in [false, true] {
+            let mut queue = StepQueue::default();
+            for line in [
+                r#"{"act":1,"step":1,"do":"click","control":1}"#,
+                r#"{"act":2,"step":2,"do":"click","control":2}"#,
+            ] {
+                apply(&mut queue, line).unwrap();
+            }
+            queue.record(1, ActState::Unverified);
+            if corrected {
+                queue.supersede();
+            }
+            apply(&mut queue, r#"{"cancel":1}"#).unwrap();
+            let next = if corrected {
+                Next::Waiting(2)
+            } else {
+                Next::Run(2)
+            };
+            assert_eq!(queue.next(), next);
+        }
     }
 
     #[test]

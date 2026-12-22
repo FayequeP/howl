@@ -778,7 +778,7 @@ struct State<'d, 'p> {
     /// a correction given while it was outlined replaces it.
     corrections: CorrectionLine,
     /// The outline that just ran was given up for a correction, not stopped by the
-    /// user: the action stays queued for the model's next turn.
+    /// user: the action does not run, and the next turn drops it.
     corrected: Cell<bool>,
     /// The program in front at each correction the task took, `None` when unknown.
     corrected_in: Vec<Option<String>>,
@@ -6090,6 +6090,177 @@ mod tests {
             ended.result.outcome,
             StepOutcome::Completed(Verification::Verified)
         );
+    }
+
+    /// Runs `replies` with the correction `text` given at outline `at`, before that
+    /// action plays, and returns what reached the desk and the prompts the model got.
+    fn corrected_run(
+        request: &str,
+        at: usize,
+        text: &str,
+        replies: &[&[&str]],
+    ) -> (Rig, Vec<String>, Ended) {
+        let mut rig = Rig::new();
+        let line = CorrectionLine::default();
+        rig.correction = Some((line.clone(), at, text.into()));
+        let mut model = model(replies);
+        let ended = rig.run_inbox(
+            &mut task(request),
+            &mut model,
+            Answer::Approved,
+            usize::MAX,
+            &mut line.clone(),
+            &line,
+        );
+        let prompts = model.prompts.into_iter().map(|prompt| prompt.user);
+        (rig, prompts.collect(), ended)
+    }
+
+    /// An action waiting when a correction is taken never plays, even when the model's
+    /// next reply plans the corrected action and forgets to cancel the old one.
+    #[test]
+    fn a_corrected_away_action_never_plays_when_the_model_does_not_cancel_it() {
+        for (wrong, right, sent) in [
+            ("asha.csv", "asha.pdf", "asha.pdf"),
+            ("b.txt", "b.md", "b.md"),
+        ] {
+            let wrong_act =
+                format!(r#"{{"act":1,"step":1,"do":"type","control":1,"text":"{wrong}"}}"#);
+            let right_act =
+                format!(r#"{{"act":2,"step":2,"do":"type","control":2,"text":"{right}"}}"#);
+            let (rig, prompts, ended) = corrected_run(
+                "fill in the file name",
+                1,
+                &format!("no, {right} in Email"),
+                &[
+                    &[&wrong_act],
+                    &[&right_act, r#"{"done":"Filled in the file name."}"#],
+                    &[r#"{"cancel":1}"#, r#"{"done":"Filled in the file name."}"#],
+                ],
+            );
+
+            let actions = rig.actions();
+            assert_eq!(actions.len(), 1, "{actions:?}");
+            assert!(
+                actions[0].contains(sent) && actions[0].contains("into Email"),
+                "{actions:?}"
+            );
+            assert!(!prompts[1].contains("to play"), "{}", prompts[1]);
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(Verification::Verified),
+                "{}",
+                ended.result.message
+            );
+        }
+    }
+
+    /// A follow-up that only adds to the task loses nothing: the step it interrupted
+    /// stays in the plan until the model plans the rest of it, and what already played
+    /// does not play again.
+    #[test]
+    fn a_follow_up_keeps_the_unplayed_rest_of_the_task_without_repeating_what_played() {
+        let (rig, prompts, ended) = corrected_run(
+            "fill in Asha and asha@example.com",
+            2,
+            "also clear the form after that",
+            &[
+                &[
+                    r#"{"step":1,"goal":"The form is filled"}"#,
+                    r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                    r#"{"act":2,"step":1,"do":"type","control":2,"text":"asha@example.com"}"#,
+                ],
+                &[r#"{"done":"Filled in the form."}"#],
+                &[
+                    r#"{"act":3,"step":1,"do":"type","control":2,"text":"asha@example.com"}"#,
+                    r#"{"act":4,"step":2,"do":"click","control":4}"#,
+                ],
+                &[r#"{"done":"Filled in the form and cleared it."}"#],
+            ],
+        );
+
+        let actions = rig.actions();
+        assert_eq!(actions.len(), 3, "{actions:?}");
+        assert!(actions[0].contains("into Name"), "{actions:?}");
+        assert!(actions[1].contains("into Email"), "{actions:?}");
+        assert!(actions[2].contains("Clear"), "{actions:?}");
+        assert!(
+            prompts[2].contains("Not done yet: step 1"),
+            "done is refused while the rest is unplanned: {}",
+            prompts[2]
+        );
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    /// A correction given while the model asks a question drops what waited too, so the
+    /// answer does not set it off.
+    #[test]
+    fn an_action_corrected_away_before_an_ask_does_not_play_after_the_answer() {
+        let mut rig = Rig::new();
+        let line = CorrectionLine::default();
+        let mut planned = task("email Asha");
+        let mut correcting = CorrectingModel {
+            inner: model(&[
+                &[r#"{"ask":"Which Asha?"}"#],
+                &[
+                    r#"{"act":1,"step":1,"do":"type","control":1,"text":"Asha"}"#,
+                    r#"{"ask":"Which address?"}"#,
+                ],
+                &[
+                    r#"{"cancel":1}"#,
+                    r#"{"act":2,"step":2,"do":"type","control":2,"text":"asha@example.com"}"#,
+                    r#"{"done":"Filled in the email."}"#,
+                ],
+            ]),
+            line: line.clone(),
+            text: "no, leave the name empty".into(),
+            push_on_reply: 2,
+        };
+        for answer in ["the first one", "asha@example.com", ""] {
+            rig.run_inbox(
+                &mut planned,
+                &mut correcting,
+                Answer::Approved,
+                usize::MAX,
+                &mut line.clone(),
+                &line,
+            );
+            if !answer.is_empty() {
+                planned.instruct(answer);
+            }
+        }
+
+        let actions = rig.actions();
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(actions[0].contains("into Email"), "{actions:?}");
+        assert!(
+            !correcting.inner.prompts[2].user.contains("to play"),
+            "{}",
+            correcting.inner.prompts[2].user
+        );
+    }
+
+    /// An approval ends with the action it was given for: planned again after a
+    /// correction, the same action asks again.
+    #[test]
+    fn an_approved_action_a_correction_dropped_asks_again_when_planned_again() {
+        let send = |act: u32| format!(r#"{{"act":{act},"step":1,"do":"click","control":3}}"#);
+        let (first, again) = (send(1), send(2));
+        let (rig, _, _) = corrected_run(
+            "send the message",
+            1,
+            "yes, send it now",
+            &[&[&first], &[&again], &[r#"{"done":"Sent the message."}"#]],
+        );
+
+        assert_eq!(rig.questions.len(), 2, "{:?}", rig.questions);
+        let actions = rig.actions();
+        assert_eq!(actions.len(), 1, "sent once: {actions:?}");
     }
 
     /// While a question is open, text answers it as before and is never a correction.
