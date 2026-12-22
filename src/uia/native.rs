@@ -390,6 +390,9 @@ impl InvokeState {
     }
 }
 
+#[path = "read_probe.rs"]
+pub mod read_probe;
+
 struct Apartment;
 
 impl Drop for Apartment {
@@ -1205,6 +1208,9 @@ impl Session {
         opener: Option<&IUIAutomationElement>,
         hidden: bool,
     ) -> Vec<(IUIAutomationElement, String)> {
+        if read_probe::OLD.load(Ordering::Relaxed) {
+            return self.menu_items_old(opener, hidden);
+        }
         let Ok(cache) = (unsafe { self.automation.CreateCacheRequest() }) else {
             return Vec::new();
         };
@@ -1263,16 +1269,26 @@ impl Session {
             && let Ok(items) = unsafe { self.automation.CreateOrCondition(&menu_item, &list_item) }
         {
             add(
-                unsafe { opener.FindAllBuildCache(TreeScope_Descendants, &items, &cache) },
+                unsafe {
+                    read_probe::n(opener).FindAllBuildCache(TreeScope_Descendants, &items, &cache)
+                },
                 hidden,
             );
         }
-        if let Ok(menus) = unsafe { self.root.FindAll(TreeScope_Descendants, &menu) } {
+        if let Ok(menus) =
+            unsafe { read_probe::n(&self.root).FindAll(TreeScope_Descendants, &menu) }
+        {
             let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
             for i in 0..count {
                 if let Ok(popup) = unsafe { menus.GetElement(i) } {
                     add(
-                        unsafe { popup.FindAllBuildCache(TreeScope_Children, &menu_item, &cache) },
+                        unsafe {
+                            read_probe::n(&popup).FindAllBuildCache(
+                                TreeScope_Children,
+                                &menu_item,
+                                &cache,
+                            )
+                        },
                         false,
                     );
                 }
@@ -1285,19 +1301,128 @@ impl Session {
             }
             && let Ok(popups) = unsafe { self.automation.CreateAndCondition(&process, &menu) }
             && let Ok(desktop) = unsafe { self.automation.GetRootElement() }
-            && let Ok(menus) = unsafe { desktop.FindAll(TreeScope_Children, &popups) }
+            && let Ok(menus) =
+                unsafe { read_probe::n(&desktop).FindAll(TreeScope_Children, &popups) }
         {
             let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
             for i in 0..count {
                 if let Ok(popup) = unsafe { menus.GetElement(i) } {
                     add(
-                        unsafe { popup.FindAllBuildCache(TreeScope_Children, &menu_item, &cache) },
+                        unsafe {
+                            read_probe::n(&popup).FindAllBuildCache(
+                                TreeScope_Children,
+                                &menu_item,
+                                &cache,
+                            )
+                        },
                         false,
                     );
                 }
             }
         }
         found
+    }
+
+    pub(crate) fn menu_items_old(
+        &self,
+        opener: Option<&IUIAutomationElement>,
+        hidden: bool,
+    ) -> Vec<(IUIAutomationElement, String)> {
+        let mut found: Vec<IUIAutomationElement> = Vec::new();
+        let mut add = |list: Result<IUIAutomationElementArray>, hidden: bool| {
+            let Ok(list) = list else {
+                return;
+            };
+            let count = unsafe { list.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
+            for i in 0..count {
+                let Ok(item) = (unsafe { list.GetElement(i) }) else {
+                    continue;
+                };
+                let shown = !unsafe { read_probe::n(&item).CurrentIsOffscreen() }
+                    .map(|offscreen| offscreen.as_bool())
+                    .unwrap_or(true);
+                if (hidden || shown)
+                    && !found.iter().any(|known| {
+                        unsafe {
+                            {
+                                read_probe::n(&item);
+                                self.automation.CompareElements(known, &item)
+                            }
+                        }
+                        .is_ok_and(|same| same.as_bool())
+                    })
+                {
+                    found.push(item);
+                }
+            }
+        };
+        let control = |id: UIA_CONTROLTYPE_ID| unsafe {
+            self.automation
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
+        };
+        let (Ok(menu_item), Ok(list_item), Ok(menu)) = (
+            control(UIA_MenuItemControlTypeId),
+            control(UIA_ListItemControlTypeId),
+            control(UIA_MenuControlTypeId),
+        ) else {
+            return Vec::new();
+        };
+        if let Some(opener) = opener
+            && let Ok(items) = unsafe { self.automation.CreateOrCondition(&menu_item, &list_item) }
+        {
+            add(
+                unsafe { read_probe::n(opener).FindAll(TreeScope_Descendants, &items) },
+                hidden,
+            );
+        }
+        if let Ok(menus) =
+            unsafe { read_probe::n(&self.root).FindAll(TreeScope_Descendants, &menu) }
+        {
+            let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
+            for i in 0..count {
+                if let Ok(popup) = unsafe { menus.GetElement(i) } {
+                    add(
+                        unsafe { read_probe::n(&popup).FindAll(TreeScope_Children, &menu_item) },
+                        false,
+                    );
+                }
+            }
+        }
+        if let Some(pid) = self.process_id()
+            && let Ok(process) = unsafe {
+                self.automation
+                    .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(pid as i32))
+            }
+            && let Ok(popups) = unsafe { self.automation.CreateAndCondition(&process, &menu) }
+            && let Ok(desktop) = unsafe { self.automation.GetRootElement() }
+            && let Ok(menus) =
+                unsafe { read_probe::n(&desktop).FindAll(TreeScope_Children, &popups) }
+        {
+            let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
+            for i in 0..count {
+                if let Ok(popup) = unsafe { menus.GetElement(i) } {
+                    add(
+                        unsafe { read_probe::n(&popup).FindAll(TreeScope_Children, &menu_item) },
+                        false,
+                    );
+                }
+            }
+        }
+        found
+            .into_iter()
+            .filter_map(|item| {
+                let name = unsafe { read_probe::n(&item).CurrentName() }
+                    .ok()?
+                    .to_string();
+                let name = name
+                    .split('\t')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                Some((item, name))
+            })
+            .collect()
     }
 
     /// Make an open menu's items the current snapshot, so actions can name them.
