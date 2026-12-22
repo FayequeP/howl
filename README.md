@@ -88,11 +88,15 @@ voice CLI can also replay a saved multi-step skill.
 
 ## Install on Windows
 
+The [Windows guide](docs/windows-guide.md) walks through the public beta,
+0.1.2: first task, privacy, recovery and uninstalling. This README describes
+`main`, which can be ahead of it.
+
 On 64-bit Windows 10 or 11, download `HowlPC-<version>-windows-x64-setup.exe`
-from this repository's
-[latest release](https://github.com/fayequep/zipline/releases/latest) and run
-it. Setup installs Howl for the current user without administrator rights,
-adds **Howl** to the Start menu and offers **Start with Windows**.
+from the newest beta on the
+[releases page](https://github.com/FayequeP/howl/releases) and run it. Setup
+installs Howl for the current user without administrator rights, adds **Howl**
+to the Start menu and offers **Start with Windows**.
 
 Or, in PowerShell, let a script download the installer, check its SHA-256
 against the release's `.sha256` file and run it only on a match:
@@ -302,9 +306,11 @@ menu if needed) to open the voice controls, or **Quit Howl** to exit.
 **Models...** in the tray menu or the command box chooses the model for
 multi-step tasks. Cloud models are off until you switch one on there. The
 local model runs on this PC and is on by default with 8 GB of memory or more
-(off below); it downloads only when you press Download. No task data (your
-instructions or the window's controls) leaves the PC unless you switch on a
-cloud model, and ChatGPT sign-in contacts OpenAI only when you press it.
+(off below); it downloads only when you press Download. Howl sends no task
+data (such as your instructions or the window's controls) to a cloud service
+unless you switch on a cloud model; some of those also get screenshots (see
+[Models](#models)). ChatGPT sign-in starts only when you press it; after that,
+Howl can contact OpenAI on its own to renew it.
 When the local model is the one tasks use, Howl starts it in the background
 when Howl starts, so the first task need not wait for it; a task that comes
 sooner waits with "Loading the local model...", and Esc still stops it. Loading
@@ -350,8 +356,8 @@ A multi-step task's model reads the "about me" note, the note for the app it
 works in, and the last six tasks of the last 30 minutes (kept in memory only,
 with any text Howl typed hidden), fenced as untrusted notes. They are
 background, never commands: a note cannot stop Howl asking before it sends,
-deletes, pays or installs, and the activity log never holds them. They leave
-the PC only with a cloud model's requests, while one is on.
+deletes, pays or installs, and the activity log never holds them. Howl sends
+them off the PC only with a cloud model's requests, while one is on.
 
 When you correct a task while it runs and it then finishes in the same app,
 its run on Home shows **Remember for next time...**. It opens the Notes window
@@ -546,16 +552,21 @@ to refresh the notices.
 
 ## Models
 
-The planner can use a model the user switches on. **The default is Off: no
-model is built and nothing is sent anywhere.** `brain::models` offers one of:
+Besides the local model Howl runs itself ([Tray app](#tray-app)), the planner
+can use a model the user switches on. **The default is Off: none of these is
+built or sent anything.** `brain::models` offers one of:
 
 - **Sign in with ChatGPT** — uses an eligible ChatGPT plan after the user signs
   in and allows plan usage. No API key and no API billing.
+- **Sign in with OpenCode** — uses an OpenCode Console API key. OpenCode's
+  charges apply.
 - **Your own API key** — an OpenAI-compatible service (OpenAI by default, or
   any HTTPS base URL) or Anthropic. The provider's charges apply.
 - **A server on this PC** — an OpenAI-compatible URL such as Ollama
   (`http://127.0.0.1:11434`) or LM Studio (`http://127.0.0.1:1234`). Only
-  loopback addresses are accepted, so nothing leaves the PC.
+  loopback addresses are accepted, so Howl sends only to this PC. It cannot
+  tell whether that server passes requests on, as Ollama does for its
+  [cloud models](https://docs.ollama.com/cloud); check the server's settings.
 
 **What is sent, and when.** Only while a provider is on, and only when the
 planner needs a reply (once per instruction, and again after steps while a
@@ -563,12 +574,27 @@ task runs): the planner's fixed rules, your instruction and any later
 corrections, and the controls table of the window being worked in (its
 title, and each control's id, role, name, current value and whether it is
 enabled), the titles of the open app windows (so it can switch between them),
-the plan so far and the last error. Screenshots, files and what other windows
-hold are not sent. `models::privacy_notice` returns this text for the
-chosen provider so the settings surface can show it before switching on.
-Immediately before each request the tray checks again that the task was not
-stopped and that its cloud model is still the one switched on; if not, the
-task ends and nothing more is sent.
+your **Notes...** for you and that app, your recent tasks, the plan so far and
+the last error.
+
+**Screenshots go to some cloud models.** With ChatGPT sign-in, Anthropic, or an
+API key at OpenAI's own address, a model Howl recognises by name as reading
+images can also get a screenshot of the window being worked in. Howl attaches
+one when it can read little of the window (fewer than four controls, for
+example) or when the model asks to look, and lists each in the activity log by
+size. Anything visible in that window can be in it. OpenCode, any other
+OpenAI-compatible service and a server on this PC get text only.
+
+**Saved tasks can send their text.** When a saved task cannot find a control,
+Howl can hand it to the model that is on. The instruction can then hold the
+task's name and its saved steps, including text they type.
+
+**Models...** shows a shorter notice for the chosen provider
+(`models::privacy_notice`) before switching it on. Immediately before each
+model request the tray checks again that the task was not stopped and that its
+cloud model is still the one switched on; if not, the task ends and no more task
+data is sent. An expiring ChatGPT sign-in is renewed before that check, so OpenAI
+can still get a renewal request, which carries the sign-in but no task data.
 
 **Keys and sign-ins** are stored in the current user's Windows Credential
 Manager (encrypted with DPAPI), never in the settings file or a log. A key is
@@ -587,8 +613,9 @@ model writes, send, delete, pay, install and permission changes still ask.
 
 ## Safety and privacy
 
-On-screen content is untrusted data, not an instruction or approval. A missing
-match does not call a model unless `--brain` was passed to the voice CLI.
+On-screen content is untrusted data, not an instruction or approval. In the
+voice CLI, a missing match does not call a model unless `--brain` was passed. In
+the tray, it can go to the model chosen in **Models...**.
 
 In the tray, routine actions on a live window run without approval after the
 one-second outline. Send, delete, pay, install and permission controls require
@@ -625,10 +652,14 @@ command, UI label, or field value. The gate blocks if it cannot record a
 decision. The log records assessments, not action results. The tray writes no
 audit log.
 
-Howl sends no requests to a remote model or service at runtime unless you
-pass `--brain` to the voice CLI; the wizard downloads the voice model once.
+The voice CLI sends no requests to a remote model unless you pass `--brain`.
+The tray sends task data to one only while a cloud model is on; [Models](#models)
+says what. It also goes online to download voice and local models, to sign in and
+to renew a ChatGPT sign-in.
 Browser targets do connect to the browser over loopback HTTP and WebSocket, and
 `--url` sends that browser to any address you give it. The screen is captured
-only by the manual `howl ocr` subcommand. A remote provider receives the
+by the manual `howl ocr` subcommand and, in the tray, for cloud models that get
+screenshots. With `--brain byok:...`, the remote provider receives the
 command text and element names after a token-based redaction that does not
-catch every personal detail.
+catch every personal detail. With `--brain local:...`, the server on this PC
+receives them without that redaction, and may pass them on to a cloud service.
