@@ -148,7 +148,7 @@ there, and `howl-tray` only prints that it requires Windows.
 | `check` | Windows | Formatting, Clippy and the workspace tests pass; one of them has the system voice that speaks replies turn "Done." into audio in memory, not the speakers. Tests marked `#[ignore]` do not run: real keyboard input, live OCR, the real speech recogniser (Vosk) and the 20 browser workflows. |
 | `check-linux` | Linux | The same three commands pass for the portable code. |
 | `windows-tasks` | Windows | The live suite below passed, a guide's annotations let the mouse through and left the foreground window in front, and each annotated guide state of the overlay example changed the screen. Its `overlay-guide-screenshots` artifact holds the captures; nothing checks them by eye. |
-| `windows-task-suite` | Windows | `script-off`: the known solution of each of the [50 Windows tasks](benchmarks/windows-tasks/README.md) and its variation left the app in the right state. `rules-off`: the same tasks were tried without a model, and nothing ran without its approval; most of them need a model, so green does not mean they were done. |
+| `windows-task-suite` | Windows | `script`: the known solution of each of the [50 Windows tasks](benchmarks/windows-tasks/README.md) and its variation left the app in the right state. `rules`: the same tasks were tried without a model, and nothing ran without its approval; most of them need a model, so green does not mean they were done. |
 | `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Howl's microphone. It is not a voice test. |
 | `windows-voice` | Windows | Ten clips played through a virtual audio cable were captured by Howl's microphone code and transcribed by Vosk, and the clean "Click Save" clip produced the right action on a simulated button. Runs only when the probe finds working capture; otherwise GitHub shows it as **skipped**, which is not a pass. |
 | `packaging-scripts` | Windows | The Pester tests in `packaging/packaging.Tests.ps1` pass: the install script runs the installer only when its SHA-256 matches the release's `.sha256` file and deletes the download either way, `find-iscc.ps1` finds a per-user Inno Setup, and `test-installer.ps1` refuses to start where a Howl or Zipline install's folders exist. Downloads and Setup are stand-ins; nothing is fetched from GitHub. |
@@ -458,8 +458,8 @@ foreground. It leaves Notepad open without saving.
 ## Benchmarks
 
 Only the 50 Windows tasks time a command through the tray. None of these runs on
-a 4 GB PC or compares like for like with another product. Each document states its own limits at
-the top.
+a 4 GB PC or compares like for like with another product. Each document states
+its own limits at the top.
 
 - [Fixture baseline](benchmarks/RESULTS.md): times string matching against
   in-memory lists of control names. No app is opened.

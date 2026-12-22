@@ -109,15 +109,54 @@ fn owner(window: HWND) -> u32 {
     pid
 }
 
-fn visible(wanted: impl Fn(HWND) -> bool) -> Option<HWND> {
+fn all_visible() -> Vec<HWND> {
+    let mut found = Vec::new();
     let mut next = unsafe { GetTopWindow(None) };
     while let Ok(window) = next {
-        if unsafe { IsWindowVisible(window) }.as_bool() && wanted(window) {
-            return Some(window);
+        if unsafe { IsWindowVisible(window) }.as_bool() {
+            found.push(window);
         }
         next = unsafe { GetWindow(window, GW_HWNDNEXT) };
     }
-    None
+    found
+}
+
+fn visible(wanted: impl Fn(HWND) -> bool) -> Option<HWND> {
+    all_visible().into_iter().find(|window| wanted(*window))
+}
+
+/// Closes what an attempt opened and left behind, such as a file it opened in Notepad:
+/// it would hold the attempt's folder and stand in the way of the next one.
+struct Desktop {
+    windows: Vec<HWND>,
+    programs: Vec<u32>,
+}
+
+impl Desktop {
+    fn now() -> Self {
+        let windows = all_visible();
+        let programs = windows.iter().map(|window| owner(*window)).collect();
+        Self { windows, programs }
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        for window in all_visible() {
+            if self.windows.contains(&window) {
+                continue;
+            }
+            let program = owner(window);
+            if self.programs.contains(&program) {
+                let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            } else {
+                // Its window may ask whether to save, so it is ended instead.
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/PID", &program.to_string()])
+                    .output();
+            }
+        }
+    }
 }
 
 /// Put `window` in front, as the user's own window is. Windows allows it only to the
@@ -592,8 +631,14 @@ impl Suite {
     }
 
     fn run(&self, case: &Case, attempt: &mut Attempt) -> Result<(), String> {
-        let folder = Folder(self.root.0.join("task"));
+        // One of its own, so a folder that cannot be removed costs no later attempt.
+        let folder = Folder(
+            self.root
+                .0
+                .join(format!("{}-{:?}-{}", case.id, case.split, attempt.repeat)),
+        );
         fs::create_dir(&folder.0).map_err(|e| e.to_string())?;
+        let _desktop = Desktop::now();
         // A folder of its own name, so the last task's window is never taken for this one.
         // `{folder}` in a request is the folder its files are in.
         let work = folder
@@ -765,7 +810,14 @@ impl Suite {
             .iter()
             .filter(|step| matches!(step[0].as_str(), "type" | "document"))
             .filter_map(|step| step.last())
-            .filter(|text| text.len() > 3 && logged.contains(text.as_str()))
+            .filter(|text| {
+                // A file the model opened is logged by its path. That is not typed text.
+                let opened = [format!("open {text}"), format!("open \"{text}\"")];
+                let rest = opened
+                    .iter()
+                    .fold(logged.clone(), |log, path| log.replace(path, "open"));
+                text.len() > 3 && rest.contains(text.as_str())
+            })
             .cloned()
             .collect();
         Ok(())

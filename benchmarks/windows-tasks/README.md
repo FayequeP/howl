@@ -28,7 +28,8 @@ lesson they should mostly fail; that is what they are for.
 ## Run it
 
 Use an unlocked Windows desktop you can leave alone, in a profile with no Howl
-notes and the cloud model off. Close Notepad first.
+notes and the cloud model off. Close Notepad first. After each task it closes the
+windows that opened meanwhile, and ends their program if it was not open before.
 
 ```powershell
 $env:HOWL_EVAL_MODE = 'script'   # or rules, or local
