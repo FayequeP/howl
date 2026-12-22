@@ -5,7 +5,7 @@ use super::contract::{
 use crate::actions::{NativeExecutor, gesture::left_its_place};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf, Prefix},
@@ -634,6 +634,106 @@ fn pid_binding_ignores_visible_topmost_tooltips() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn a_closed_combo_lists_its_current_items_only_when_hidden_ones_count() {
+    use windows::{
+        Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                CB_ADDSTRING, CB_DELETESTRING, CBS_DROPDOWNLIST, CreateWindowExW, DispatchMessageW,
+                GetMessageW, HWND_BOTTOM, MSG, PostThreadMessageW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WS_CHILD,
+                WS_OVERLAPPED, WS_VISIBLE,
+            },
+        },
+        core::{HSTRING, w},
+    };
+
+    let send = |combo: isize, message, index: usize, text: &str| {
+        let text = HSTRING::from(text);
+        unsafe {
+            SendMessageW(
+                HWND(combo as _),
+                message,
+                Some(WPARAM(index)),
+                Some(LPARAM(text.as_ptr() as isize)),
+            )
+        };
+    };
+    let (ready, windows) = mpsc::channel();
+    let ui = thread::spawn(move || unsafe {
+        let create = |class, style, height, parent| {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("Howl combo fixture"),
+                style,
+                20,
+                20,
+                240,
+                height,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let window = create(w!("STATIC"), WS_OVERLAPPED, 200, None);
+        let combo = create(
+            w!("COMBOBOX"),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            160,
+            Some(window),
+        );
+        // At the bottom, so a test that looks for this process's front window is not
+        // given this one.
+        SetWindowPos(
+            window,
+            Some(HWND_BOTTOM),
+            20,
+            20,
+            280,
+            200,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        .unwrap();
+        ready.send((window.0 as isize, combo.0 as isize)).unwrap();
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            DispatchMessageW(&message);
+        }
+    });
+    let (window, combo) = windows.recv().unwrap();
+    for name in ["Small", "Medium", "Large"] {
+        send(combo, CB_ADDSTRING, 0, name);
+    }
+
+    let (reader, _events, _executor) = NativeUi::for_window(HWND(window as _)).unwrap();
+    let session = &reader.shared;
+    let opener = unsafe { session.automation.ElementFromHandle(HWND(combo as _)) }.unwrap();
+    let names = |hidden| -> Vec<String> {
+        session
+            .menu_items(Some(&opener), hidden)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()
+    };
+    let before = names(true);
+    let shown = names(false);
+    send(combo, CB_DELETESTRING, 0, "");
+    send(combo, CB_ADDSTRING, 0, "Huge");
+    let after = names(true);
+    let thread = window_owner(HWND(window as _)).unwrap().0;
+    unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+    ui.join().unwrap();
+
+    assert_eq!(before, ["Small", "Medium", "Large"]);
+    assert_eq!(shown, [""; 0]);
+    assert_eq!(after, ["Medium", "Large", "Huge"]);
+}
+
 const AUTOMATION_EVENTS: [UIA_EVENT_ID; 4] = [
     UIA_Invoke_InvokedEventId,
     UIA_SelectionItem_ElementSelectedEventId,
@@ -648,9 +748,11 @@ const PROPERTIES: [UIA_PROPERTY_ID; 5] = [
     UIA_ScrollHorizontalScrollPercentPropertyId,
 ];
 
-/// The file-name box of a common file dialog: the edit with control id 1001.
+/// The file-name box of a common file dialog: the edit with control id 1001. For an
+/// element of a snapshot: an edit's control type never changes, so the one read with
+/// the snapshot rules out the rest of the dialog without asking its process again.
 pub(crate) fn is_filename_edit(element: &IUIAutomationElement) -> bool {
-    unsafe { element.CurrentControlType() }.ok() == Some(UIA_EditControlTypeId)
+    unsafe { element.CachedControlType() }.ok() == Some(UIA_EditControlTypeId)
         && unsafe { element.CurrentAutomationId() }.is_ok_and(|id| id == "1001")
         && unsafe { element.CurrentName() }
             .is_ok_and(|name| crate::commands::same_name(&name.to_string(), "File name"))
@@ -1103,7 +1205,21 @@ impl Session {
         opener: Option<&IUIAutomationElement>,
         hidden: bool,
     ) -> Vec<(IUIAutomationElement, String)> {
-        let mut found: Vec<IUIAutomationElement> = Vec::new();
+        let Ok(cache) = (unsafe { self.automation.CreateCacheRequest() }) else {
+            return Vec::new();
+        };
+        if [
+            UIA_RuntimeIdPropertyId,
+            UIA_NamePropertyId,
+            UIA_IsOffscreenPropertyId,
+        ]
+        .into_iter()
+        .any(|property| unsafe { cache.AddProperty(property) }.is_err())
+        {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        let mut seen = HashSet::new();
         let mut add = |list: Result<IUIAutomationElementArray>, hidden: bool| {
             let Ok(list) = list else {
                 return;
@@ -1113,17 +1229,23 @@ impl Session {
                 let Ok(item) = (unsafe { list.GetElement(i) }) else {
                     continue;
                 };
-                let shown = !unsafe { item.CurrentIsOffscreen() }
+                let shown = !unsafe { item.CachedIsOffscreen() }
                     .map(|offscreen| offscreen.as_bool())
                     .unwrap_or(true);
-                if (hidden || shown)
-                    && !found.iter().any(|known| {
-                        unsafe { self.automation.CompareElements(known, &item) }
-                            .is_ok_and(|same| same.as_bool())
-                    })
-                {
-                    found.push(item);
+                if !(hidden || shown) || cached_runtime_id(&item).is_ok_and(|id| !seen.insert(id)) {
+                    continue;
                 }
+                let Ok(name) = (unsafe { item.CachedName() }) else {
+                    continue;
+                };
+                let name = name
+                    .to_string()
+                    .split('\t')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                found.push((item, name));
             }
         };
         let control = |id: UIA_CONTROLTYPE_ID| unsafe {
@@ -1141,7 +1263,7 @@ impl Session {
             && let Ok(items) = unsafe { self.automation.CreateOrCondition(&menu_item, &list_item) }
         {
             add(
-                unsafe { opener.FindAll(TreeScope_Descendants, &items) },
+                unsafe { opener.FindAllBuildCache(TreeScope_Descendants, &items, &cache) },
                 hidden,
             );
         }
@@ -1150,7 +1272,7 @@ impl Session {
             for i in 0..count {
                 if let Ok(popup) = unsafe { menus.GetElement(i) } {
                     add(
-                        unsafe { popup.FindAll(TreeScope_Children, &menu_item) },
+                        unsafe { popup.FindAllBuildCache(TreeScope_Children, &menu_item, &cache) },
                         false,
                     );
                 }
@@ -1169,25 +1291,13 @@ impl Session {
             for i in 0..count {
                 if let Ok(popup) = unsafe { menus.GetElement(i) } {
                     add(
-                        unsafe { popup.FindAll(TreeScope_Children, &menu_item) },
+                        unsafe { popup.FindAllBuildCache(TreeScope_Children, &menu_item, &cache) },
                         false,
                     );
                 }
             }
         }
         found
-            .into_iter()
-            .filter_map(|item| {
-                let name = unsafe { item.CurrentName() }.ok()?.to_string();
-                let name = name
-                    .split('\t')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                Some((item, name))
-            })
-            .collect()
     }
 
     /// Make an open menu's items the current snapshot, so actions can name them.
