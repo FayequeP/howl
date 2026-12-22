@@ -9,6 +9,8 @@ import tempfile
 import time
 import unittest
 
+from report import summarize
+
 HERE = Path(__file__).resolve().parent
 TOOL = HERE / "windows_profile.py"
 MIB = 1024 ** 2
@@ -127,6 +129,42 @@ class KnownWorkloads(unittest.TestCase):
         model = [s["roles"]["model"] for s in session["samples"] if "model" in s["roles"]]
         self.assertGreater(max(m["working_set"] for m in model), 150 * MIB)
         self.assertGreater(model[-1]["cpu_ms"], 900)
+
+    def test_a_model_server_that_stops_and_starts_again_is_one_family_and_not_a_second_cold_run(self):
+        server, env = self.named_python("llama-server.exe")
+        howl, _ = self.named_python("howl-tray.exe")
+        model = spawn(HOLD.format(mib=150, seconds=0.5) + BURN.format(seconds=1), exe=server)
+        self.ran = self.profile(command=[howl, "-c", f"{model}import time\ntime.sleep(1.5)\n{model}"], env=env)
+        self.assertEqual(self.ran.returncode, 0, self.ran.stderr)
+        session = json.loads(self.out.read_text())
+        model = [(s["at_ms"], s["roles"]["model"]) for s in session["samples"] if "model" in s["roles"]]
+        used = [role["cpu_ms"] for _, role in model]
+        self.assertEqual(used, sorted(used), "CPU of the first server is kept when it exits")
+        stopped = next(at for at, role in model if not role["processes"])
+        restarted = next(at for at, role in model if at > stopped and role["processes"])
+        self.assertGreater(restarted - stopped, 1000)
+
+        def trial(state, start, end):
+            started = session["started_unix_ms"]
+            return {
+                "label": "test", "case": "T01", "state": state, "verified": True,
+                "started_unix_ms": started + start, "ended_unix_ms": started + end,
+            }
+        first = trial("cold", 0, stopped)
+        gap = trial("idle", stopped, stopped + 1000)
+        second = stopped + 1000, session["samples"][-1]["at_ms"]
+        summary = summarize([session], [first, gap, trial("after_idle", *second)])
+        self.assertEqual(summary["problems"], [])
+        for state in ("cold", "after_idle"):
+            measured = summary["groups"]["test", state]
+            self.assertGreater(measured["cpu_ms_per_verified"], 900, state)
+            self.assertLess(measured["cpu_ms_per_verified"], 1900, state)
+            self.assertGreater(measured["peak_working_set"], 150 * MIB, state)
+        self.assertLess(summary["idle"]["test", "T01"]["working_set"], 100 * MIB)
+        self.assertEqual(
+            summarize([session], [first, trial("cold", *second)])["problems"],
+            ["trial 2: marked cold, but the model already ran earlier in the session"],
+        )
 
     def test_a_program_named_howl_is_howl(self):
         howl, env = self.named_python("howl-tray.exe")
