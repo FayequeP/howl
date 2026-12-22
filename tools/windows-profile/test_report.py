@@ -25,7 +25,8 @@ def session(label="base", started=START, model_from=0, model_mib=1000, seconds=1
     return {
         "format": 1, "label": label, "session": f"{label}-{started}", "started_unix_ms": started,
         "interval_ms": 100, "machine": {"os_build": "10.0.26100", "logical_cpus": 8, "memory_mib": 16384},
-        "ended": "exit", "exit_code": 0, "samples": samples,
+        "ended": "exit", "exit_code": 0, "samples": samples, "profiler_cpu_ms": 200, "unreadable_processes": 0,
+        "job": {"cpu_ms": 11_500, "peak_commit": 2000 * MIB, "processes": 3, "unattributed_cpu_ms": 500},
     } | changes
 
 
@@ -109,6 +110,20 @@ class Trials(unittest.TestCase):
         got = summary["idle"]["base", "after-task"]
         self.assertEqual(got["working_set"], 1050 * MIB)
         self.assertAlmostEqual(got["cpu_percent_of_one_core"], 110)
+
+
+class Sessions(unittest.TestCase):
+    def test_a_session_is_reported_without_any_trials(self):
+        text = render(summarize([session()], []))
+        self.assertIn("| base | exit | 0 | 10.0 | 3 | 11.50 | 0.00 | 0.50 | 2,000 | 0.20 |", text)
+
+    def test_a_process_that_could_not_be_read_is_a_problem(self):
+        summary = summarize([session(unreadable_processes=2)], [])
+        self.assertIn("session 1: 2 processes", summary["problems"][0])
+
+    def test_a_session_that_timed_out_is_a_problem(self):
+        summary = summarize([session(ended="timeout", exit_code=None)], [])
+        self.assertIn("session 1: ended by timeout", summary["problems"][0])
 
 
 class Percentiles(unittest.TestCase):

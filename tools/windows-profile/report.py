@@ -102,6 +102,11 @@ def summarize(sessions, trials, baseline=None):
     for number, row in enumerate(trials, 1):
         check_trial(number, row)
     problems, groups, idle = [], defaultdict(list), defaultdict(list)
+    for number, session in enumerate(sessions, 1):
+        if session["ended"] in ("timeout", "interrupted"):
+            problems.append(f"session {number}: ended by {session['ended']}")
+        if session["unreadable_processes"]:
+            problems.append(f"session {number}: {session['unreadable_processes']} processes could not be read")
     for number, trial in enumerate(trials, 1):
         measured = measure(trial, sessions)
         if measured is None:
@@ -114,6 +119,7 @@ def summarize(sessions, trials, baseline=None):
         else:
             groups[trial["label"], trial["state"]].append((trial, measured))
     return {
+        "sessions": sessions,
         "groups": {key: summarize_group(rows) for key, rows in sorted(groups.items())},
         "idle": {key: summarize_idle(rows) for key, rows in sorted(idle.items())},
         "matched": match(sessions, groups, baseline, problems) if baseline else {},
@@ -225,17 +231,33 @@ def table(head, rows):
     return "\n".join("| " + " | ".join(map(str, line)) + " |" for line in lines) + "\n"
 
 
+def seconds(milliseconds):
+    return number(None if milliseconds is None else milliseconds / 1000, 2)
+
+
+def session_row(session):
+    job, last = session["job"], session["samples"][-1]
+    return [
+        session["label"], session["ended"], "–" if session["exit_code"] is None else session["exit_code"],
+        number(last["at_ms"] / 1000, 1), job["processes"], seconds(job["cpu_ms"]),
+        seconds(last["roles"].get("other", {}).get("cpu_ms", 0)), seconds(job["unattributed_cpu_ms"]),
+        mib(job["peak_commit"]), seconds(session["profiler_cpu_ms"]),
+    ]
+
+
 def render(summary):
-    parts = []
+    parts = ["## Sessions\n", table([
+        "Label", "Ended", "Exit code", "Seconds", "Processes", "CPU s, all", "CPU s, other apps",
+        "CPU s, not attributed", "Peak commit MiB, all", "Profiler CPU s",
+    ], map(session_row, summary["sessions"]))]
     if summary["groups"]:
         rows = []
         for (label, state), g in summary["groups"].items():
             times = g["elapsed_ms"] or dict.fromkeys(("p50", "p95", "max"))
-            cpu = g["cpu_ms_per_verified"]
             rows.append([
                 label, state, f"{g['verified']}/{g['attempts']}", g["ungraded"], g["unmeasured"],
                 *(number(times[key]) for key in ("p50", "p95", "max")),
-                number(None if cpu is None else cpu / 1000, 2),
+                seconds(g["cpu_ms_per_verified"]),
                 *(mib(g[f"peak_{field}"]) for field in MEMORY), g["fewest_samples"],
             ])
         parts.append("## Tasks\n\nTimes are for verified runs only. CPU is what every attempt used, per verified run.\n")
