@@ -13,8 +13,9 @@ use super::{
 };
 use crate::{commands, vision::Area};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
+    hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
 
@@ -29,7 +30,8 @@ pub struct Limits {
     /// Actions tried per instruction.
     pub max_actions: usize,
     pub max_time: Duration,
-    /// Tries of the same action on an unchanged screen.
+    /// Tries of the same action on an unchanged screen, numbers that move by themselves
+    /// aside.
     pub max_repeats: u32,
 }
 
@@ -121,6 +123,147 @@ struct Hands<'h> {
     clock: &'h dyn Clock,
 }
 
+/// What a snapshot showed, as hashes only, to compare it with a later one.
+#[derive(Clone)]
+struct Screen {
+    /// The window's title and the focus.
+    frame: u64,
+    rows: Vec<Row>,
+}
+
+#[derive(Clone)]
+struct Row {
+    id: ControlId,
+    /// The row with every number in its name and value taken as the same.
+    wording: u64,
+    /// Those numbers in order, `None` for zero.
+    numbers: Vec<Option<u64>>,
+}
+
+/// One number on screen: its row's control and wording, and its place in the row.
+type Number = (ControlId, u64, usize);
+
+impl Screen {
+    fn of(snapshot: &Snapshot) -> Self {
+        let rows = snapshot.controls.iter().map(|row| {
+            let mut numbers = Vec::new();
+            let name = take_numbers(&row.name, &mut numbers);
+            let value = take_numbers(&row.value, &mut numbers);
+            Row {
+                id: row.id,
+                wording: hash(&(&row.role, row.enabled, name, value)),
+                numbers,
+            }
+        });
+        Self {
+            frame: hash(&(&snapshot.window, snapshot.focus)),
+            rows: rows.collect(),
+        }
+    }
+
+    /// Whether `now` is the same screen, leaving out the numbers that are `moving`. One
+    /// that reached zero is never left out: a countdown has run out.
+    fn matches(&self, now: &Self, moving: impl Fn(&Number) -> bool) -> bool {
+        self.frame == now.frame
+            && self.rows.len() == now.rows.len()
+            && self.rows.iter().zip(&now.rows).all(|(then, now)| {
+                then.id == now.id
+                    && then.wording == now.wording
+                    && then.numbers.iter().zip(&now.numbers).enumerate().all(
+                        |(place, (then, number))| {
+                            then == number
+                                || number.is_some() && moving(&(now.id, now.wording, place))
+                        },
+                    )
+            })
+    }
+
+    /// The numbers that differ from `earlier` in a row worded the same.
+    fn changed(&self, earlier: &Self) -> HashSet<Number> {
+        let rows = earlier.rows.iter().zip(&self.rows);
+        rows.filter(|(then, now)| then.id == now.id && then.wording == now.wording)
+            .flat_map(|(then, now)| {
+                let numbers = then.numbers.iter().zip(&now.numbers).enumerate();
+                numbers
+                    .filter(|(_, (then, now))| then != now)
+                    .map(|(place, _)| (now.id, now.wording, place))
+            })
+            .collect()
+    }
+}
+
+fn hash(value: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// `text` with each number in it replaced by 0 and added to `numbers`.
+fn take_numbers(text: &str, numbers: &mut Vec<Option<u64>>) -> String {
+    let mut wording = String::new();
+    for part in text.split_inclusive(|c: char| !c.is_ascii_digit()) {
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = &part[..part.len() - rest.len()];
+        if !digits.is_empty() {
+            numbers.push((!digits.bytes().all(|digit| digit == b'0')).then(|| hash(&digits)));
+            wording.push('0');
+        }
+        wording.push_str(rest);
+    }
+    wording
+}
+
+/// The attempts no change was seen for, to tell a retry on the same screen from one on
+/// a new screen. A number that moves by itself, such as a clock's, makes no new screen.
+#[derive(Default)]
+struct Attempts {
+    tried: Vec<(String, Screen)>,
+    /// The numbers that moved by themselves before each action was first played: one
+    /// that starts to move only after the action may be its late effect.
+    first: HashMap<String, HashSet<Number>>,
+    /// The numbers that moved by themselves before this reply's first action.
+    moving: HashSet<Number>,
+    /// The latest read of the screen.
+    latest: Option<Screen>,
+    /// The screen the reply being read was asked for and the read before it, until this
+    /// reply's first action.
+    shown: Option<(Option<Screen>, Screen)>,
+}
+
+impl Attempts {
+    /// The screen was read for a prompt.
+    fn show(&mut self, screen: Screen) {
+        self.shown = Some((self.latest.replace(screen.clone()), screen));
+    }
+
+    /// The screen was read right before an action. A number moves by itself when it
+    /// changed while the model wrote the reply, with nothing played, and also before
+    /// that: a late effect of an action usually changes it once.
+    fn look(&mut self, now: &Screen) {
+        if let Some((earlier, shown)) = self.shown.take() {
+            self.moving = now.changed(&shown);
+            if let Some(earlier) = earlier {
+                let before = shown.changed(&earlier);
+                self.moving.retain(|number| before.contains(number));
+            }
+        }
+        self.latest = Some(now.clone());
+    }
+
+    /// How many attempts at this action were made on the screen `now` shows.
+    fn count(&mut self, signature: &str, now: &Screen) -> usize {
+        let first = self
+            .first
+            .entry(signature.to_owned())
+            .or_insert_with(|| self.moving.clone());
+        let moving = |number: &Number| first.contains(number) && self.moving.contains(number);
+        self.tried
+            .iter()
+            .filter(|(tried, screen)| tried == signature && screen.matches(now, moving))
+            .count()
+    }
+}
+
 /// One task: its instructions, its plan and its budget. `run` drives it until
 /// it is done or needs the user; after `instruct` it can run again and keeps
 /// the steps already done.
@@ -144,8 +287,7 @@ pub struct Task {
     new_steps: usize,
     invalid_in_row: u32,
     feedback: Option<String>,
-    /// Attempts that changed nothing, by action and screen.
-    attempts: HashMap<(String, u64), u32>,
+    attempts: Attempts,
     started: Option<Duration>,
     /// Set by a new instruction: nothing plays until the next reply has ended,
     /// so the model can replace or cancel queued steps first.
@@ -198,7 +340,7 @@ impl Task {
             new_steps: 0,
             invalid_in_row: 0,
             feedback: None,
-            attempts: HashMap::new(),
+            attempts: Attempts::default(),
             started: None,
             hold: false,
             writing: false,
@@ -275,7 +417,7 @@ impl Task {
         self.actions = 0;
         self.new_steps = 0;
         self.invalid_in_row = 0;
-        self.attempts.clear();
+        self.attempts = Attempts::default();
         self.started = None;
     }
 
@@ -323,6 +465,7 @@ impl Task {
             }
             self.cancel_guesses();
             let table = hands.observer.snapshot();
+            self.attempts.show(Screen::of(&table));
             let windows = hands.observer.windows();
             let notes = self
                 .context
@@ -723,6 +866,8 @@ impl Task {
             .clone();
         self.queue.seal_before(action.step);
         let mut before = hands.observer.snapshot();
+        let screen = Screen::of(&before);
+        self.attempts.look(&screen);
         if let Some((previous, seen)) = &self.reply_seen
             && self.guesses.get(&act) != Some(previous)
             && moved_on(seen, &before)
@@ -775,8 +920,8 @@ impl Task {
             return Ok(());
         }
 
-        let attempt = (action.op.signature(), before.fingerprint());
-        if self.attempts.get(&attempt).copied().unwrap_or_default() >= self.limits.max_repeats {
+        let signature = action.op.signature();
+        if self.attempts.count(&signature, &screen) >= self.limits.max_repeats as usize {
             return Err(Interrupt::Stop(Outcome::Stuck(Stuck::Repeated {
                 act,
                 description: safety::describe(&action, &before),
@@ -843,7 +988,7 @@ impl Task {
             },
         };
         if !matches!(state, ActState::Verified(_)) {
-            *self.attempts.entry(attempt).or_default() += 1;
+            self.attempts.tried.push((signature, screen));
         }
         self.queue.record(act, state);
         Ok(())
@@ -966,5 +1111,393 @@ fn same_window((id, title): &(Option<u64>, String), now: &Snapshot) -> bool {
     match (id, now.window_id) {
         (Some(id), Some(now_id)) => *id == now_id,
         _ => *title == now.window,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::{
+        boundary::Control,
+        fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, trace},
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    const BUTTON: ControlId = 21;
+    const OPEN: ControlId = 22;
+    /// A label with this id is the window's title.
+    const TITLE: ControlId = 0;
+
+    /// How often the screen was read, and the count at each click. Every turn reads it
+    /// twice, for the prompt and before its click, so the clicks come at reads 2, 4, 6...
+    #[derive(Default)]
+    struct Seen {
+        reads: u32,
+        clicks: Vec<u32>,
+    }
+
+    impl Seen {
+        fn clicks(&self) -> u32 {
+            self.clicks.len() as u32
+        }
+    }
+
+    type Labels = fn(&Seen) -> Vec<(ControlId, String)>;
+
+    /// A window with one button and some labels. A click is confirmed only when it
+    /// `works`.
+    #[derive(Clone)]
+    struct Labelled {
+        screen: FakeScreen,
+        seen: Rc<RefCell<Seen>>,
+        labels: Labels,
+        works: fn(&Seen) -> bool,
+    }
+
+    impl Executor for Labelled {
+        fn execute(&mut self, action: &Action, table: &Snapshot) -> Execution {
+            if matches!(action.op, Op::Click { .. }) {
+                let mut seen = self.seen.borrow_mut();
+                let reads = seen.reads;
+                seen.clicks.push(reads);
+            }
+            self.screen.execute(action, table)
+        }
+    }
+
+    impl Observer for Labelled {
+        fn snapshot(&mut self) -> Snapshot {
+            self.seen.borrow_mut().reads += 1;
+            let mut table = self.screen.snapshot();
+            let mut labels = (self.labels)(&self.seen.borrow());
+            if let Some(title) = labels.iter().position(|(id, _)| *id == TITLE) {
+                table.window = labels.remove(title).1;
+            }
+            table
+                .controls
+                .extend(labels.into_iter().map(|(id, name)| Control {
+                    id,
+                    role: "other".into(),
+                    name,
+                    value: String::new(),
+                    enabled: true,
+                }));
+            table
+        }
+
+        fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+            if matches!(action.op, Op::Click { .. }) && (self.works)(&self.seen.borrow()) {
+                return Evidence::Changed("it worked".into());
+            }
+            self.screen.evidence(action, before)
+        }
+    }
+
+    struct Ran {
+        outcome: Outcome,
+        /// Whether each click was confirmed.
+        clicks: Vec<bool>,
+        replies: usize,
+        questions: usize,
+    }
+
+    /// Click `button` once per reply for `tries` replies, waiting before the click in
+    /// the turns `waits` names, then say done. `said` are the user's words at the given
+    /// polls. A turn 0 in `waits` is a turn of its own that opens something first.
+    fn retry(
+        button: &str,
+        labels: Labels,
+        works: fn(&Seen) -> bool,
+        tries: u32,
+        waits: &[u32],
+        said: &[(usize, &str)],
+    ) -> Ran {
+        let trace = trace();
+        let mut model = ScriptedModel::new(&trace);
+        let mut act = 0;
+        if waits.contains(&0) {
+            act += 1;
+            let open = format!(r#"{{"act":1,"step":1,"do":"double","control":{OPEN}}}"#);
+            model = model.lines(&[r#"{"step":1,"goal":"It is open"}"#, &open]);
+        }
+        let step = act + 1;
+        for turn in 1..=tries {
+            let mut lines = vec![format!(r#"{{"step":{step},"goal":"It worked"}}"#)];
+            if waits.contains(&turn) {
+                act += 1;
+                lines.push(format!(
+                    r#"{{"act":{act},"step":{step},"do":"wait","ms":500}}"#
+                ));
+            }
+            act += 1;
+            lines.push(format!(
+                r#"{{"act":{act},"step":{step},"do":"click","control":{BUTTON}}}"#
+            ));
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            model = model.lines(&lines);
+        }
+        model = model.lines(&[r#"{"done":"It worked."}"#]);
+        let buttons = [(BUTTON, "button", button), (OPEN, "button", "Open")];
+        let screen = Labelled {
+            screen: FakeScreen::new(&trace, "Form", &buttons).ignore(BUTTON),
+            seen: Rc::default(),
+            labels,
+            works,
+        };
+        let mut approver = ScriptedApprover::new(&trace, &[]);
+        let mut task = Task::new("Do it", Limits::default());
+        let outcome = task.run(&mut Boundaries {
+            model: &mut model,
+            executor: &mut screen.clone(),
+            observer: &mut screen.clone(),
+            approver: &mut approver,
+            inbox: &mut ScriptedInbox::new(&trace, said),
+            clock: &FakeClock::default(),
+        });
+        let clicks: Vec<bool> = task
+            .queue()
+            .acts()
+            .iter()
+            .filter(|act| {
+                matches!(act.action.op, Op::Click { .. }) && act.state != ActState::Queued
+            })
+            .map(|act| matches!(act.state, ActState::Verified(_)))
+            .collect();
+        assert_eq!(clicks.len(), screen.seen.borrow().clicks.len());
+        Ran {
+            outcome,
+            clicks,
+            replies: model.prompts.len(),
+            questions: approver.requests.len(),
+        }
+    }
+
+    /// Whether every one of `tries` clicks ran, only the last was confirmed, and the
+    /// task ended done.
+    fn finishes(labels: Labels, works: fn(&Seen) -> bool, tries: u32, waits: &[u32]) -> bool {
+        let ran = retry("Next", labels, works, tries, waits, &[]);
+        let mut expected = vec![false; tries as usize];
+        expected[tries as usize - 1] = true;
+        ran.outcome == Outcome::Done("It worked.".into()) && ran.clicks == expected
+    }
+
+    fn clock(seen: &Seen) -> String {
+        format!("12:{:02}:{:02}", seen.reads / 60, seen.reads % 60)
+    }
+
+    fn repeated(ran: &Ran) -> bool {
+        matches!(ran.outcome, Outcome::Stuck(Stuck::Repeated { .. }))
+    }
+
+    #[test]
+    fn a_ticking_label_does_not_make_an_ineffective_retry_look_new() {
+        let waits: [&[u32]; 2] = [&[], &[2, 3, 4, 5, 6]];
+        for waits in waits {
+            let ran = retry(
+                "Refresh",
+                |seen| vec![(90, clock(seen))],
+                |_| false,
+                6,
+                waits,
+                &[],
+            );
+            assert!(repeated(&ran), "waits {waits:?}: {:?}", ran.outcome);
+            assert_eq!(ran.clicks, [false, false], "waits {waits:?}");
+            assert_eq!(ran.replies, 3, "waits {waits:?}");
+        }
+    }
+
+    #[test]
+    fn a_retry_goes_on_while_the_screen_beside_a_clock_changes() {
+        let page: Labels = |seen| {
+            vec![
+                (90, clock(seen)),
+                (91, format!("Page {}", seen.clicks() + 1)),
+            ]
+        };
+        let status: Labels = |seen| {
+            let status = ["Offline", "Connecting", "Busy", "Ready", "Online"];
+            vec![
+                (90, clock(seen)),
+                (91, status[seen.clicks() as usize % 5].into()),
+            ]
+        };
+        let title: Labels = |seen| {
+            vec![
+                (90, clock(seen)),
+                (TITLE, format!("Page {}", seen.clicks() + 1)),
+            ]
+        };
+        for (case, labels) in [("page", page), ("status", status), ("title", title)] {
+            assert!(
+                finishes(labels, |seen| seen.clicks() == 5, 5, &[]),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_number_in_the_same_label_as_a_clock_counts_as_progress() {
+        let works: fn(&Seen) -> bool = |seen| seen.clicks() == 4;
+        assert!(finishes(
+            |seen| vec![(90, format!("Page {} | {}", seen.clicks() + 1, clock(seen)))],
+            works,
+            4,
+            &[],
+        ));
+        // The same label with a page that never turns.
+        let ran = retry(
+            "Next",
+            |seen| vec![(90, format!("Page 1 | {}", clock(seen)))],
+            works,
+            4,
+            &[],
+            &[],
+        );
+        assert!(repeated(&ran));
+        assert_eq!(ran.clicks, [false, false]);
+    }
+
+    /// How many clicks have taken effect, the first `first` reads after it, each later
+    /// one two reads after it.
+    fn landed(seen: &Seen, first: u32) -> usize {
+        seen.clicks
+            .iter()
+            .enumerate()
+            .filter(|(index, at)| seen.reads >= **at + if *index == 0 { first } else { 2 })
+            .count()
+    }
+
+    #[test]
+    fn late_numbers_a_click_caused_count_as_progress_however_they_arrive() {
+        let even: Labels = |seen| vec![(91, format!("Page {}", landed(seen, 2) + 1))];
+        let uneven: Labels = |seen| vec![(91, format!("Page {}", landed(seen, 3) + 1))];
+        let in_two: Labels = |seen| {
+            let rows: u32 = seen.clicks.iter().map(|at| (seen.reads - at).min(2)).sum();
+            vec![(91, format!("Rows {rows}"))]
+        };
+        for (case, labels) in [("even", even), ("uneven", uneven), ("in two", in_two)] {
+            for tries in [3, 6] {
+                let works: fn(&Seen) -> bool = if tries == 3 {
+                    |seen| seen.clicks() == 3
+                } else {
+                    |seen| seen.clicks() == 6
+                };
+                assert!(finishes(labels, works, tries, &[]), "{case}, {tries} tries");
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_number_from_the_action_before_is_no_clock() {
+        // Opening takes reads 1 and 2 and shows its page at read 4, right before the
+        // first click; each click then shows its own two reads later.
+        let labels: Labels = |seen| {
+            let opened = usize::from(seen.reads >= 4);
+            vec![(91, format!("Page {}", opened + landed(seen, 2) + 1))]
+        };
+        assert!(finishes(labels, |seen| seen.clicks() == 5, 5, &[0]));
+    }
+
+    #[test]
+    fn a_count_that_came_to_rest_shows_what_each_click_adds() {
+        // Four items load by themselves; from the third turn only a click adds one.
+        let labels: Labels = |seen| {
+            let added = seen.clicks().saturating_sub(2);
+            vec![(91, format!("Items: {}", seen.reads.min(4) + added))]
+        };
+        let works: fn(&Seen) -> bool = |seen| seen.clicks() == 5;
+        assert!(finishes(labels, works, 5, &[]));
+        // The same load that never comes to rest.
+        let ran = retry(
+            "Next",
+            |seen| vec![(91, format!("Items: {}", seen.reads))],
+            works,
+            5,
+            &[],
+            &[],
+        );
+        assert!(repeated(&ran));
+        assert_eq!(ran.clicks, [false, false]);
+    }
+
+    #[test]
+    fn a_countdown_that_ran_out_allows_the_retry_it_was_for() {
+        fn left(seen: &Seen, from: u32) -> u32 {
+            from.saturating_sub(seen.reads)
+        }
+        let works: fn(&Seen) -> bool = |seen| seen.clicks() == 3;
+        // The third click comes at read 6, or at read 7 after a wait.
+        let at_rest: Labels = |seen| vec![(91, format!("Retry in {} s", left(seen, 5)))];
+        let just_now: Labels = |seen| vec![(91, format!("Retry in {} s", left(seen, 6)))];
+        let waited: Labels = |seen| vec![(91, format!("Retry in {} s", left(seen, 7)))];
+        let ready: Labels = |seen| {
+            let label = match left(seen, 5) {
+                0 => "Ready".into(),
+                left => format!("Retry in {left} s"),
+            };
+            vec![(91, label)]
+        };
+        assert!(finishes(ready, works, 3, &[]), "ready");
+        assert!(finishes(at_rest, works, 3, &[]), "at rest");
+        assert!(finishes(just_now, works, 3, &[]), "just now");
+        assert!(finishes(waited, works, 3, &[3]), "after a wait");
+        // Out of time, but still nothing happens: two tries at zero, then stop.
+        let ran = retry("Next", at_rest, |_| false, 7, &[], &[]);
+        assert!(repeated(&ran));
+        assert_eq!(ran.clicks, [false; 4]);
+    }
+
+    #[test]
+    fn a_label_that_was_a_clock_counts_as_progress_once_it_shows_something_else() {
+        let works: fn(&Seen) -> bool = |seen| seen.clicks() == 5;
+        fn page(seen: &Seen) -> String {
+            format!("Page {}", seen.clicks() - 1)
+        }
+        let same_label: Labels = |seen| match seen.clicks() {
+            ..2 => vec![(90, clock(seen))],
+            _ => vec![(90, page(seen))],
+        };
+        let new_label: Labels = |seen| match seen.clicks() {
+            ..2 => vec![(90, clock(seen))],
+            _ => vec![(91, page(seen))],
+        };
+        // Each page turn shows only in two late steps, as a clock would tick.
+        let late_steps: Labels = |seen| match seen.clicks() {
+            ..2 => vec![(90, clock(seen))],
+            _ => vec![(90, format!("Rows {}", seen.reads))],
+        };
+        assert!(finishes(new_label, works, 5, &[]), "new label");
+        assert!(finishes(same_label, works, 5, &[]), "same label");
+        assert!(finishes(late_steps, works, 5, &[]), "late steps");
+    }
+
+    #[test]
+    fn a_correction_lets_an_ineffective_action_run_again_beside_a_ticking_label() {
+        // Polls 1 to 4 are the first two turns; the fifth starts the third turn.
+        let ran = retry(
+            "Refresh",
+            |seen| vec![(90, clock(seen))],
+            |_| false,
+            6,
+            &[],
+            &[(5, "try again")],
+        );
+        assert!(repeated(&ran));
+        assert_eq!(ran.clicks, [false; 4]);
+    }
+
+    #[test]
+    fn an_unconfirmed_send_beside_a_ticking_label_asks_each_time_and_stops() {
+        let ran = retry(
+            "Send",
+            |seen| vec![(90, clock(seen))],
+            |_| false,
+            6,
+            &[],
+            &[],
+        );
+        assert!(repeated(&ran));
+        assert_eq!((ran.clicks.len(), ran.questions), (2, 2));
     }
 }
