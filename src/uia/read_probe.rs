@@ -8,7 +8,17 @@ use std::sync::atomic::AtomicUsize;
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::{HSTRING, w};
 
-pub static OLD: AtomicBool = AtomicBool::new(false);
+pub struct Flag;
+thread_local!(static FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+impl Flag {
+    pub fn store(&self, old: bool, _: Ordering) {
+        FLAG.set(old);
+    }
+    pub fn load(&self, _: Ordering) -> bool {
+        FLAG.get()
+    }
+}
+pub static OLD: Flag = Flag;
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn n<T>(value: &T) -> &T {

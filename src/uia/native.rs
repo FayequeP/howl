@@ -647,20 +647,6 @@ fn pid_binding_ignores_visible_topmost_tooltips() -> Result<()> {
 #[cfg(test)]
 #[test]
 fn an_open_combo_lists_only_its_own_current_items() {
-    use std::io::Write;
-    for old in [true, false] {
-        read_probe::OLD.store(old, Ordering::Relaxed);
-        let result =
-            std::panic::catch_unwind(combo_case).map_err(|e| e.downcast_ref::<String>().cloned());
-        let _ = writeln!(
-            std::io::stderr(),
-            "PROBE regression test, old={old}: {result:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-fn combo_case() {
     use windows::{
         Win32::{
             Foundation::{LPARAM, WPARAM},
@@ -764,6 +750,9 @@ fn combo_case() {
     assert_eq!(open, ["Small", "Medium", "Large"]);
     assert_eq!(changed, ["Medium", "Large", "Huge"]);
 }
+
+#[cfg(test)]
+mod menu_tests;
 
 const AUTOMATION_EVENTS: [UIA_EVENT_ID; 4] = [
     UIA_Invoke_InvokedEventId,
@@ -1231,8 +1220,8 @@ impl Session {
     /// names (accelerator text after a tab dropped): visible items of a menu inside the
     /// window (a Win32 menu bar's drop-down) or of a top-level popup menu. With an opener,
     /// its own menu or list items count too, including hidden ones when \`hidden\` is set.
-    /// A combo box's or list's own items are the whole answer once it has some, so the
-    /// rest of the window, which takes far longer to search, is then left out.
+    /// A combo box or list answers only for its own items, even when it has none: any other
+    /// menu open in the window or its process is not its.
     pub(crate) fn menu_items(
         &self,
         opener: Option<&IUIAutomationElement>,
@@ -1241,6 +1230,116 @@ impl Session {
         if read_probe::OLD.load(Ordering::Relaxed) {
             return self.menu_items_old(opener, hidden);
         }
+        let control = |id: UIA_CONTROLTYPE_ID| unsafe {
+            self.automation
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
+        };
+        let (Ok(menu_item), Ok(list_item), Ok(menu), Ok(cache)) = (
+            control(UIA_MenuItemControlTypeId),
+            control(UIA_ListItemControlTypeId),
+            control(UIA_MenuControlTypeId),
+            unsafe { self.automation.CreateCacheRequest() },
+        ) else {
+            return Vec::new();
+        };
+        if unsafe { cache.AddProperty(UIA_NamePropertyId) }.is_err()
+            || unsafe { cache.AddProperty(UIA_IsOffscreenPropertyId) }.is_err()
+            || unsafe { cache.AddProperty(UIA_ControlTypePropertyId) }.is_err()
+        {
+            return Vec::new();
+        }
+        let mut found: Vec<IUIAutomationElement> = Vec::new();
+        let mut add = |items: Vec<IUIAutomationElement>, hidden: bool| {
+            for item in items {
+                let shown = !unsafe { item.CachedIsOffscreen() }
+                    .map(|offscreen| offscreen.as_bool())
+                    .unwrap_or(true);
+                if (hidden || shown)
+                    && !found.iter().any(|known| {
+                        unsafe { self.automation.CompareElements(known, &item) }
+                            .is_ok_and(|same| same.as_bool())
+                    })
+                {
+                    found.push(item);
+                }
+            }
+        };
+        let kind =
+            opener.and_then(|opener| unsafe { read_probe::n(opener).CurrentControlType() }.ok());
+        let own_items = kind
+            .is_some_and(|kind| [UIA_ComboBoxControlTypeId, UIA_ListControlTypeId].contains(&kind));
+        if let Some(combo) = opener.filter(|_| kind == Some(UIA_ComboBoxControlTypeId)) {
+            add(self.combo_items(combo, &cache).unwrap_or_default(), hidden);
+        } else if let Some(opener) = opener
+            && let Ok(items) = unsafe { self.automation.CreateOrCondition(&menu_item, &list_item) }
+        {
+            add(
+                elements(unsafe {
+                    read_probe::n(&opener).FindAllBuildCache(TreeScope_Descendants, &items, &cache)
+                }),
+                hidden,
+            );
+        }
+        if !own_items {
+            for popup in
+                elements(unsafe { read_probe::n(&self.root).FindAll(TreeScope_Descendants, &menu) })
+            {
+                add(
+                    elements(unsafe {
+                        read_probe::n(&popup).FindAllBuildCache(
+                            TreeScope_Children,
+                            &menu_item,
+                            &cache,
+                        )
+                    }),
+                    false,
+                );
+            }
+        }
+        if !own_items
+            && let Some(pid) = self.process_id()
+            && let Ok(process) = unsafe {
+                self.automation
+                    .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(pid as i32))
+            }
+            && let Ok(popups) = unsafe { self.automation.CreateAndCondition(&process, &menu) }
+            && let Ok(desktop) = unsafe { self.automation.GetRootElement() }
+        {
+            for popup in
+                elements(unsafe { read_probe::n(&desktop).FindAll(TreeScope_Children, &popups) })
+            {
+                add(
+                    elements(unsafe {
+                        read_probe::n(&popup).FindAllBuildCache(
+                            TreeScope_Children,
+                            &menu_item,
+                            &cache,
+                        )
+                    }),
+                    false,
+                );
+            }
+        }
+        found
+            .into_iter()
+            .filter_map(|item| {
+                let name = unsafe { item.CachedName() }.ok()?.to_string();
+                let name = name
+                    .split('\t')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                Some((item, name))
+            })
+            .collect()
+    }
+
+    pub(crate) fn menu_items_old(
+        &self,
+        opener: Option<&IUIAutomationElement>,
+        hidden: bool,
+    ) -> Vec<(IUIAutomationElement, String)> {
         let control = |id: UIA_CONTROLTYPE_ID| unsafe {
             self.automation
                 .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
@@ -1369,101 +1468,61 @@ impl Session {
             .collect()
     }
 
-    pub(crate) fn menu_items_old(
+    /// The items of a combo box in tree order, from its list and any groups. Its other
+    /// children are left alone: an open Win32 combo box's lead back to its window and
+    /// that window's menus. None when a part cannot be read, since an item missing from
+    /// the answer could make another of the same name look like the only one.
+    fn combo_items(
         &self,
-        opener: Option<&IUIAutomationElement>,
-        hidden: bool,
-    ) -> Vec<(IUIAutomationElement, String)> {
-        let mut found: Vec<IUIAutomationElement> = Vec::new();
-        let mut add = |list: Result<IUIAutomationElementArray>, hidden: bool| {
-            let Ok(list) = list else {
-                return;
-            };
-            let count = unsafe { list.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
-            for i in 0..count {
-                let Ok(item) = (unsafe { list.GetElement(i) }) else {
-                    continue;
-                };
-                let shown = !unsafe { read_probe::n(&item).CurrentIsOffscreen() }
-                    .map(|offscreen| offscreen.as_bool())
-                    .unwrap_or(true);
-                if (hidden || shown)
-                    && !found.iter().any(|known| {
-                        unsafe { self.automation.CompareElements(known, &item) }
-                            .is_ok_and(|same| same.as_bool())
-                    })
-                {
-                    found.push(item);
-                }
-            }
-        };
-        let control = |id: UIA_CONTROLTYPE_ID| unsafe {
-            self.automation
-                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
-        };
-        let (Ok(menu_item), Ok(list_item), Ok(menu)) = (
-            control(UIA_MenuItemControlTypeId),
-            control(UIA_ListItemControlTypeId),
-            control(UIA_MenuControlTypeId),
-        ) else {
-            return Vec::new();
-        };
-        if let Some(opener) = opener
-            && let Ok(items) = unsafe { self.automation.CreateOrCondition(&menu_item, &list_item) }
-        {
-            add(
-                unsafe { read_probe::n(opener).FindAll(TreeScope_Descendants, &items) },
-                hidden,
-            );
-        }
-        if let Ok(menus) =
-            unsafe { read_probe::n(&self.root).FindAll(TreeScope_Descendants, &menu) }
-        {
-            let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
-            for i in 0..count {
-                if let Ok(popup) = unsafe { menus.GetElement(i) } {
-                    add(
-                        unsafe { read_probe::n(&popup).FindAll(TreeScope_Children, &menu_item) },
-                        false,
-                    );
-                }
-            }
-        }
-        if let Some(pid) = self.process_id()
-            && let Ok(process) = unsafe {
+        combo: &IUIAutomationElement,
+        cache: &IUIAutomationCacheRequest,
+    ) -> Option<Vec<IUIAutomationElement>> {
+        let kind = |id: UIA_CONTROLTYPE_ID| {
+            unsafe {
                 self.automation
-                    .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(pid as i32))
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
             }
-            && let Ok(popups) = unsafe { self.automation.CreateAndCondition(&process, &menu) }
-            && let Ok(desktop) = unsafe { self.automation.GetRootElement() }
-            && let Ok(menus) =
-                unsafe { read_probe::n(&desktop).FindAll(TreeScope_Children, &popups) }
-        {
-            let count = unsafe { menus.Length() }.unwrap_or(0).min(MAX_MENU_ITEMS);
-            for i in 0..count {
-                if let Ok(popup) = unsafe { menus.GetElement(i) } {
-                    add(
-                        unsafe { read_probe::n(&popup).FindAll(TreeScope_Children, &menu_item) },
-                        false,
-                    );
-                }
+            .ok()
+        };
+        let parts = unsafe {
+            let holders = self
+                .automation
+                .CreateOrCondition(
+                    &kind(UIA_ListControlTypeId)?,
+                    &kind(UIA_GroupControlTypeId)?,
+                )
+                .ok()?;
+            self.automation
+                .CreateOrCondition(&kind(UIA_ListItemControlTypeId)?, &holders)
+                .ok()?
+        };
+        let children = |holder: &IUIAutomationElement| {
+            let mut found = match unsafe {
+                read_probe::n(holder).FindAllBuildCache(TreeScope_Children, &parts, cache)
+            } {
+                // No match is a null array, which reads as an error that succeeded.
+                Err(error) if error.code().is_err() => return None,
+                found => elements(found),
+            };
+            found.reverse();
+            Some(found)
+        };
+        let mut items = Vec::new();
+        let mut holders = 0;
+        let mut pending = children(combo)?;
+        while let Some(part) = pending.pop() {
+            if unsafe { part.CachedControlType() }.ok()? == UIA_ListItemControlTypeId {
+                items.push(part);
+                continue;
             }
+            holders += 1;
+            if holders > MAX_MENU_ITEMS {
+                return None;
+            }
+            pending.extend(children(&part)?);
         }
-        found
-            .into_iter()
-            .filter_map(|item| {
-                let name = unsafe { read_probe::n(&item).CurrentName() }
-                    .ok()?
-                    .to_string();
-                let name = name
-                    .split('\t')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                Some((item, name))
-            })
-            .collect()
+        items.truncate(MAX_MENU_ITEMS as usize);
+        Some(items)
     }
 
     /// Make an open menu's items the current snapshot, so actions can name them.
