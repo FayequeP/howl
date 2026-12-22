@@ -32,19 +32,24 @@ sign-ins.** The script refuses to start them anywhere except Windows Sandbox or
 a GitHub-hosted runner, and there is no switch to override that. It also
 refuses an account that already holds Howl or Zipline.
 
+`-Previous` must be an older version. A pre-release may come before its own
+final release, but two pre-releases of one version are refused, because the
+script does not order them.
+
 In order, it:
 
 1. runs [`packaging/test-installer.ps1`](../../packaging/test-installer.ps1);
 2. installs the candidate on the clean account and removes it;
-3. installs the previous release, adds synthetic settings, a note and a saved
+3. installs the previous release, adds a synthetic model choice, note and saved
    task, starts the tray, and upgrades over it;
 4. rolls back by running the previous installer over the candidate;
 5. uninstalls keeping the data, reinstalls the candidate, then uninstalls with
    `/PURGEDATA`.
 
 After the upgrade and the rollback, the program files must equal a clean
-install of that version, the settings must be unchanged, and the tray must
-start without an error dialog.
+install of that version, apart from Setup's own `unins000` files. The settings
+must be the same byte for byte, and the tray must start without an error
+dialog.
 
 To use Windows Sandbox, save this as `howl-check.wsb` with your own folders and
 open it. The sandbox has no network and sees both folders read-only.
@@ -82,8 +87,8 @@ a newer version rewrote in a new format, or a rollback after a failed upgrade.
 
 ## Test the script
 
-With Pester 5, on Windows or Linux. These tests install nothing and use a
-mocked signature; one of them runs only on Windows.
+With Pester 5, on Windows or Linux. These tests install nothing: they use a
+mocked signature and a simulated Setup. One of them runs only on Windows.
 
 ```powershell
 Invoke-Pester -Path tools/windows-release-check

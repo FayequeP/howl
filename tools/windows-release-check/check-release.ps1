@@ -43,6 +43,7 @@ function Get-CheckedArtifact([string] $path) {
     if ($file -cnotmatch $named) { throw "$file is not named as a $($product.Name) installer." }
     $version = $Matches[1]
     $core = [version] $Matches[2]
+    $prerelease = $Matches[3]
     Assert (Test-Path -LiteralPath "$path.sha256" -PathType Leaf) "$file.sha256 is missing, so $file was not checked."
     $staged = Join-Path $staging $file
     Copy-Item -LiteralPath $path -Destination $staged
@@ -58,13 +59,16 @@ function Get-CheckedArtifact([string] $path) {
     Assert ($actual -eq $expected) "The SHA-256 of $file is $actual, but $file.sha256 says $expected."
 
     $signature = Get-AuthenticodeSignature -LiteralPath $staged
+    $signer = $null
+    if ($signature.SignerCertificate) { $signer = $signature.SignerCertificate.GetNameInfo('SimpleName', $false) }
     [pscustomobject]@{
         file = $file
         version = $version
         core = $core
+        prerelease = [bool] $prerelease
         sha256 = $actual.ToLowerInvariant()
         signature = [string] $signature.Status
-        publisher = if ($signature.SignerCertificate) { $signature.SignerCertificate.GetNameInfo('SimpleName', $false) }
+        publisher = $signer
         timestamped = [bool] $signature.TimeStamperCertificate
         path = $staged
     }
@@ -77,7 +81,7 @@ function Assert-Signature($artifact) {
         return
     }
     Assert ($artifact.signature -eq 'Valid') "$found; a signed candidate must be Valid."
-    Assert ($artifact.publisher -ceq $Publisher) "$found; the signature must be by '$Publisher'."
+    Assert ([string]::Equals($artifact.publisher, $Publisher, [StringComparison]::Ordinal)) "$found; the signature must be by '$Publisher'."
     Assert $artifact.timestamped "$found, but the signature has no timestamp, so it expires with the certificate."
 }
 
@@ -88,7 +92,7 @@ function Invoke-Silently([string] $path, [string] $log, [string[]] $extra = @())
 }
 
 # Installs over whatever is there and returns the installed program files with their
-# hashes, without Setup's own uninstaller and its log.
+# hashes. Only Setup's own uninstaller and its data, which differ on every install, are left out.
 function Install-Release($artifact, [string] $log) {
     Invoke-Silently $artifact.path $log
     Assert (!(Get-Process -Name $trayName -ErrorAction SilentlyContinue)) 'Setup left the old tray running.'
@@ -96,7 +100,8 @@ function Install-Release($artifact, [string] $log) {
     Assert ($shown -eq $artifact.version) "Windows Apps shows version $shown, not $($artifact.version)."
     & (Join-Path $installDir $product.CliExe) --help | Out-Null
     Assert ($LASTEXITCODE -eq 0) "The installed $($product.CliExe) $($artifact.version) does not run."
-    Get-ChildItem -LiteralPath $installDir -Recurse -File -Force | Where-Object { $_.Name -notlike 'unins*' } |
+    Get-ChildItem -LiteralPath $installDir -Recurse -File -Force |
+        Where-Object { $_.FullName.Substring($installDir.Length) -notmatch '\A[\\/]unins000\.(exe|dat|msg)\z' } |
         ForEach-Object { "$($_.FullName.Substring($installDir.Length)) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }
 }
 
@@ -111,10 +116,11 @@ function Start-Tray {
     Assert ($dialogs.Count -eq 0) "The tray is showing a dialog: $dialogs"
 }
 
+# Compares bytes: Howl cannot read the same text in another encoding.
 function Assert-Settings([string] $after) {
     foreach ($file in $settings.Keys) {
         $path = Join-Path $dataDir $file
-        Assert ((Test-Path -LiteralPath $path) -and [IO.File]::ReadAllText($path) -ceq $settings[$file]) "$file changed after $after."
+        Assert ((Test-Path -LiteralPath $path) -and (Get-FileHash -LiteralPath $path).Hash -eq $seeded[$file]) "$file changed after $after."
     }
 }
 
@@ -157,14 +163,15 @@ try {
     # Each step reads failed until its last line.
     $steps.artifacts = 'failed'
     $candidate = Get-CheckedArtifact $Installer
-    $report.artifacts += $candidate | Select-Object -Property * -ExcludeProperty core, path
+    $report.artifacts += $candidate | Select-Object -Property * -ExcludeProperty core, prerelease, path
     Assert-Signature $candidate
     if ($Previous) {
         $older = Get-CheckedArtifact $Previous
-        $report.artifacts += $older | Select-Object -Property * -ExcludeProperty core, path
-        # Two pre-releases of one version are told apart, not ordered.
-        Assert ($older.core -le $candidate.core -and $older.version -ne $candidate.version) `
-            "$($older.file) is not older than $($candidate.file)."
+        $report.artifacts += $older | Select-Object -Property * -ExcludeProperty core, prerelease, path
+        # Two pre-releases of one version are refused rather than ordered.
+        Assert ($older.core -lt $candidate.core -or
+            ($older.core -eq $candidate.core -and $older.prerelease -and !$candidate.prerelease)) `
+            "$($older.file) is not older than $($candidate.file), or both are pre-releases of one version."
         Assert ($older.signature -in 'NotSigned', 'Valid') "$($older.file) has signature status $($older.signature)."
     }
     $steps.artifacts = 'passed'
@@ -181,9 +188,9 @@ try {
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{$($product.AppGuid)}_is1"
         $trayName = [IO.Path]::GetFileNameWithoutExtension($product.TrayExe)
-        # Synthetic, in the formats the app writes: no model provider and no first-run wizard.
+        # Synthetic, in the formats the app writes. The model server is on this PC and does not exist.
         $settings = [ordered]@{
-            'provider' = 'off'
+            'models.json' = "{`n  `"provider`": `"local`",`n  `"url`": `"http://127.0.0.1:9/v1`",`n  `"model`": `"release-check`"`n}"
             'first-run-complete' = "v1`n"
             'notes.json' = '{"about":"Release check","apps":{"notepad.exe":"Synthetic note"}}'
             'skills.txt' = "howlpc-skills 2`ntask`trelease check`nhome`tname`texample`texample`tnone`t`ncontrol`troutine`tedit`tName`tset`tAda`n"
@@ -197,7 +204,12 @@ try {
         $steps.upgrade = 'failed'
         $olderPrograms = Install-Release $older 'check-previous.log'
         New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
-        foreach ($file in $settings.Keys) { [IO.File]::WriteAllText((Join-Path $dataDir $file), $settings[$file]) }
+        $seeded = @{}
+        foreach ($file in $settings.Keys) {
+            $path = Join-Path $dataDir $file
+            [IO.File]::WriteAllText($path, $settings[$file])
+            $seeded[$file] = (Get-FileHash -LiteralPath $path).Hash
+        }
         Start-Tray
         Assert-SamePrograms $candidatePrograms (Install-Release $candidate 'check-upgrade.log') 'the upgrade'
         Start-Tray

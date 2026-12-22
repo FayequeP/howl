@@ -1,8 +1,13 @@
 # Pester 5 tests for check-release.ps1: Invoke-Pester -Path tools/windows-release-check
 # They install nothing: every artifact is stand-in bytes, and the signature Windows would
-# report is mocked. The install steps themselves run only on a disposable Windows machine.
+# report is mocked. The install steps run against a simulated Setup in a temporary folder;
+# the real ones run only on a disposable Windows machine.
 BeforeAll {
     $check = Join-Path $PSScriptRoot 'check-release.ps1'
+    # Without this, a refusal test could pass on the text of a parse error.
+    $parseErrors = $null
+    [Management.Automation.Language.Parser]::ParseFile($check, [ref] $null, [ref] $parseErrors) | Out-Null
+    if ($parseErrors) { throw "check-release.ps1 does not parse here: $($parseErrors[0].Message)" }
     if (!(Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue)) {
         function global:Get-AuthenticodeSignature([string] $LiteralPath) { throw "Windows only: $LiteralPath" }
     }
@@ -59,6 +64,7 @@ Describe 'check-release.ps1' {
             $report = Read-Report
             $report.artifacts[0].version | Should -Be '9.8.7'
             $report.artifacts[0].signature | Should -Be 'NotSigned'
+            $null -eq $report.artifacts[0].publisher | Should -BeTrue
             $report.steps.artifacts | Should -Be 'passed'
             foreach ($step in 'packageTest', 'cleanInstall', 'upgrade', 'rollback', 'uninstall') {
                 $report.steps.$step | Should -Be 'not run'
@@ -113,14 +119,16 @@ Describe 'check-release.ps1' {
         }
 
         It 'refuses <case>' -TestCases @(
-            @{ case = 'an unsigned file'; status = 'NotSigned'; publisher = 'Howl Test'; signed = $false; stamped = $false },
-            @{ case = 'a signature Windows does not trust'; status = 'NotTrusted'; publisher = 'Howl Test'; signed = $true; stamped = $true },
-            @{ case = 'another publisher'; status = 'Valid'; publisher = 'Howl'; signed = $true; stamped = $true },
-            @{ case = 'a signature with no timestamp'; status = 'Valid'; publisher = 'Howl Test'; signed = $true; stamped = $false }
+            @{ case = 'an unsigned file'; status = 'NotSigned'; publisher = 'Howl Test'; signed = $false; stamped = $false; why = 'NotSigned*must be Valid' },
+            @{ case = 'a signature Windows does not trust'; status = 'NotTrusted'; publisher = 'Howl Test'; signed = $true; stamped = $true; why = 'NotTrusted*must be Valid' },
+            @{ case = 'another publisher'; status = 'Valid'; publisher = 'Howl'; signed = $true; stamped = $true; why = "must be by 'Howl'" },
+            @{ case = 'a publisher that differs only by an invisible character'; status = 'Valid'; publisher = "Howl$([char] 0x200B) Test"; signed = $true; stamped = $true; why = 'must be by' },
+            @{ case = 'a signature with no timestamp'; status = 'Valid'; publisher = 'Howl Test'; signed = $true; stamped = $false; why = 'has no timestamp' }
         ) {
             Set-Signature $status $(if ($signed) { $howl }) $(if ($stamped) { $stamp })
             { & $check -Installer (New-Artifact '9.8.7') -Kind SignedCandidate -Publisher $publisher -LogDir $logs } |
-                Should -Throw '*signature*'
+                Should -Throw "HowlPC-9.8.7-windows-x64-setup.exe has signature status*$why*"
+            (Read-Report).steps.artifacts | Should -Be 'failed'
         }
 
         It 'needs the publisher to expect' {
@@ -129,13 +137,28 @@ Describe 'check-release.ps1' {
     }
 
     Context 'previous release' {
-        It 'refuses a previous release that is <case>' -TestCases @(
-            @{ case = 'newer'; version = '9.10.0' }, @{ case = 'the same version'; version = '9.8.7' }
+        It 'refuses <version> as the release before <candidate>' -TestCases @(
+            @{ version = '9.10.0'; candidate = '9.8.7' },
+            @{ version = '9.8.7'; candidate = '9.8.7' },
+            @{ version = '9.8.7'; candidate = '9.8.7-beta.1' },
+            @{ version = '9.8.7-beta.2'; candidate = '9.8.7-beta.1' },
+            @{ version = '9.8.7-beta.1'; candidate = '9.8.7-beta.1' },
+            @{ version = '9.8.8-beta.1'; candidate = '9.8.7' }
         ) {
             $older = New-Item -ItemType Directory -Path (Join-Path $files 'previous')
             $previous = New-Artifact $version -folder $older.FullName
-            { & $check -Installer (New-Artifact '9.8.7') -Previous $previous -Kind UnsignedBeta -LogDir $logs } |
+            { & $check -Installer (New-Artifact $candidate) -Previous $previous -Kind UnsignedBeta -LogDir $logs } |
                 Should -Throw '*not older*'
+            (Read-Report).steps.artifacts | Should -Be 'failed'
+        }
+
+        It 'accepts <version> as the release before <candidate>' -TestCases @(
+            @{ version = '9.8.6'; candidate = '9.8.7' },
+            @{ version = '9.8.6'; candidate = '9.8.7-beta.1' },
+            @{ version = '9.8.7-beta.1'; candidate = '9.8.7' }
+        ) {
+            & $check -Installer (New-Artifact $candidate) -Previous (New-Artifact $version) -Kind UnsignedBeta -LogDir $logs
+            (Read-Report).steps.artifacts | Should -Be 'passed'
         }
 
         It 'refuses changed bytes in the previous release too' {
@@ -176,5 +199,115 @@ Describe 'check-release.ps1' {
             }
             finally { $env:LOCALAPPDATA = $savedLocal }
         }
+    }
+}
+
+# The unchanged script in a copy of its folders, with a simulated Setup that installs two
+# files. $fault runs while the Setup that writes $faultLog is at work.
+Describe 'check-release.ps1 with a simulated Setup' {
+    BeforeEach {
+        $files = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $logs = Join-Path $files 'logs'
+        $copy = Join-Path $files 'tools/windows-release-check/check-release.ps1'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $copy), (Join-Path $files 'packaging') | Out-Null
+        Copy-Item -LiteralPath $check -Destination $copy
+        $realPackaging = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'packaging'
+        Copy-Item -LiteralPath (Join-Path $realPackaging 'product.ps1') -Destination (Join-Path $files 'packaging')
+        # A script stands in for the CLI, so the check can run it on any system.
+        (Get-Content -LiteralPath (Join-Path $realPackaging 'product.ini')) -replace '^CliExe=howl\.exe$', 'CliExe=howl.ps1' |
+            Set-Content -LiteralPath (Join-Path $files 'packaging/product.ini')
+        Set-Content -LiteralPath (Join-Path $files 'packaging/test-installer.ps1') -Value @'
+if (!('InstallerProbe' -as [type])) {
+    Add-Type 'public static class InstallerProbe {
+        public static System.IntPtr Window(string name, int id) { return new System.IntPtr(1); }
+        public static string[] Windows(int id) { return new string[0]; } }'
+}
+'@
+        $savedEnvironment = $env:OS, $env:LOCALAPPDATA, $env:GITHUB_ACTIONS, $env:RUNNER_ENVIRONMENT
+        $env:OS = 'Windows_NT'
+        $env:GITHUB_ACTIONS = 'true'
+        $env:RUNNER_ENVIRONMENT = 'github-hosted'
+        $env:LOCALAPPDATA = Join-Path $files 'local'
+        $data = Join-Path $env:LOCALAPPDATA 'HowlPC'
+        $programs = Join-Path $env:LOCALAPPDATA 'Programs/HowlPC'
+
+        # Keep the registry and the Start menu of the account running the tests out of it.
+        function Test-Path([string] $LiteralPath, [string] $PathType = 'Any') {
+            if ($LiteralPath -like 'HKCU:*') { return $false }
+            Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath -PathType $PathType
+        }
+        function Join-Path([string] $Path, [string] $ChildPath) {
+            if ($ChildPath -like '*.lnk') { $Path = $files }
+            Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath
+        }
+        $setup = @{ version = ''; planted = $false }
+        $fault = $null
+        $faultLog = ''
+        Mock Get-ItemProperty { [pscustomobject]@{ DisplayVersion = $setup.version; UninstallString = 'uninstall' } }
+        Mock Get-Process { }
+        Mock Start-Sleep { }
+        Mock Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'Valid'; SignerCertificate = $howl; TimeStamperCertificate = $stamp } }
+        Mock Start-Process {
+            if ($FilePath -eq 'uninstall') {
+                Remove-Item -LiteralPath $programs -Recurse -Force
+                if ($ArgumentList -contains '/PURGEDATA' -and (Test-Path $data)) { Remove-Item -LiteralPath $data -Recurse -Force }
+            }
+            elseif ($FilePath -match 'HowlPC-(.+)-windows-x64-setup\.exe$') {
+                $setup.version = $Matches[1]
+                New-Item -ItemType Directory -Force -Path $programs | Out-Null
+                Set-Content -LiteralPath (Join-Path $programs 'howl.ps1') -Value 'exit 0'
+                Set-Content -LiteralPath (Join-Path $programs 'howl-tray.exe') -Value $setup.version
+                Set-Content -LiteralPath (Join-Path $programs 'unins000.dat') -Value ([guid]::NewGuid())
+                if ($fault -and "$ArgumentList" -like "*$faultLog*") {
+                    & $fault
+                    $setup.planted = $true
+                }
+            }
+            [pscustomobject]@{ ExitCode = 0; HasExited = $false; Id = 1 }
+        }
+        function Invoke-Check {
+            & $copy -Installer (New-Artifact '9.8.7') -Previous (New-Artifact '9.8.6') -Kind SignedCandidate -Publisher 'Howl Test' `
+                -InstallOnDisposableMachine -LogDir $logs
+        }
+    }
+
+    AfterEach {
+        $env:OS, $env:LOCALAPPDATA, $env:GITHUB_ACTIONS, $env:RUNNER_ENVIRONMENT = $savedEnvironment
+    }
+
+    It 'passes every step when nothing is lost or left behind' {
+        Invoke-Check
+        $report = Read-Report
+        foreach ($step in $report.steps.PSObject.Properties) { $step.Value | Should -Be 'passed' -Because $step.Name }
+        $report.signedCandidateRehearsed | Should -BeTrue
+    }
+
+    It 'fails the <step> when Setup <case>' -TestCases @(
+        @{ step = 'upgrade'; case = "deletes the user's model settings"; damaged = 'models.json'; change = { Remove-Item -LiteralPath $path } },
+        @{ step = 'rollback'; case = "deletes the user's model settings"; damaged = 'models.json'; change = { Remove-Item -LiteralPath $path } },
+        @{ step = 'upgrade'; case = 'rewrites the notes as UTF-16'; damaged = 'notes.json'; change = { [IO.File]::WriteAllText($path, [IO.File]::ReadAllText($path), [Text.Encoding]::Unicode) } },
+        @{ step = 'rollback'; case = 'adds a byte order mark to the saved tasks'; damaged = 'skills.txt'; change = { [IO.File]::WriteAllText($path, [IO.File]::ReadAllText($path), [Text.Encoding]::UTF8) } }
+    ) {
+        $faultLog = "check-$step.log"
+        $fault = {
+            $path = Join-Path $data $damaged
+            Test-Path $path | Should -BeTrue -Because 'the fault needs a file to change'
+            & $change
+        }
+        { Invoke-Check } | Should -Throw "$damaged changed after the $step."
+        $setup.planted | Should -BeTrue
+        $report = Read-Report
+        $report.steps.$step | Should -Be 'failed'
+        $report.signedCandidateRehearsed | Should -BeFalse
+    }
+
+    It 'fails the rollback when it leaves <name>' -TestCases @(
+        @{ name = 'old.dll' }, @{ name = 'uninstall-helper.dll' }, @{ name = 'unins000.dll' }, @{ name = 'plugins/unins000.exe' }
+    ) {
+        $faultLog = 'check-rollback.log'
+        $fault = { New-Item -ItemType File -Force -Path (Join-Path $programs $name) -Value 'left behind' | Out-Null }
+        { Invoke-Check } | Should -Throw "Program files after the rollback differ*$(Split-Path -Leaf $name)*"
+        $setup.planted | Should -BeTrue
+        (Read-Report).steps.rollback | Should -Be 'failed'
     }
 }
