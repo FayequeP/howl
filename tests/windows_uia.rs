@@ -1,10 +1,13 @@
 #![cfg(windows)]
 
 use howlpc::{
-    actions::contract::{Action, ActionError, ActionExecutor, Operation, Route},
+    actions::{
+        NativeExecutor,
+        contract::{Action, ActionError, ActionExecutor, Operation, Route},
+    },
     safety::{contract::Impact, typing_impact},
     uia::{
-        NativeUi,
+        NativeUi, NativeUiEvents,
         contract::{Role, TreeQuality, UiEvents, UiReader},
     },
     verification::{
@@ -13,6 +16,8 @@ use howlpc::{
     },
 };
 use std::{
+    fs,
+    path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
@@ -482,4 +487,191 @@ fn a_text_controls_state_changes_with_its_selection() {
         Some(before),
         "selecting all of the text is a change"
     );
+}
+
+/// Check boxes that answer a toggle in different ways. Each change of a box is written
+/// to a file by the box's own event, so a test can compare what Howl confirmed with what
+/// the app holds.
+const CHECK_BOX_FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+function Note($box) { [IO.File]::AppendAllText($env:HOWL_BOXES, "$($box.Text)=$($box.CheckState)`n") }
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Howl check box fixture'
+$form.Height = 400
+$rows = New-Object Windows.Forms.FlowLayoutPanel
+$rows.Dock = 'Fill'
+$rows.FlowDirection = 'TopDown'
+$boxes = @{}
+foreach ($name in 'Plain', 'Three', 'Late', 'Ignored', 'Reverted', 'Other', 'Gone') {
+    $box = New-Object Windows.Forms.CheckBox
+    $box.Text = $name
+    $box.AutoCheck = $name -in 'Plain', 'Three', 'Gone'
+    $box.ThreeState = $name -eq 'Three'
+    $box.Add_CheckStateChanged({ Note $this })
+    $boxes[$name] = $box
+    $rows.Controls.Add($box)
+    Note $box
+}
+$timer = New-Object Windows.Forms.Timer
+$timer.Interval = 400
+$timer.Add_Tick({ $timer.Stop(); $boxes.Late.Checked = -not $boxes.Late.Checked })
+$boxes.Late.Add_Click({ $timer.Start() })
+$boxes.Reverted.Add_Click({ $this.Checked = $true; $this.Checked = $false })
+$boxes.Other.Add_Click({ $boxes.Plain.Checked = -not $boxes.Plain.Checked })
+$boxes.Gone.Add_Click({ $this.Dispose() })
+$form.Controls.Add($rows)
+[Windows.Forms.Application]::Run($form)
+"#;
+
+const WPF_CHECK_BOX_FIXTURE: &str = r#"
+Add-Type -AssemblyName PresentationFramework
+function Note($box) { [IO.File]::AppendAllText($env:HOWL_BOXES, "$($box.Content)=$($box.IsChecked)`n") }
+$window = New-Object Windows.Window
+$window.Title = 'Howl WPF check box fixture'
+$window.Width = 300
+$window.Height = 200
+$rows = New-Object Windows.Controls.StackPanel
+foreach ($name in 'Plain', 'Reverted') {
+    $box = New-Object Windows.Controls.CheckBox
+    $box.Content = $name
+    $box.Add_Checked({ Note $this })
+    $box.Add_Unchecked({ Note $this })
+    if ($name -eq 'Reverted') { $box.Add_Checked({ $this.IsChecked = $false }) }
+    [void]$rows.Children.Add($box)
+    Note $box
+}
+$window.Content = $rows
+[void]$window.ShowDialog()
+"#;
+
+struct CheckBoxes {
+    reader: NativeUi,
+    events: NativeUiEvents,
+    executor: NativeExecutor,
+    states: PathBuf,
+    _window: TestWindow,
+}
+
+impl CheckBoxes {
+    fn open(fixture: &str, states: &str) -> Self {
+        let states = std::env::temp_dir().join(format!("howl-{states}-{}", std::process::id()));
+        let _ = fs::remove_file(&states);
+        let window = TestWindow(
+            Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", fixture])
+                .env("HOWL_BOXES", &states)
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("launch the check box fixture"),
+        );
+        let (mut reader, events, executor) = until("the check box fixture opens", || {
+            NativeUi::for_process(window.0.id()).ok()
+        });
+        until("its check boxes are in the tree", || {
+            reader
+                .snapshot()
+                .elements
+                .iter()
+                .any(|element| element.role == Role::Checkbox)
+                .then_some(())
+        });
+        Self {
+            reader,
+            events,
+            executor,
+            states,
+            _window: window,
+        }
+    }
+
+    /// Every state the app gave the box, the first before any action.
+    fn states(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(&self.states)
+            .expect("the fixture writes its states")
+            .lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn toggle(&mut self, name: &str) -> Verification {
+        let target = self
+            .reader
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.role == Role::Checkbox && element.name == name)
+            .unwrap_or_else(|| panic!("{name} is in the tree"))
+            .reference;
+        self.events.discard_pending();
+        let receipt = self
+            .executor
+            .execute(
+                &Action {
+                    target,
+                    operation: Operation::Toggle,
+                },
+                Route::BackgroundOnly,
+            )
+            .unwrap_or_else(|error| panic!("toggle {name}: {error:?}"));
+        EventVerifier.verify(receipt, &mut self.events, Duration::from_millis(1_500))
+    }
+}
+
+impl Drop for CheckBoxes {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.states);
+    }
+}
+
+/// Windows Forms raises no UI Automation event when a check box changes.
+#[test]
+fn a_check_box_that_changed_is_confirmed_in_each_state() {
+    let _session = one_session();
+    let mut boxes = CheckBoxes::open(CHECK_BOX_FIXTURE, "changed");
+    for (name, states) in [
+        ("Plain", &["Unchecked", "Checked", "Unchecked"][..]),
+        (
+            "Three",
+            &["Unchecked", "Checked", "Indeterminate", "Unchecked"],
+        ),
+        ("Late", &["Unchecked", "Checked", "Unchecked"]),
+    ] {
+        for so_far in 2..=states.len() {
+            assert_eq!(boxes.toggle(name), Verification::Verified, "{name}");
+            assert_eq!(boxes.states(name), states[..so_far], "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_check_box_not_seen_to_change_is_not_confirmed() {
+    let _session = one_session();
+    let mut boxes = CheckBoxes::open(CHECK_BOX_FIXTURE, "unchanged");
+    for (name, states) in [
+        ("Ignored", &["Unchecked"][..]),
+        ("Reverted", &["Unchecked", "Checked", "Unchecked"]),
+        ("Other", &["Unchecked"]),
+        ("Gone", &["Unchecked", "Checked"]),
+    ] {
+        assert_eq!(boxes.toggle(name), Verification::Unknown, "{name}");
+        assert_eq!(boxes.states(name), states, "{name}");
+    }
+    assert_eq!(
+        boxes.states("Plain"),
+        ["Unchecked", "Checked"],
+        "toggling Other changed this box instead"
+    );
+}
+
+/// WPF does raise an event for each change, also for one its app takes back at once.
+#[test]
+fn a_change_the_app_took_back_is_not_confirmed_by_its_event() {
+    let _session = one_session();
+    let mut boxes = CheckBoxes::open(WPF_CHECK_BOX_FIXTURE, "wpf");
+    assert_eq!(boxes.toggle("Plain"), Verification::Verified);
+    assert_eq!(boxes.states("Plain"), ["False", "True"]);
+    let seen = boxes.toggle("Reverted");
+    assert_eq!(boxes.states("Reverted"), ["False", "True", "False"]);
+    assert_eq!(seen, Verification::Unknown);
 }

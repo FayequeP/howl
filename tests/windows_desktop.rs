@@ -26,9 +26,12 @@ use howlpc::{
     },
     uia::{
         NativeUi,
-        contract::{ElementRef, Role, Snapshot, UiReader},
+        contract::{ElementRef, Role, Snapshot, UiEvents, UiReader},
     },
-    verification::{EventVerifier, contract::Verification},
+    verification::{
+        EventVerifier,
+        contract::{Verification, Verifier},
+    },
 };
 use std::{
     env, fs, io,
@@ -1783,4 +1786,77 @@ fn tray_typing_into_a_wpf_box_takes_the_screen_so_the_binding_commits() {
         2,
         "each WPF action said it needed the screen first"
     );
+}
+
+const CLICKED_BOXES_FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Howl clicked boxes'
+$form.TopMost = $true
+$form.StartPosition = 'CenterScreen'
+$rows = New-Object Windows.Forms.FlowLayoutPanel
+$rows.Dock = 'Fill'
+foreach ($name in 'Taken', 'Ignored') {
+    $box = New-Object Windows.Forms.CheckBox
+    $box.Text = $name
+    $box.AutoCheck = $name -eq 'Taken'
+    $box.Add_Click({ $form.Text = "Howl clicked $($this.Text), checked: $($this.Checked)" })
+    $rows.Controls.Add($box)
+}
+$form.Controls.Add($rows)
+$form.Add_Shown({ $form.Activate() })
+[Windows.Forms.Application]::Run($form)
+"#;
+
+/// A check box has no Invoke pattern, so a click on one is a real mouse click.
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn a_clicked_check_box_is_confirmed_only_when_it_changed() {
+    let process = Launched(
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                CLICKED_BOXES_FIXTURE,
+            ])
+            .spawn()
+            .expect("launch the clicked boxes fixture"),
+    );
+    let pid = process.0.id();
+    let (mut reader, mut events, mut executor) = until("the clicked boxes window", || {
+        NativeUi::for_process(pid).ok()
+    });
+    until("the clicked boxes window comes to the front", || {
+        (unsafe { GetForegroundWindow() } == *windows_with_title("Howl clicked boxes").first()?)
+            .then_some(())
+    });
+    for (name, checked, expected) in [
+        ("Taken", "True", Verification::Verified),
+        ("Ignored", "False", Verification::Unknown),
+    ] {
+        let target = until("the check box", || {
+            reader
+                .snapshot()
+                .elements
+                .into_iter()
+                .find(|element| element.name == name && element.role == Role::Checkbox)
+        })
+        .reference;
+        events.discard_pending();
+        let receipt = executor
+            .execute(
+                &Action {
+                    target,
+                    operation: Operation::Invoke,
+                },
+                Route::ForegroundAllowed,
+            )
+            .expect("click the check box");
+        let seen = EventVerifier.verify(receipt, &mut events, Duration::from_millis(1_500));
+        let title = format!("Howl clicked {name}, checked: {checked}");
+        assert_eq!(windows_with_title(&title).len(), 1, "{title}");
+        assert_eq!(seen, expected, "{name}");
+    }
 }

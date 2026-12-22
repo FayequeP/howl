@@ -181,8 +181,34 @@ pub(crate) struct InvokeEvidence {
     before: Arc<InvokeState>,
     cancelled: Arc<AtomicBool>,
     event: UiEvent,
-    /// For a typed value: what the control must read back as.
-    wanted: Option<Arc<[u16]>>,
+    /// For a typed value or a check box: what the control must read back as.
+    wanted: Option<Wanted>,
+}
+
+/// What an action must leave its own control reading, when that alone shows it worked.
+#[derive(Clone)]
+enum Wanted {
+    Value(Arc<[u16]>),
+    /// Any toggle state but this one, which the control had before the action.
+    ToggledFrom(ToggleState),
+}
+
+impl Wanted {
+    fn is_met(&self, element: &IUIAutomationElement) -> bool {
+        match self {
+            Self::Value(wanted) => current_value(element).as_deref() == Some(&wanted[..]),
+            Self::ToggledFrom(before) => toggle_state(element).is_some_and(|now| now != *before),
+        }
+    }
+}
+
+impl InvokeEvidence {
+    /// Whether the control's toggle state is the evidence, not an event: Windows Forms
+    /// raises none for a changed check box, and an event may tell of a change the app
+    /// took back.
+    pub(crate) fn is_toggle_state(&self) -> bool {
+        matches!(self.wanted, Some(Wanted::ToggledFrom(_)))
+    }
 }
 
 impl Drop for InvokeEvidence {
@@ -201,7 +227,7 @@ struct InvokeProbe {
     window: isize,
     owner: (u32, u32),
     before: Arc<InvokeState>,
-    wanted: Option<Arc<[u16]>>,
+    wanted: Option<Wanted>,
     cancelled: Arc<AtomicBool>,
     started: Instant,
     timeout: Duration,
@@ -217,7 +243,7 @@ impl InvokeProbe {
                 return;
             };
             while active() && window_owner(window) == Some(self.owner) {
-                if current_value(&element).as_deref() == Some(&wanted[..]) && active() {
+                if wanted.is_met(&element) && active() {
                     let _ = send.try_send(NativeEvent::InvokeChanged(self.before));
                     return;
                 }
@@ -862,7 +888,30 @@ impl Session {
             element: Some(AgileReference::new(element).ok()?),
             cancelled: Arc::default(),
             event,
-            wanted: Some(wanted),
+            wanted: Some(Wanted::Value(wanted)),
+        })
+    }
+
+    /// Evidence for a toggled control: its toggle state reads differently afterwards.
+    /// `None` when the state cannot be read now, so a change could not be told.
+    pub(crate) fn prepare_toggle_evidence(
+        &self,
+        element: &IUIAutomationElement,
+        event: UiEvent,
+    ) -> Option<InvokeEvidence> {
+        self.invoke_evidence.borrow_mut().take();
+        let owner = self.bound_owner?;
+        if window_owner(self.window) != Some(owner)
+            || unsafe { element.CurrentProcessId() }.ok()? as u32 != owner.1
+        {
+            return None;
+        }
+        Some(InvokeEvidence {
+            before: Arc::default(),
+            element: Some(AgileReference::new(element).ok()?),
+            cancelled: Arc::default(),
+            event,
+            wanted: Some(Wanted::ToggledFrom(toggle_state(element)?)),
         })
     }
 
@@ -1655,10 +1704,12 @@ impl UiEvents for NativeUiEvents {
             };
             match message {
                 NativeEvent::Uia(event) => {
-                    if watch
-                        .as_ref()
-                        .is_some_and(|evidence| evidence.event == event)
+                    if let Some(evidence) = watch.as_ref()
+                        && evidence.event == event
                     {
+                        if evidence.is_toggle_state() {
+                            continue;
+                        }
                         watch.take();
                     }
                     return Some(event);
@@ -1771,6 +1822,13 @@ fn current_value(element: &IUIAutomationElement) -> Option<Vec<u16>> {
         unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
             .ok()?;
     Some(unsafe { pattern.CurrentValue() }.ok()?.to_vec())
+}
+
+fn toggle_state(element: &IUIAutomationElement) -> Option<ToggleState> {
+    let pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+            .ok()?;
+    unsafe { pattern.CurrentToggleState() }.ok()
 }
 
 fn window_owner(window: HWND) -> Option<(u32, u32)> {
