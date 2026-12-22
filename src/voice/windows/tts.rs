@@ -9,7 +9,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -46,7 +46,8 @@ pub fn is_speaking(running_state: u32) -> bool {
 }
 
 enum Command {
-    Say(String),
+    /// The reply's number and its words.
+    Say(u64, String),
     Stop,
 }
 
@@ -54,31 +55,42 @@ enum Command {
 #[derive(Clone)]
 pub struct Speech {
     commands: Sender<Command>,
-    speaking: Arc<AtomicBool>,
+    replies: Arc<Replies>,
+}
+
+/// Replies are numbered from 1, so the sound of one being cut off is never taken for
+/// the one that replaces it: cutting off can take a while.
+#[derive(Default)]
+struct Replies {
+    /// The last reply asked for.
+    asked: AtomicU64,
+    /// The reply last seen playing, or 0 for none.
+    playing: AtomicU64,
 }
 
 impl Speech {
     pub fn new() -> Self {
+        Self::with(on_system_voice)
+    }
+
+    /// Speech through the voice `run` opens on the speech thread, where it must stay.
+    fn with(run: impl FnOnce(&dyn Fn(&dyn Voice)) + Send + 'static) -> Self {
         let (commands, work) = mpsc::channel();
-        let speaking = Arc::new(AtomicBool::new(false));
-        let thread_speaking = Arc::clone(&speaking);
-        let spawned = thread::Builder::new()
+        let replies = Arc::new(Replies::default());
+        let thread_replies = Arc::clone(&replies);
+        // No thread, or no voice on it, drops the receiver, so say/stop report it.
+        let _ = thread::Builder::new()
             .name("howl-speech".into())
-            .spawn(move || speak(work, thread_speaking));
-        if spawned.is_err() {
-            // No thread, no speech: drop the sender side so say/stop report it.
-            let (dead, _) = mpsc::channel();
-            return Self {
-                commands: dead,
-                speaking,
-            };
-        }
-        Self { commands, speaking }
+            .spawn(move || run(&|voice| serve(&work, &thread_replies, voice)));
+        Self { commands, replies }
     }
 
     /// Speak `text`, cutting off whatever was being said.
     pub fn say(&self, text: &str) -> bool {
-        self.commands.send(Command::Say(text.to_owned())).is_ok()
+        let reply = self.replies.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        self.commands
+            .send(Command::Say(reply, text.to_owned()))
+            .is_ok()
     }
 
     /// Silence the voice.
@@ -86,10 +98,11 @@ impl Speech {
         self.commands.send(Command::Stop).is_ok()
     }
 
-    /// Whether the voice may still be speaking. The speech thread keeps it current,
-    /// so it is at most one pump (20 ms) old.
+    /// Whether the last reply asked for may still be playing. The speech thread keeps
+    /// it current, so it is at most one pump (20 ms) old.
     pub fn speaking(&self) -> bool {
-        self.speaking.load(Ordering::Relaxed)
+        let playing = self.replies.playing.load(Ordering::Relaxed);
+        playing != 0 && playing == self.replies.asked.load(Ordering::Relaxed)
     }
 }
 
@@ -99,46 +112,75 @@ impl Default for Speech {
     }
 }
 
-fn speak(work: Receiver<Command>, speaking: Arc<AtomicBool>) {
+/// The voice the speech thread drives.
+trait Voice {
+    /// Drop what is being said, then say `text`, if any.
+    fn replace(&self, text: Option<&str>);
+    /// Whether the voice is playing now.
+    fn playing(&self) -> bool;
+}
+
+impl Voice for ISpVoice {
+    fn replace(&self, text: Option<&str>) {
+        let text: Option<Vec<u16>> = text.map(|text| text.encode_utf16().chain([0]).collect());
+        let text = text
+            .as_ref()
+            .map_or(PCWSTR::null(), |text| PCWSTR(text.as_ptr()));
+        let _ = unsafe { self.Speak(text, REPLACE, None) };
+    }
+
+    fn playing(&self) -> bool {
+        pump();
+        let mut status = SPVOICESTATUS::default();
+        unsafe { self.GetStatus(&mut status, std::ptr::null_mut()) }.is_ok()
+            && is_speaking(status.dwRunningState)
+    }
+}
+
+/// Open the system voice in its own COM apartment and hand it to `serve`.
+fn on_system_voice(serve: &dyn Fn(&dyn Voice)) {
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if !initialized.is_ok() && initialized != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
             return;
         }
-        let uninit = initialized.is_ok();
-        let voice: Option<ISpVoice> = CoCreateInstance(&SP_VOICE, None, CLSCTX_ALL).ok();
-        if let Some(voice) = voice {
-            loop {
-                match work.recv_timeout(PUMP) {
-                    Ok(Command::Say(text)) => {
-                        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-                        // Asking the voice to speak is not playback: `speaking` is only
-                        // ever SAPI's own running state, from the pump below.
-                        let _ = voice.Speak(PCWSTR(text.as_ptr()), REPLACE, None);
-                    }
-                    Ok(Command::Stop) => {
-                        let _ = voice.Speak(PCWSTR::null(), REPLACE, None);
-                        speaking.store(false, Ordering::Relaxed);
-                    }
-                    Err(RecvTimeoutError::Timeout) => {
-                        pump();
-                        let mut status = SPVOICESTATUS::default();
-                        speaking.store(
-                            voice.GetStatus(&mut status, std::ptr::null_mut()).is_ok()
-                                && is_speaking(status.dwRunningState),
-                            Ordering::Relaxed,
-                        );
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        let _ = voice.Speak(PCWSTR::null(), REPLACE, None);
-                        speaking.store(false, Ordering::Relaxed);
-                        break;
-                    }
-                }
-            }
+        if let Ok(voice) = CoCreateInstance::<_, ISpVoice>(&SP_VOICE, None, CLSCTX_ALL) {
+            serve(&voice);
         }
-        if uninit {
+        if initialized.is_ok() {
             CoUninitialize();
+        }
+    }
+}
+
+fn serve(work: &Receiver<Command>, replies: &Replies, voice: &dyn Voice) {
+    let mut current = 0;
+    loop {
+        // Each command replaces the one before it, so only the last one waiting counts:
+        // a reply stopped or replaced before its turn is never heard.
+        let command = work
+            .recv_timeout(PUMP)
+            .map(|first| work.try_iter().last().unwrap_or(first));
+        match command {
+            // Asking the voice to speak is not playback: a reply plays only once the
+            // voice's own running state says so, in the poll below.
+            Ok(Command::Say(reply, text)) => {
+                voice.replace(Some(&text));
+                current = reply;
+            }
+            Ok(Command::Stop) => {
+                voice.replace(None);
+                replies.playing.store(0, Ordering::Relaxed);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let playing = if voice.playing() { current } else { 0 };
+                replies.playing.store(playing, Ordering::Relaxed);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                voice.replace(None);
+                replies.playing.store(0, Ordering::Relaxed);
+                break;
+            }
         }
     }
 }
@@ -157,7 +199,10 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::{
+        sync::{Condvar, Mutex, atomic::AtomicBool},
+        time::Instant,
+    };
     use windows::Win32::{
         Foundation::HGLOBAL,
         Media::{
@@ -214,6 +259,97 @@ mod tests {
             written > 2_000,
             "the reply is real audio, not {written} bytes"
         );
+    }
+
+    /// A voice whose cut-off waits for the test, as a slow SAPI purge does.
+    #[derive(Default)]
+    struct Slow {
+        playing: AtomicBool,
+        said: Mutex<Vec<String>>,
+        cutting: AtomicBool,
+        held: Mutex<bool>,
+        released: Condvar,
+    }
+
+    impl Slow {
+        fn hold(&self, held: bool) {
+            *self.held.lock().unwrap() = held;
+            self.released.notify_all();
+        }
+
+        fn said(&self) -> Vec<String> {
+            self.said.lock().unwrap().clone()
+        }
+    }
+
+    impl Voice for Arc<Slow> {
+        fn replace(&self, text: Option<&str>) {
+            self.cutting.store(true, Ordering::SeqCst);
+            let held = self.held.lock().unwrap();
+            drop(self.released.wait_while(held, |held| *held).unwrap());
+            self.playing.store(false, Ordering::SeqCst);
+            self.said.lock().unwrap().extend(text.map(str::to_owned));
+            self.cutting.store(false, Ordering::SeqCst);
+        }
+
+        fn playing(&self) -> bool {
+            self.playing.load(Ordering::SeqCst)
+        }
+    }
+
+    fn slow_voice() -> (Speech, Arc<Slow>) {
+        let slow = Arc::new(Slow::default());
+        let voice = Arc::clone(&slow);
+        (Speech::with(move |serve| serve(&voice)), slow)
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_reply_waiting_for_the_last_one_to_be_cut_off_is_not_yet_speaking() {
+        let (speech, voice) = slow_voice();
+        speech.say("Done.");
+        until("the first reply is said", || voice.said() == ["Done."]);
+        voice.playing.store(true, Ordering::SeqCst);
+        until("the first reply plays", || speech.speaking());
+
+        voice.hold(true);
+        speech.stop();
+        speech.say("Here it is.");
+        until("the cut-off starts", || {
+            voice.cutting.load(Ordering::SeqCst)
+        });
+        let while_cutting = speech.speaking();
+        voice.hold(false);
+        until("the second reply is said", || voice.said().len() == 2);
+        assert!(
+            !while_cutting,
+            "the first reply's sound was reported as the second's"
+        );
+
+        voice.playing.store(true, Ordering::SeqCst);
+        until("the second reply plays", || speech.speaking());
+    }
+
+    #[test]
+    fn a_reply_stopped_before_its_turn_is_never_said() {
+        let (speech, voice) = slow_voice();
+        voice.hold(true);
+        speech.say("Done.");
+        until("the voice is busy", || voice.cutting.load(Ordering::SeqCst));
+        speech.say("Here it is.");
+        speech.stop();
+        voice.hold(false);
+        // Dropping the last handle ends the speech thread once its work is done.
+        drop(speech);
+        until("the speech thread ends", || Arc::strong_count(&voice) == 1);
+        assert_eq!(voice.said(), ["Done."], "a stopped reply was still said");
     }
 
     #[test]
