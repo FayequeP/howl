@@ -49,8 +49,7 @@ pub fn is_speaking(running_state: u32) -> bool {
 const START_WAIT: Duration = Duration::from_secs(2);
 
 enum Command {
-    /// When the reply was asked for, and its words.
-    Say(Instant, String),
+    Say(String),
     Stop,
 }
 
@@ -90,11 +89,8 @@ impl Speech {
 
     /// Speak `text`, cutting off whatever was being said.
     pub fn say(&self, text: &str) -> bool {
-        let asked = Instant::now();
-        locked(&self.state).waiting = Some(asked);
-        self.commands
-            .send(Command::Say(asked, text.to_owned()))
-            .is_ok()
+        locked(&self.state).waiting = Some(Instant::now());
+        self.commands.send(Command::Say(text.to_owned())).is_ok()
     }
 
     /// Silence the voice.
@@ -171,20 +167,17 @@ fn serve(work: &Receiver<Command>, state: &Mutex<State>, voice: &dyn Voice) {
         // turn is never heard. A stop is carried out first, because cutting off can take
         // a while and the reply behind it may be stopped by then.
         let command = match work.recv_timeout(PUMP) {
-            Ok(Command::Say(asked, text)) => {
-                Ok(work.try_iter().last().unwrap_or(Command::Say(asked, text)))
-            }
+            Ok(Command::Say(text)) => Ok(work.try_iter().last().unwrap_or(Command::Say(text))),
             other => other,
         };
         match command {
             // Asking the voice to speak is not playback: a reply plays only once the
             // voice's own running state says so, in the poll below.
-            Ok(Command::Say(asked, text)) => {
+            Ok(Command::Say(text)) => {
                 voice.replace(Some(&text));
-                let mut state = locked(state);
-                state.playing = false;
-                // A newer reply may have been asked for meanwhile: that one still waits.
-                state.waiting = state.waiting.filter(|waiting| *waiting != asked);
+                // Whatever was asked for meanwhile is already next in line, ahead of
+                // the poll, so it cannot be confused with this one.
+                *locked(state) = State::default();
             }
             Ok(Command::Stop) => {
                 voice.replace(None);
