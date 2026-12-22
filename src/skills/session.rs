@@ -86,16 +86,88 @@ const DELETE_PREFIXES: [&str; 4] = [
 const RUN_PREFIXES: [&str; 3] = ["run ", "replay ", "do "];
 
 /// Read `text` as a saved-task command. `saved` says whether a saved task has a name; a
-/// bare name or "run <name>" replays only a name that is saved, so instructions such as
-/// "run" on a Run button still reach the window.
+/// bare name or "run <name>", with or without courtesy around it, replays only a name that
+/// is saved, so instructions such as "run" on a Run button still reach the window.
 pub fn parse_command(text: &str, saved: impl Fn(&str) -> bool) -> Option<SkillCommand> {
     let text = text.trim().trim_end_matches(['.', '?', '!']).trim();
     if let Some(command) = worded_command(text, &saved) {
         return Some(command);
     }
     let name = unquote(text);
-    (!name.is_empty() && saved(&name) && name_problem(&name).is_none())
-        .then_some(SkillCommand::Replay(name))
+    if !name.is_empty() && saved(&name) && name_problem(&name).is_none() {
+        return Some(SkillCommand::Replay(name));
+    }
+    asked_replay(text, &saved)
+}
+
+const COURTESY_BEFORE: [&str; 7] = [
+    "please",
+    "hey",
+    "howl",
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+];
+const COURTESY_AFTER: [&str; 4] = ["please", "for me", "thanks", "thank you"];
+const TASK_BEFORE: [&str; 5] = ["the saved task", "my saved task", "saved task", "the", "my"];
+
+/// The saved task that `text` asks to run in more words than "run <name>", such as
+/// "please run the weekly note again". Only courtesy, an article and "again" are dropped,
+/// so a request with anything else in it, such as a new value, a time or a second step,
+/// is not a replay. The name as said wins; otherwise only one saved task may fit.
+fn asked_replay(text: &str, saved: &impl Fn(&str) -> bool) -> Option<SkillCommand> {
+    let mut text = text;
+    while let Some(rest) = COURTESY_BEFORE
+        .iter()
+        .find_map(|words| without_start(text, words))
+    {
+        text = rest;
+    }
+    while let Some(rest) = COURTESY_AFTER
+        .iter()
+        .find_map(|words| without_end(text, words))
+    {
+        text = rest;
+    }
+    let said = RUN_PREFIXES
+        .iter()
+        .find_map(|verb| without_start(text, verb.trim_end()))?;
+    if saved(&unquote(said)) {
+        return Some(SkillCommand::Replay(unquote(said)));
+    }
+    let once = without_end(said, "again");
+    let mut names = [Some(said), once]
+        .into_iter()
+        .flatten()
+        .flat_map(|name| {
+            let bare = TASK_BEFORE
+                .iter()
+                .find_map(|words| without_start(name, words));
+            [Some(name), bare]
+        })
+        .flatten()
+        .map(unquote)
+        .filter(|name| saved(name));
+    match (names.next(), names.next()) {
+        (Some(name), None) => Some(SkillCommand::Replay(name)),
+        _ => None,
+    }
+}
+
+/// `text` after the whole words `words` that start it, in any case.
+fn without_start<'a>(text: &'a str, words: &str) -> Option<&'a str> {
+    let (start, rest) = text.split_at_checked(words.len())?;
+    let apart = |c: char| c.is_whitespace() || c == ',';
+    (start.eq_ignore_ascii_case(words) && rest.starts_with(apart))
+        .then(|| rest.trim_start_matches(apart))
+}
+
+/// `text` before the whole words `words` that end it, in any case.
+fn without_end<'a>(text: &'a str, words: &str) -> Option<&'a str> {
+    let (rest, end) = text.split_at_checked(text.len().checked_sub(words.len())?)?;
+    let apart = |c: char| c.is_whitespace() || c == ',';
+    (end.eq_ignore_ascii_case(words) && rest.ends_with(apart)).then(|| rest.trim_end_matches(apart))
 }
 
 /// `text` as a saved-task command in words: save, list, delete, or "run <name>" for a
@@ -1250,4 +1322,131 @@ impl Operator for ReplayOperator<'_> {
 /// Whether a saved task has this name, ignoring case, spacing and punctuation.
 pub fn is_saved(store: &dyn TaskStore, name: &str) -> bool {
     !parameter_key(name).is_empty() && store.task(name).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How `text` reads when tasks named `names` are saved.
+    fn read(text: &str, names: &[&str]) -> Option<SkillCommand> {
+        parse_command(text, |name| {
+            names
+                .iter()
+                .any(|saved| parameter_key(saved) == parameter_key(name))
+        })
+    }
+
+    fn replays(name: &str) -> Option<SkillCommand> {
+        Some(SkillCommand::Replay(name.into()))
+    }
+
+    #[test]
+    fn a_saved_task_runs_however_politely_it_is_asked_for() {
+        for text in [
+            "please run weekly note",
+            "Run weekly note, please.",
+            "Hey Howl, run weekly note",
+            "Could you please run weekly note for me?",
+            "run weekly note, thank you",
+            "run the weekly note",
+            "Run my \"weekly note\" please",
+            "run the saved task weekly note",
+            "run weekly note again",
+            "please replay the weekly note again, thanks",
+        ] {
+            assert_eq!(
+                read(text, &["weekly note"]),
+                replays("weekly note"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_that_says_anything_more_is_not_a_replay() {
+        for text in [
+            "please run weekly note for Tuesday",
+            "run the weekly note with Bob as the name",
+            "please run weekly note tomorrow",
+            "run weekly note again but skip the last step",
+            "please run weekly note and then send it",
+            "run the weekly note, then close Notepad",
+            "please don't run weekly note",
+            "could you not run weekly note",
+            "please run monthly note",
+            "please run weekly notes",
+            "run weekly note no thanks",
+            "how do I run weekly note please",
+            "please type run weekly note",
+            "please run",
+            "run the",
+            "run again",
+        ] {
+            assert_eq!(read(text, &["weekly note"]), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_run_is_read_through_courtesy() {
+        for text in [
+            "weekly note please",
+            "the weekly note",
+            "weekly note again",
+            "please forget weekly note",
+            "please delete saved task weekly note",
+            "please remember this as weekly note",
+        ] {
+            assert_eq!(read(text, &["weekly note"]), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_name_as_said_wins_and_two_that_fit_run_neither() {
+        let both = ["weekly note", "my weekly note"];
+        assert_eq!(
+            read("please run my weekly note", &both),
+            replays("my weekly note")
+        );
+        assert_eq!(read("run the weekly note", &both), replays("weekly note"));
+        assert_eq!(
+            read(
+                "run weekly note please",
+                &["weekly note", "weekly note please"]
+            ),
+            replays("weekly note please")
+        );
+        assert_eq!(
+            read(
+                "run weekly note again",
+                &["weekly note", "weekly note again"]
+            ),
+            replays("weekly note again")
+        );
+        assert_eq!(
+            read(
+                "run the weekly note again",
+                &["weekly note", "weekly note again"]
+            ),
+            None
+        );
+        assert_eq!(
+            read(
+                "please run weekly note",
+                &["weekly note", "please run weekly note"]
+            ),
+            replays("please run weekly note")
+        );
+    }
+
+    #[test]
+    fn a_polite_request_in_any_script_is_read_without_splitting_a_letter() {
+        assert_eq!(
+            read("please run été à Zürich", &["été à Zürich"]),
+            replays("été à Zürich")
+        );
+        for text in ["日本語", "é", "run é", "please run 日本語 please"] {
+            assert_eq!(read(text, &["weekly note"]), None, "{text}");
+        }
+    }
 }
