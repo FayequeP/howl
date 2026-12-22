@@ -109,6 +109,12 @@ class KnownWorkloads(unittest.TestCase):
         self.assertGreater(session["job"]["cpu_ms"], 450)
         self.assertGreater(session["job"]["unattributed_cpu_ms"], 400)
 
+    def test_processes_that_end_while_they_are_read_do_not_end_the_run(self):
+        code = "import subprocess\nfor _ in range(150): subprocess.run(['cmd', '/c', 'exit'])\n"
+        session = self.measure(code, "--interval-ms", "1")
+        self.assertEqual(self.ran.returncode, 0, self.ran.stderr)
+        self.assertGreaterEqual(session["job"]["processes"], 151)
+
     def test_the_model_server_is_measured_inside_howls_own_job(self):
         server, env = self.named_python("llama-server.exe")
         session = self.measure(NESTED.format(

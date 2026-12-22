@@ -48,9 +48,18 @@ def machine():
     }
 
 
+def has_exited(handle):
+    return _winapi.WaitForSingleObject(handle, 0) != RUNNING
+
+
 def role_of(handle):
+    """None when the process ended before its name could be read."""
     path = C.create_unicode_buffer(32768)
-    check(image_name(handle, 0, path, C.byref(W.DWORD(len(path)))))
+    if not image_name(handle, 0, path, C.byref(W.DWORD(len(path)))):
+        error = C.WinError(C.get_last_error())
+        if has_exited(handle):
+            return None
+        raise error
     name = path.value.rsplit("\\", 1)[-1].lower()
     if name.startswith("howl"):
         return "howl"
@@ -112,8 +121,9 @@ class Family:
                 continue
             inside = W.BOOL()
             check(in_job(handle, self.job, C.byref(inside)))
-            if inside:
-                self.running[pid] = handle, role_of(handle)
+            role = role_of(handle) if inside else None
+            if role:
+                self.running[pid] = handle, role
             else:
                 _winapi.CloseHandle(handle)
 
@@ -123,7 +133,7 @@ class Family:
         for pid, (handle, role) in list(self.running.items()):
             into = roles.setdefault(role, nothing())
             held = memory_of(handle)
-            exited = _winapi.WaitForSingleObject(handle, 0) != RUNNING
+            exited = has_exited(handle)
             used = cpu_ms(handle)
             into["cpu_ms"] += used
             if exited:
