@@ -307,7 +307,8 @@ local model runs on this PC and is on by default with 8 GB of memory or more
 (off below); it downloads only when you press Download. Howl sends no task
 data (such as your instructions or the window's controls) to a cloud service
 unless you switch on a cloud model; some of those also get screenshots (see
-[Models](#models)). ChatGPT sign-in contacts OpenAI only when you press it.
+[Models](#models)). ChatGPT sign-in starts only when you press it; after that,
+Howl can contact OpenAI on its own to renew it.
 When the local model is the one tasks use, Howl starts it in the background
 when Howl starts, so the first task need not wait for it; a task that comes
 sooner waits with "Loading the local model...", and Esc still stops it. Loading
@@ -585,8 +586,10 @@ task's name and its saved steps, including text they type.
 
 **Models...** shows a shorter notice for the chosen provider
 (`models::privacy_notice`) before switching it on. Immediately before each
-request the tray checks again that the task was not stopped and that its cloud
-model is still the one switched on; if not, the task ends and nothing more is sent.
+model request the tray checks again that the task was not stopped and that its
+cloud model is still the one switched on; if not, the task ends and no more task
+data is sent. An expiring ChatGPT sign-in is renewed before that check, so OpenAI
+can still get a renewal request, which carries the sign-in but no task data.
 
 **Keys and sign-ins** are stored in the current user's Windows Credential
 Manager (encrypted with DPAPI), never in the settings file or a log. A key is
@@ -646,10 +649,12 @@ audit log.
 
 The voice CLI sends no requests to a remote model unless you pass `--brain`.
 The tray sends task data to one only while a cloud model is on; [Models](#models)
-says what. It also goes online to download voice and local models and to sign in.
+says what. It also goes online to download voice and local models, to sign in and
+to renew a ChatGPT sign-in.
 Browser targets do connect to the browser over loopback HTTP and WebSocket, and
 `--url` sends that browser to any address you give it. The screen is captured
 by the manual `howl ocr` subcommand and, in the tray, for cloud models that get
-screenshots. With `--brain`, a remote provider receives the
+screenshots. With `--brain byok:...`, the remote provider receives the
 command text and element names after a token-based redaction that does not
-catch every personal detail.
+catch every personal detail. With `--brain local:...`, the server on this PC
+receives them without that redaction, and may pass them on to a cloud service.
