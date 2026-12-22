@@ -39,8 +39,8 @@ use howlpc::{
     planner::{
         ActState, Action, Aim, AimEnd, Approval, ApprovalRequest, Approver, Boundaries, Clock,
         Control, Evidence, Execution, Executor, Image, Impact, Inbox, Limits, Model, ModelError,
-        Observer, Op, Outcome, Point, Pointer, Prompt, Snapshot as Table, StepId, StepState, Stuck,
-        Task,
+        Observer, Op, Outcome, Point, Pointer, Prompt, Record, ReplyParser, Snapshot as Table,
+        StepId, StepState, Stuck, Task,
         notes::{self, Context, Notes, Recent},
         safety::{self, Slot},
     },
@@ -756,8 +756,10 @@ struct State<'d, 'p> {
     timeout: Duration,
     /// The user's own instructions, which alone show whether they named a control.
     words: String,
-    /// The text the task has typed so far.
+    /// The text the task has typed so far, and what a correction kept it from typing.
     typed: Typed,
+    /// The text the plan would type, which a correction may drop unsent.
+    planned: Vec<String>,
     /// The notes and recent tasks the planner was shown, kept out of the activity log.
     noted: Vec<String>,
     /// The program of the window the last switch went to, which the activity log names
@@ -2378,6 +2380,10 @@ impl Inbox for LoggedInbox<'_, '_, '_, '_> {
         let mut state = self.state.borrow_mut();
         let program = state.program();
         state.corrected_in.push(program);
+        // Whatever it drops is never typed, so nothing else would hide it.
+        for text in std::mem::take(&mut state.planned) {
+            state.typed.keep(&text);
+        }
         (state.people.log)(Entry::correction());
         Some(text)
     }
@@ -2419,7 +2425,7 @@ impl Model for Gate<'_, '_, '_, '_> {
             .image
             .as_ref()
             .map(|image| (image.width, image.height));
-        self.model.reply_if(prompt, &mut || {
+        let mut reply = self.model.reply_if(prompt, &mut || {
             let mut state = state.borrow_mut();
             if state.stopped() {
                 return false;
@@ -2435,7 +2441,26 @@ impl Model for Gate<'_, '_, '_, '_> {
                 (state.people.log)(Entry::screenshot(window, width, height));
             }
             true
-        })
+        });
+        let mut parser = ReplyParser::new();
+        Box::new(std::iter::from_fn(move || {
+            let part = reply.next();
+            match &part {
+                Some(Ok(text)) => parser.push(text),
+                Some(Err(_)) => {}
+                None => parser.finish(),
+            }
+            while let Some(Ok(line)) = parser.next_record() {
+                if let Record::Act(Action {
+                    op: Op::Type { text, .. },
+                    ..
+                }) = line.record
+                {
+                    state.borrow_mut().planned.push(text);
+                }
+            }
+            part
+        }))
     }
 }
 
@@ -3422,6 +3447,7 @@ pub fn run(
         timeout,
         words: planned.task.user_instructions().join("\n"),
         typed: std::mem::take(&mut planned.typed),
+        planned: planned_text(&planned.task),
         noted: planned.noted.clone(),
         corrected_in: std::mem::take(&mut planned.corrected_in),
         seeing: Seeing::default(),
@@ -3469,17 +3495,7 @@ pub fn run(
     };
     // What the steps meant to type, whether or not they were sent: a value
     // refused or never reached is not in the typed values the maskers know.
-    let meant: Vec<String> = planned
-        .task
-        .queue()
-        .acts()
-        .iter()
-        .filter_map(|act| match &act.action.op {
-            Op::Type { text, .. } => Some(text.trim().to_owned()),
-            _ => None,
-        })
-        .filter(|text| !text.is_empty())
-        .collect();
+    let meant = planned_text(&planned.task);
     // The maskers the pill and the log use, applied before anything is cut.
     let mask = |text: &str| {
         let mut text = activity_log::mask_noted(&typed.hide(text), &planned.noted);
@@ -3549,6 +3565,19 @@ pub fn run(
                 .all(|at| at.as_deref().map(process_stem).as_ref() == Some(app))
         });
     ended
+}
+
+/// The text of every typing action `task` planned, whether or not it was typed.
+fn planned_text(task: &Task) -> Vec<String> {
+    task.queue()
+        .acts()
+        .iter()
+        .filter_map(|act| match &act.action.op {
+            Op::Type { text, .. } => Some(text.trim().to_owned()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect()
 }
 
 /// [`safety::describe`] as the words kept after a question: no text an action would
@@ -4735,6 +4764,13 @@ mod tests {
             };
             if self.refuses == Some(name.as_str()) {
                 return Err(ActionError::Refused);
+            }
+            if let Operation::SetValue(text) = &action.operation
+                && let Some((id, ..)) = self.at(action.target)
+            {
+                let id = *id;
+                self.texts.retain(|(holder, _)| *holder != id);
+                self.texts.push((id, text.clone()));
             }
             self.log.borrow_mut().push(format!("{verb} {name}"));
             if self.typing_fails_after_delivery
@@ -6243,6 +6279,94 @@ mod tests {
             "{}",
             correcting.inner.prompts[2].user
         );
+    }
+
+    /// What each named field of the first window holds, read back from the desk.
+    fn field_values<const N: usize>(rig: &mut Rig, names: [&str; N]) -> [String; N] {
+        let window = &mut rig.desk.windows[0];
+        let elements = window.snapshot().elements;
+        names.map(|name| {
+            let field = elements.iter().find(|element| element.name == name);
+            window.value(field.unwrap().reference).unwrap()
+        })
+    }
+
+    /// An inspect counts only once its screenshot is shown, which can be after a
+    /// correction dropped the rest of its step. The step is then still unfinished,
+    /// whether the rest was written in the inspect's reply or in a later one.
+    #[test]
+    fn an_inspect_confirmed_after_a_correction_leaves_the_rest_of_its_step_to_do() {
+        let inspect = r#"{"act":1,"step":2,"do":"inspect"}"#;
+        let clear = r#"{"act":2,"step":1,"do":"click","control":4}"#;
+        let name =
+            |act: u32| format!(r#"{{"act":{act},"step":2,"do":"type","control":1,"text":"Asha"}}"#);
+        let email = |act: u32| {
+            format!(r#"{{"act":{act},"step":3,"do":"type","control":2,"text":"a@example.com"}}"#)
+        };
+        let goal = r#"{"step":2,"goal":"Look at the form and enter Asha"}"#;
+        let (second, third) = (name(2), name(3));
+        let same_reply: &[&[&str]] = &[&[goal, inspect, &second]];
+        let later_reply: &[&[&str]] = &[
+            &[r#"{"step":1,"goal":"The form is clear"}"#, goal, inspect],
+            &[clear, &third],
+        ];
+        // The poll that comes right before the name would be typed.
+        for (before, poll) in [(same_reply, 3), (later_reply, 5)] {
+            let act = if poll == 3 { 3 } else { 4 };
+            let (added, rest) = (email(act), name(act + 1));
+            let done = r#"{"done":"Filled in the form."}"#;
+            for corrected in [false, true] {
+                let mut rig = Rig::new();
+                rig.desk.canvas = Some(Canvas::blank(800, 600));
+                let mut planned = task("Look at the form and fill in Asha as name");
+                let asked: &[&[&str]] = &[&[r#"{"ask":"Which form?"}"#]];
+                rig.run(&mut planned, &mut model(asked), true, usize::MAX);
+                planned.instruct("the form on screen");
+                let mut replies = before.to_vec();
+                let added: &[&str] = &[&added, done];
+                let again: &[&str] = &[&rest, done];
+                let last: &[&str] = &[done];
+                replies.push(added);
+                if corrected {
+                    replies.push(again);
+                }
+                replies.push(last);
+                let mut script = model(&replies).seeing();
+                let words = [(poll, "also fill in email a@example.com")];
+                let mut inbox = howlpc::planner::fakes::ScriptedInbox::new(
+                    &trace(),
+                    if corrected { &words } else { &[] },
+                );
+                let ended = rig.run_inbox(
+                    &mut planned,
+                    &mut script,
+                    Answer::Approved,
+                    usize::MAX,
+                    &mut inbox,
+                    &CorrectionLine::default(),
+                );
+
+                let case = format!(
+                    "poll {poll}, corrected {corrected}: {}",
+                    ended.result.message
+                );
+                assert_eq!(
+                    field_values(&mut rig, ["Name", "Email"]),
+                    ["Asha", "a@example.com"],
+                    "{case}: {:?}",
+                    script.prompts.last().unwrap().user
+                );
+                assert_eq!(
+                    ended.result.outcome,
+                    StepOutcome::Completed(Verification::Verified),
+                    "{case}"
+                );
+                for field in ["into Name", "into Email"] {
+                    let typed = rig.actions().iter().filter(|a| a.contains(field)).count();
+                    assert_eq!(typed, 1, "{case}: {field} once");
+                }
+            }
+        }
     }
 
     /// An approval ends with the action it was given for: planned again after a
@@ -10332,6 +10456,128 @@ mod tests {
         let mut model = model(&[&[r#"{"done":"Reviewed."}"#]]);
         Rig::new().run(&mut next, &mut model, true, usize::MAX);
         model.prompts[0].user.clone()
+    }
+
+    /// A value a correction kept from being typed is as private as one that was typed:
+    /// no place that keeps or shows words of the task has it, a later log line included.
+    #[test]
+    fn a_value_a_correction_dropped_stays_hidden_everywhere_the_task_leaves_words() {
+        // The correction comes at the outline of the value, or before it, when the value
+        // waits behind another action.
+        for waits_behind in [false, true] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Contact",
+                &[(Role::Edit, "Name"), (Role::Button, "FeatherStone")],
+                &rig.log,
+            );
+            let mut planned = task("Use FeatherStone as the name");
+            if waits_behind {
+                // Nothing plays until the reply after an answer has ended, so the whole
+                // plan waits.
+                let ask: &[&[&str]] = &[&[r#"{"ask":"On this form?"}"#]];
+                rig.run(&mut planned, &mut model(ask), true, usize::MAX);
+                planned.instruct("on this form");
+            }
+            let first: &[&str] = if waits_behind {
+                &[
+                    r#"{"act":1,"step":1,"do":"click","control":2}"#,
+                    r#"{"act":2,"step":2,"do":"type","control":1,"text":"FeatherStone"}"#,
+                ]
+            } else {
+                &[r#"{"act":2,"step":2,"do":"type","control":1,"text":"FeatherStone"}"#]
+            };
+            let click = if waits_behind {
+                r#"{"act":3,"step":1,"do":"click","control":2}"#
+            } else {
+                r#"{"act":3,"step":3,"do":"click","control":2}"#
+            };
+            let mut script = model(&[
+                first,
+                &[r#"{"cancel":2}"#, click],
+                &[
+                    r#"{"act":4,"step":4,"do":"type","control":1,"text":"CoralLake"}"#,
+                    r#"{"done":"Changed FeatherStone to CoralLake"}"#,
+                ],
+            ]);
+            let line = CorrectionLine::default();
+            rig.correction = Some((line.clone(), 1, "no, CoralLake".into()));
+            let ended = rig.run_inbox(
+                &mut planned,
+                &mut script,
+                Answer::Approved,
+                usize::MAX,
+                &mut line.clone(),
+                &line,
+            );
+
+            assert_eq!(field_values(&mut rig, ["Name"]), ["CoralLake"]);
+            let next = next_prompt(&planned, &ended);
+            let mut leaks = Vec::new();
+            for (sink, text) in [
+                ("pill", ended.pill.unwrap()),
+                ("answer", ended.answer.unwrap()),
+                ("request", ended.request),
+                ("ending", ended.ending),
+                ("remembered", remembered(&planned, &ended.result).unwrap()),
+                ("next prompt", next),
+                ("log", rig.log_lines().join("\n")),
+            ] {
+                for value in ["FeatherStone", "CoralLake"] {
+                    if text.contains(value) {
+                        leaks.push((sink, value));
+                    }
+                }
+            }
+            assert_eq!(leaks, [], "waits behind {waits_behind}");
+        }
+    }
+
+    /// The dropped value is hidden however the plan came to hold it: planned before the
+    /// user answered a question, or on a reply's last line, which no newline ends.
+    #[test]
+    fn a_dropped_value_stays_hidden_whichever_reply_planned_it() {
+        let value = r#"{"act":1,"step":1,"do":"type","control":1,"text":"FeatherStone"}"#;
+        for before_an_answer in [false, true] {
+            let mut rig = Rig::new();
+            let mut planned = task("Use FeatherStone as the name");
+            let mut script = ScriptedModel::new(&trace());
+            if before_an_answer {
+                let ask: &[&[&str]] = &[&[r#"{"ask":"On this form?"}"#]];
+                rig.run(&mut planned, &mut model(ask), true, usize::MAX);
+                planned.instruct("on this form");
+                let waits: &[&[&str]] = &[&[value, r#"{"ask":"Anything else?"}"#]];
+                rig.run(&mut planned, &mut model(waits), true, usize::MAX);
+                planned.instruct("nothing else");
+            } else {
+                script = script.chunks(&[value]);
+            }
+            let mut script = script.lines(&[
+                r#"{"act":2,"step":1,"do":"type","control":1,"text":"CoralLake"}"#,
+                r#"{"done":"Changed FeatherStone to CoralLake"}"#,
+            ]);
+            let words = [(if before_an_answer { 1 } else { 2 }, "no, CoralLake")];
+            let ended = rig.run_inbox(
+                &mut planned,
+                &mut script,
+                Answer::Approved,
+                usize::MAX,
+                &mut howlpc::planner::fakes::ScriptedInbox::new(&trace(), &words),
+                &CorrectionLine::default(),
+            );
+
+            assert_eq!(field_values(&mut rig, ["Name"]), ["CoralLake"]);
+            for text in [
+                next_prompt(&planned, &ended),
+                remembered(&planned, &ended.result).unwrap(),
+                ended.pill.unwrap(),
+            ] {
+                assert!(
+                    !text.contains("FeatherStone"),
+                    "before an answer {before_an_answer}: {text}"
+                );
+            }
+        }
     }
 
     #[test]

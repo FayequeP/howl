@@ -419,9 +419,7 @@ impl StepQueue {
             if left.acts.is_empty() {
                 self.superseded.push(step);
             } else if left.state == StepState::Queued {
-                left.state = StepState::Failed(format!(
-                    "a later instruction came before act {act} played; what played before it stays done, so plan only the rest"
-                ));
+                left.state = cut_short(act);
             }
         }
     }
@@ -442,7 +440,8 @@ impl StepQueue {
     }
 
     /// Confirm an action Howl could see only later, such as an inspect once its
-    /// screenshot was shown: its step continues as if it had been confirmed at once.
+    /// screenshot was shown: its step continues as if it had been confirmed at once. When
+    /// the actions after it were dropped meanwhile, the step is held for them instead.
     pub fn confirm(&mut self, id: ActId, seen: String) {
         let Some(act) = self.act_mut(id) else {
             return;
@@ -452,11 +451,18 @@ impl StepQueue {
         }
         act.state = ActState::Verified(seen);
         let step = act.action.step;
+        let dropped = self
+            .acts
+            .iter()
+            .find(|act| {
+                act.action.step == step && act.action.id > id && act.state == ActState::Dropped
+            })
+            .map(|act| act.action.id);
         if let Some(step) = self.step_mut(step)
             && step.state == StepState::Unverified
             && step.acts.contains(&id)
         {
-            step.state = StepState::Queued;
+            step.state = dropped.map_or(StepState::Queued, cut_short);
         }
     }
 
@@ -642,6 +648,14 @@ impl StepQueue {
         }
         lines.join("\n")
     }
+}
+
+/// The state of a step that had begun when its action `act` was dropped: held, so the
+/// rest of it is not taken as done.
+fn cut_short(act: ActId) -> StepState {
+    StepState::Failed(format!(
+        "act {act} was dropped before it played; what played before it stays done, so plan only the rest"
+    ))
 }
 
 /// How far apart, in pixels of the window's client area, a point action and its retry

@@ -654,6 +654,15 @@ impl Typed {
         }
     }
 
+    /// Remember `text`, which the run meant to type and never sent: it is hidden as typed
+    /// text is, and ends no run of keys.
+    pub fn keep(&mut self, text: &str) {
+        let text = text.trim();
+        if !text.is_empty() {
+            self.values.push(known(text));
+        }
+    }
+
     /// Remember the text `operation` may have typed in a step that ended with `outcome`:
     /// all of it when the step ran, and every start of it when Windows took only part of
     /// it. A step that sent nothing is not remembered, so it ends no run of keys. One
