@@ -156,11 +156,15 @@ fn on_system_voice(serve: &dyn Fn(&dyn Voice)) {
 fn serve(work: &Receiver<Command>, replies: &Replies, voice: &dyn Voice) {
     let mut current = 0;
     loop {
-        // Each command replaces the one before it, so only the last one waiting counts:
-        // a reply stopped or replaced before its turn is never heard.
-        let command = work
-            .recv_timeout(PUMP)
-            .map(|first| work.try_iter().last().unwrap_or(first));
+        // Only the last command waiting counts: a reply stopped or replaced before its
+        // turn is never heard. A stop is carried out first, because cutting off can take
+        // a while and the reply behind it may be stopped by then.
+        let command = match work.recv_timeout(PUMP) {
+            Ok(Command::Say(reply, text)) => {
+                Ok(work.try_iter().last().unwrap_or(Command::Say(reply, text)))
+            }
+            other => other,
+        };
         match command {
             // Asking the voice to speak is not playback: a reply plays only once the
             // voice's own running state says so, in the poll below.
@@ -338,12 +342,18 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_stopped_before_its_turn_is_never_said() {
+    fn a_reply_stopped_while_the_last_one_is_cut_off_is_never_said() {
         let (speech, voice) = slow_voice();
-        voice.hold(true);
         speech.say("Done.");
-        until("the voice is busy", || voice.cutting.load(Ordering::SeqCst));
+        until("the first reply is said", || voice.said() == ["Done."]);
+
+        voice.hold(true);
+        // A new reply stops the last one, then speaks, as the tray does.
+        speech.stop();
         speech.say("Here it is.");
+        until("the cut-off starts", || {
+            voice.cutting.load(Ordering::SeqCst)
+        });
         speech.stop();
         voice.hold(false);
         // Dropping the last handle ends the speech thread once its work is done.
