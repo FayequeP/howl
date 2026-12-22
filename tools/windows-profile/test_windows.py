@@ -77,6 +77,19 @@ class KnownWorkloads(unittest.TestCase):
             self.assertLess(peak, 400 * MIB, field)
         self.assertGreater(session["job"]["peak_commit"], 300 * MIB)
 
+    def test_a_mapped_file_is_in_the_working_set_and_not_in_commit(self):
+        weights = self.folder / "weights"
+        weights.write_bytes(bytes(200 * MIB))
+        session = self.measure(
+            f"import mmap, time\nview = mmap.mmap(open({str(weights)!r}, 'rb').fileno(), 0, access=mmap.ACCESS_READ)\n"
+            "sum(view[at] for at in range(0, len(view), 4096))\ntime.sleep(1)\n"
+        )
+        seen = [s["roles"]["other"] for s in session["samples"] if "other" in s["roles"]]
+        self.assertGreater(max(role["working_set"] for role in seen), 200 * MIB)
+        self.assertLess(max(role["commit"] for role in seen), 100 * MIB)
+        if seen[0]["private_working_set"] is not None:
+            self.assertLess(max(role["private_working_set"] for role in seen), 100 * MIB)
+
     def test_cpu_time_is_the_time_the_work_used(self):
         session = self.measure(spawn(BURN.format(seconds=2)))
         self.assertGreater(session["job"]["cpu_ms"], 1900)
