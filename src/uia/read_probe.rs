@@ -1,5 +1,5 @@
 //! Scratch measurement for ZIPL-411. Not for main.
-#![allow(clippy::collapsible_if)]
+#![allow(clippy::all)]
 use super::*;
 use crate::actions::gesture::{GestureExecutor, MenuSource};
 use std::io::Write;
