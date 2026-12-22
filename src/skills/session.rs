@@ -1280,11 +1280,8 @@ const BEFORE_NAME: [&str; 3] = ["the", "my", "saved task"];
 fn polite_replay(text: &str, store: &dyn TaskStore) -> Option<String> {
     let text = text.trim().trim_end_matches(['.', '?', '!']);
     let request = successors(Some(text), |text| without_start(text, &COURTESY_BEFORE)).last()?;
-    let said = without_start(request, &["run", "replay"]).or_else(|| {
-        // "do not run X" is a no, not a request to do "not run X".
-        without_start(request, &["do"])
-            .filter(|said| without_start(said, &["not", "never"]).is_none())
-    })?;
+    let said = without_start(request, &["run", "replay"])
+        .or_else(|| without_start(request, &["do"]).filter(|said| !starts_with_a_no(said)))?;
     let known = |name| {
         let name = without_quotes(name);
         store.task(name).map(|task| (name, &task.name))
@@ -1296,6 +1293,23 @@ fn polite_replay(text: &str, store: &dyn TaskStore) -> Option<String> {
         fits.next().filter(|_| fits.next().is_none())
     })?;
     same_as_written(name, stored).then(|| stored.clone())
+}
+
+/// Whether what follows "do" begins with "not" or "never", whatever punctuation is around
+/// it: "do not: run X" is a no, not a request to do "not: run X". One quoted name is still
+/// a name.
+fn starts_with_a_no(said: &str) -> bool {
+    const QUOTES: [char; 6] = ['"', '\'', '\u{201c}', '\u{201d}', '\u{2018}', '\u{2019}'];
+    let quoted = said.starts_with(QUOTES) && said.matches(QUOTES).count() == 2;
+    let first = said
+        .split(|c: char| !c.is_alphanumeric())
+        .find(|word| !word.is_empty());
+    !quoted
+        && first.is_some_and(|word| {
+            ["not", "never"]
+                .iter()
+                .any(|no| word.eq_ignore_ascii_case(no))
+        })
 }
 
 /// Whether two names differ only in case, spacing and the end of a sentence. The store
@@ -1611,6 +1625,38 @@ mod tests {
             "Please DO NOT run weekly note, thanks",
         ] {
             assert!(runs(text, &[name]).is_empty(), "{text}");
+        }
+        for (text, name) in [
+            ("please do not: run weekly note", "not: run weekly note"),
+            (
+                "please do not\u{2014}run weekly note",
+                "not\u{2014}run weekly note",
+            ),
+            ("please do *not* run weekly note", "*not* run weekly note"),
+            (
+                "please do \u{2014} not run weekly note",
+                "\u{2014} not run weekly note",
+            ),
+            ("please do NEVER; run weekly note", "never; run weekly note"),
+            (
+                "please do \"not\" run \"weekly note\"",
+                "not\" run \"weekly note",
+            ),
+        ] {
+            assert!(runs(text, &[name]).is_empty(), "{text}");
+        }
+        for (text, name) in [
+            ("please run not: run weekly note", "not: run weekly note"),
+            ("please do \"not: run weekly note\"", "not: run weekly note"),
+            (
+                "please do \"*not* run weekly note\", thanks",
+                "*not* run weekly note",
+            ),
+            ("please do notes: weekly", "notes: weekly"),
+            ("please do nothing new", "nothing new"),
+            ("do not: run weekly note", "not: run weekly note"),
+        ] {
+            assert_eq!(runs(text, &[name]), [name], "{text}");
         }
         assert!(runs("please do never mind", &["never mind"]).is_empty());
         assert_eq!(runs("please run not run weekly note", &[name]), [name]);
