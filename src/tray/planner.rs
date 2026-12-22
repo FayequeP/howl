@@ -2509,7 +2509,7 @@ pub struct PlanTask {
     /// What the task is remembered by for the next tasks' planner: the user's
     /// request, or for a task that finishes a saved task, that task's name.
     request: String,
-    /// The notes and recent tasks its planner is shown, which the activity log keeps out.
+    /// Every note its planner was given so far, which the activity log keeps out.
     noted: Vec<String>,
     /// See [`State::corrected_in`].
     corrected_in: Vec<Option<String>>,
@@ -2529,8 +2529,14 @@ impl PlanTask {
     }
 
     /// The user's notes and recent tasks for the task's planner (see [`Task::set_context`]).
+    /// They replace what it was given before, but the log keeps out the words of both: the
+    /// steps left may still hold those of a note since changed or deleted.
     pub fn set_context(&mut self, context: Context) {
-        self.noted = context.texts();
+        for text in context.texts() {
+            if !self.noted.contains(&text) {
+                self.noted.push(text);
+            }
+        }
         self.task.set_context(context);
     }
 
@@ -18695,6 +18701,100 @@ mod tests {
         }
         log.offer(1, "synth");
         assert_eq!(log.taught_app(1), None);
+    }
+
+    #[test]
+    fn a_rule_forgotten_or_edited_while_a_question_waits_stays_out_of_the_log() {
+        use crate::{activity_log::ActivityLog, notes_window};
+        let dir = notes_dir("mask-lifetime");
+        let file = NotesFile::at(dir.join("notes.json"));
+        let opens = r#"{"act":1,"step":1,"do":"open","app":"AcmeFolio","confirm":"Open it?"}"#;
+        // What the log file holds of the task, read back from the disk.
+        let logged = |rig: &Rig| {
+            let path = dir.join("activity.log");
+            let log = ActivityLog::new(Some(path.clone()));
+            for entry in rig.logged.borrow().iter() {
+                log.append(entry).unwrap();
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            text
+        };
+        // With no rule the same step is logged by its name: there is a word to hide.
+        let mut rig = synth_rig();
+        rig.run(
+            &mut task("prepare the report in my usual app"),
+            &mut model(&[&[r#"{"step":1,"goal":"AcmeFolio is open"}"#, opens]]),
+            false,
+            usize::MAX,
+        );
+        let plain = logged(&rig);
+        assert!(plain.contains("AcmeFolio"), "{plain}");
+
+        type Change = fn(&NotesFile);
+        let changes: [(&str, Change); 4] = [
+            ("kept", |_| {}),
+            ("forgotten", |file| {
+                notes_window::forget(file, "synth").unwrap();
+            }),
+            ("edited", |file| {
+                save_rule(file, "synth", "synth", "Use the second printer").unwrap();
+            }),
+            ("a deleted note", |file| {
+                notes_window::delete(file, "synth").unwrap();
+            }),
+        ];
+        for (name, change) in changes {
+            for approve in [false, true] {
+                let mut notes = Notes::default();
+                if name == "a deleted note" {
+                    notes.set_app("synth", "Use AcmeFolio for reports").unwrap();
+                } else {
+                    save_rule(&file, "synth", "synth", "Use AcmeFolio for reports").unwrap();
+                    notes = file.load().unwrap();
+                }
+                file.save(&notes).unwrap();
+                let mut rig = synth_rig();
+                let mut planned = task("prepare the report in my usual app");
+                let choice = Choice::Local(&QWEN3_5_4B);
+                assert!(planned.inform(&choice, notes, Vec::new()));
+                let mut first = model(&[&[
+                    r#"{"step":1,"goal":"AcmeFolio is open"}"#,
+                    r#"{"ask":"Use the default app?"}"#,
+                ]]);
+                assert!(rig.run(&mut planned, &mut first, false, usize::MAX).asked);
+
+                let mut asked = Asked::default();
+                asked.keep(1, planned, Instant::now());
+                change(&file);
+                let mut planned = asked.take(1, true, Instant::now()).unwrap();
+                planned.instruct("yes, that one");
+                assert!(planned.inform(&choice, file.load().unwrap(), Vec::new()));
+                let mut second = model(&[&[opens]]);
+                let ended = rig.run(&mut planned, &mut second, approve, usize::MAX);
+
+                let prompt = &second.prompts[0].user;
+                assert!(prompt.contains("AcmeFolio is open"), "{name}: {prompt}");
+                assert_eq!(
+                    prompt.contains("Use AcmeFolio for reports"),
+                    name == "kept",
+                    "{name}: only what is saved now is given: {prompt}"
+                );
+                assert_eq!(rig.questions.len(), 1, "{name}: the open still asks");
+                if !approve {
+                    assert!(rig.actions().is_empty(), "{name}: a no opens nothing");
+                }
+                let saved = logged(&rig);
+                assert!(saved.contains(activity_log::NOTE_TEXT), "{name}: {saved}");
+                for kept in [Some(saved), ended.note, Some(ended.ending), ended.pill] {
+                    assert!(
+                        kept.iter().all(|text| !text.contains("AcmeFolio")),
+                        "{name}, approved: {approve}: {kept:?}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

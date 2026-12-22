@@ -7783,4 +7783,151 @@ $form.Height = 320
         }
         let _ = file.save(&Default::default());
     }
+
+    /// The Notes window as the run view opens it, laid out for each of these work areas
+    /// and scales: the whole window is in the work area, every control is inside it, Tab
+    /// reaches each one in reading order, and Alt+S saves.
+    /// The last case is this screen's own work area and scale.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn every_notes_control_is_reachable_on_short_and_scaled_screens() {
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::GetFocus,
+            WindowsAndMessaging::{
+                GW_CHILD, GW_HWNDNEXT, GetNextDlgTabItem, GetSystemMetrics, GetWindow,
+                SM_CXMAXTRACK, WM_SYSCHAR,
+            },
+        };
+        let _stop = stop_test();
+        let mut app = test_app();
+        let file = notes_window::file().expect("a test's notes file");
+        let dir = PathBuf::from("target/app-window-renders");
+        for case in [
+            Some((1920, 1080, 96)),
+            Some((1366, 768, 120)),
+            Some((1280, 720, 144)),
+            Some((1920, 1080, 168)),
+            None,
+        ] {
+            file.save(&Default::default()).unwrap();
+            let (name, work, dpi) = match case {
+                Some((width, height, dpi)) => {
+                    // Windows makes no window wider than this, whatever is asked for.
+                    let widest = unsafe { GetSystemMetrics(SM_CXMAXTRACK) };
+                    if notes_window::WIDE.size[0] * dpi / 96 > widest {
+                        println!("{width}x{height}-{dpi}: not run, this screen is too narrow");
+                        continue;
+                    }
+                    let work = [0, 0, width, height - 48 * dpi / 96];
+                    notes_window::show_in(Some("synth"), true, dpi, work);
+                    (format!("{width}x{height}-{dpi}"), work, dpi)
+                }
+                None => {
+                    notes_window::review("synth");
+                    let mut work = RECT::default();
+                    unsafe {
+                        SystemParametersInfoW(
+                            SPI_GETWORKAREA,
+                            0,
+                            Some(&mut work as *mut RECT as *mut _),
+                            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                        )
+                    }
+                    .unwrap();
+                    let work = [work.left, work.top, work.right, work.bottom];
+                    ("own".to_owned(), work, unsafe { GetDpiForSystem() } as i32)
+                }
+            };
+            deliver(&mut app);
+            let [window, status, named, rule, note, save] =
+                notes_window::controls().expect("the Notes window");
+            let mut frame = RECT::default();
+            let mut client = RECT::default();
+            unsafe {
+                GetWindowRect(window, &mut frame).unwrap();
+                GetClientRect(window, &mut client).unwrap();
+            }
+            println!("{name}: dpi {dpi}, work {work:?}, window {frame:?}, client {client:?}");
+            assert!(
+                frame.left >= work[0]
+                    && frame.top >= work[1]
+                    && frame.right <= work[2]
+                    && frame.bottom <= work[3],
+                "{name}: {frame:?} in {work:?}"
+            );
+            let mut origin = POINT::default();
+            let _ = unsafe { ClientToScreen(window, &mut origin) };
+            let place = |child: HWND| {
+                let mut at = RECT::default();
+                unsafe { GetWindowRect(child, &mut at) }.unwrap();
+                [
+                    at.left - origin.x,
+                    at.top - origin.y,
+                    at.right - origin.x,
+                    at.bottom - origin.y,
+                ]
+            };
+            let mut child = unsafe { GetWindow(window, GW_CHILD) };
+            let mut seen = 0;
+            while let Ok(control) = child {
+                let [left, top, right, bottom] = place(control);
+                assert!(
+                    left >= 0 && top >= 0 && right <= client.right && bottom <= client.bottom,
+                    "{name}: a control at {:?} in {client:?}",
+                    [left, top, right, bottom]
+                );
+                seen += 1;
+                child = unsafe { GetWindow(control, GW_HWNDNEXT) };
+            }
+            assert!(seen >= 14, "{name}: {seen} controls");
+            assert_eq!(unsafe { GetFocus() }, rule, "{name}: ready for the rule");
+            assert_eq!(unsafe { window_text(status) }, notes_window::REVIEW);
+            let mut order = vec![named];
+            loop {
+                let last = *order.last().unwrap();
+                let next = unsafe { GetNextDlgTabItem(window, Some(last), false) }.unwrap();
+                if next == named {
+                    break;
+                }
+                order.push(next);
+                assert!(order.len() <= 8, "{name}: Tab never comes back");
+            }
+            assert_eq!(order.len(), 8, "{name}: Tab reaches every control");
+            assert_eq!((order[2], order[3], order[6]), (note, rule, save), "{name}");
+            crate::models_picker::save_window_png(window, &dir, &format!("notes-{name}"))
+                .expect("the render");
+
+            let alt = |key: char| {
+                let message = MSG {
+                    hwnd: unsafe { GetFocus() },
+                    message: WM_SYSCHAR,
+                    wParam: WPARAM(key as usize),
+                    lParam: LPARAM(1 << 29),
+                    ..Default::default()
+                };
+                unsafe { IsDialogMessageW(window, &message) }.as_bool()
+            };
+            unsafe {
+                let _ = SetFocus(Some(save));
+            }
+            // Wine's dialog manager moves nothing for a label's key in a window that is not
+            // a dialog, so what this screen does is only shown.
+            alt('p');
+            println!(
+                "{name}: Alt+P moves to the rule: {}",
+                unsafe { GetFocus() } == rule
+            );
+            unsafe { set_text(rule, "Use Print Preview") };
+            assert!(alt('s'));
+            deliver(&mut app);
+            assert_eq!(
+                file.load().unwrap().preferences("synth"),
+                Some("Use Print Preview"),
+                "{name}: Alt+S"
+            );
+            unsafe { SendMessageW(window, WM_CLOSE, None, None) };
+        }
+        let _ = file.save(&Default::default());
+    }
 }
