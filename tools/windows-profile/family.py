@@ -9,7 +9,7 @@ from time import perf_counter, time
 import _winapi
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks" / "low-spec"))
-from job_probe import (  # noqa: E402
+from job_probe import (
     SIZE, Accounting, Limits, Memory, api, assign, check, create_job, k32,
     memory, query_job, resume, set_job, terminate,
 )
@@ -75,6 +75,10 @@ def memory_of(handle):
     raise C.WinError(C.get_last_error())
 
 
+def nothing(cpu=0):
+    return {"processes": 0, "cpu_ms": cpu, "working_set": 0, "private_working_set": 0, "commit": 0}
+
+
 class Family:
     """Every process in a job. A handle is held until its process has exited,
     so its last CPU time is read and its id cannot be reused before that."""
@@ -115,14 +119,9 @@ class Family:
 
     def sample(self):
         self.find_new()
-        roles = {
-            role: {"processes": 0, "cpu_ms": cpu, "working_set": 0, "private_working_set": 0, "commit": 0}
-            for role, cpu in self.exited_cpu.items()
-        }
+        roles = {role: nothing(cpu) for role, cpu in self.exited_cpu.items()}
         for pid, (handle, role) in list(self.running.items()):
-            into = roles.setdefault(
-                role, {"processes": 0, "cpu_ms": 0, "working_set": 0, "private_working_set": 0, "commit": 0},
-            )
+            into = roles.setdefault(role, nothing())
             held = memory_of(handle)
             exited = _winapi.WaitForSingleObject(handle, 0) != RUNNING
             used = cpu_ms(handle)
@@ -173,7 +172,7 @@ def run(command, interval_ms, timeout=None, stop_after=None):
 
         def sample():
             at = (perf_counter() - start) * 1000
-            samples.append({"at_ms": round(at, 1), "roles": family.sample()})
+            samples.append({"at_ms": round(at), "roles": family.sample()})
 
         start, started_unix_ms = perf_counter(), time() * 1000
         sample()

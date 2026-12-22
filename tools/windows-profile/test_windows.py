@@ -90,6 +90,11 @@ class KnownWorkloads(unittest.TestCase):
         if seen[0]["private_working_set"] is not None:
             self.assertLess(max(role["private_working_set"] for role in seen), 100 * MIB)
 
+    def test_a_trial_may_end_exactly_with_its_session(self):
+        session = self.measure(HOLD.format(mib=1, seconds=0.2))
+        times = [session["started_unix_ms"], *(s["at_ms"] for s in session["samples"])]
+        self.assertTrue(all(type(at) is int for at in times), "fractions do not survive adding a Unix time")
+
     def test_cpu_time_is_the_time_the_work_used(self):
         session = self.measure(spawn(BURN.format(seconds=2)))
         self.assertGreater(session["job"]["cpu_ms"], 1900)
