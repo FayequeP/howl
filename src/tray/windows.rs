@@ -196,6 +196,8 @@ const STOP_JOB: usize = 117;
 const RUN_BACKGROUND: usize = 118;
 const DRIVE_MODE: usize = 115;
 const NOTES: usize = 116;
+/// The run view's "Remember for next time...", with the run's id; not a menu item.
+const REMEMBER: usize = 119;
 const SPEAK_REPLIES: usize = 120;
 const OPEN_MIC: usize = 135;
 const LIVE: usize = 155;
@@ -3085,6 +3087,13 @@ impl App {
                 OPEN_HOWL => self.open_app_window(),
                 SETTINGS => self.open_settings(),
                 NOTES => notes_window::open(self.user_window().map(|target| target.hwnd)),
+                // Only the app is taken from the run: the user writes the rule.
+                REMEMBER => {
+                    let app = self.runs.lock().taught_app(param as u64);
+                    if let Some(app) = app {
+                        notes_window::review(&app);
+                    }
+                }
                 SETUP => self.open_wizard(decode_setup_step(param)),
                 WIZ_PRIMARY => self.wizard_primary_action(),
                 WIZ_SECONDARY => self.wizard_secondary_action(),
@@ -3206,6 +3215,9 @@ impl App {
             },
             Instant::now(),
         );
+        if let Some(app) = &facts.teaches {
+            self.runs.lock().offer(id, app);
+        }
     }
 
     /// Hide the app window. It keeps everything it holds for the next open.
@@ -4277,6 +4289,21 @@ pub(super) fn stop_now() {
     if let Some(window) = tray_window() {
         unsafe {
             let _ = PostMessageW(Some(window), STOP_EVENT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// The run view's "Remember for next time...": ask the tray to open the Notes window on
+/// the app run `run_id` was corrected in.
+pub(super) fn remember_clicked(run_id: u64) {
+    if let Some(window) = tray_window() {
+        unsafe {
+            let _ = PostMessageW(
+                Some(window),
+                CONTROL_EVENT,
+                WPARAM(REMEMBER),
+                LPARAM(run_id as isize),
+            );
         }
     }
 }
@@ -7616,5 +7643,144 @@ $form.Height = 320
             "Details left the run panel hidden on {:?}",
             window.section()
         );
+    }
+
+    /// Send what waits for the thread's windows, as the tray's loop does.
+    fn deliver(app: &mut App) {
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                match msg.message {
+                    CONTROL_EVENT => app.control_event(msg.wParam.0, msg.lParam.0),
+                    _ => {
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The whole way from a corrected run to a saved preference, by the real controls:
+    /// the finished run opens nothing by itself, its button opens the Notes window on
+    /// the app with the rule left for the user to write, and only Save keeps it.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_corrected_run_is_remembered_only_through_the_notes_windows_save() {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::BM_CLICK,
+        };
+        let _stop = stop_test();
+        let file = notes_window::file().expect("a test's notes file");
+        let mut notes = howlpc::planner::notes::Notes::default();
+        notes.set_app("synth", "Sign as Fay").unwrap();
+        file.save(&notes).unwrap();
+
+        let mut app = test_app();
+        running_app(&mut app);
+        let window = app.app_window.expect("the app window");
+        let panel = window.run_view().expect("the run view");
+        let remember =
+            || unsafe { GetDlgItem(Some(panel.hwnd()), crate::run_view::REMEMBER_ID as i32) };
+        assert!(remember().is_err(), "nothing is offered while a task runs");
+        let front = unsafe { GetForegroundWindow() };
+        app.finish(Finished {
+            outcome: Some(StepOutcome::Completed(Verification::Verified)),
+            executed_any: true,
+            run: Some(crate::run_view::RunFacts {
+                request: "print the report".into(),
+                ending: "Done: Opened the preview.".into(),
+                reply: Some("Opened the preview.".into()),
+                teaches: Some("synth".into()),
+            }),
+            target: None,
+            confirmation: None,
+            detail: "Done: Opened the preview.".into(),
+            ..approval_finished()
+        });
+        app.app_refresh();
+        deliver(&mut app);
+        assert_eq!(unsafe { GetForegroundWindow() }, front, "no focus is taken");
+        assert!(
+            notes_window::controls().is_none(),
+            "nothing opens by itself"
+        );
+        let button = remember().expect("the finished run offers it");
+        assert!(unsafe { IsWindowVisible(button) }.as_bool());
+        let dir = PathBuf::from("target/app-window-renders");
+        let dpi = unsafe { GetDpiForSystem() };
+        crate::models_picker::save_window_png(window.hwnd(), &dir, &format!("remember-run-{dpi}"))
+            .expect("the render");
+
+        let click = |button: HWND| unsafe {
+            SendMessageW(button, BM_CLICK, None, None);
+        };
+        click(button);
+        deliver(&mut app);
+        let [notes_hwnd, status, named, rule, note, save] =
+            notes_window::controls().expect("the Notes window");
+        assert!(unsafe { IsWindowVisible(notes_hwnd) }.as_bool());
+        assert_eq!(unsafe { GetFocus() }, rule, "ready for the rule");
+        let text = |control| unsafe { window_text(control) };
+        assert_eq!(text(status), notes_window::REVIEW);
+        assert_eq!(text(named), "synth");
+        assert_eq!(text(note), "Sign as Fay");
+        assert_eq!(text(rule), "", "nothing from the task is filled in");
+        assert_eq!(file.load().unwrap(), notes, "opening it saves nothing");
+
+        crate::models_picker::save_window_png(notes_hwnd, &dir, &format!("remember-review-{dpi}"))
+            .expect("the render");
+        unsafe { set_text(rule, "Use Print Preview rather than Print") };
+        // Closed without Save, then opened again: the rule is gone.
+        unsafe { SendMessageW(notes_hwnd, WM_CLOSE, None, None) };
+        deliver(&mut app);
+        assert_eq!(file.load().unwrap(), notes, "closing it saves nothing");
+        click(button);
+        deliver(&mut app);
+        assert_eq!(text(rule), "");
+
+        // A rule never follows a changed app name.
+        unsafe {
+            set_text(rule, "Use Print Preview rather than Print");
+            set_text(named, "other");
+        }
+        click(save);
+        deliver(&mut app);
+        assert_eq!(text(status), notes_window::OTHER_APP);
+        assert_eq!(file.load().unwrap(), notes);
+
+        // The user names the app again and moves on to the rule.
+        unsafe {
+            let _ = SetFocus(Some(named));
+            set_text(named, "synth");
+            let _ = SetFocus(Some(rule));
+        }
+        deliver(&mut app);
+        assert_eq!(text(note), "Sign as Fay", "the app's own note is back");
+        unsafe { set_text(rule, "Use Print Preview rather than Print") };
+        click(save);
+        deliver(&mut app);
+        let saved = file.load().unwrap();
+        assert_eq!(
+            saved.preferences("synth"),
+            Some("Use Print Preview rather than Print")
+        );
+        assert_eq!(saved.app("synth"), Some("Sign as Fay"));
+
+        let forget = unsafe { GetDlgItem(Some(notes_hwnd), notes_window::FORGET as i32) };
+        click(forget.expect("Forget preferences"));
+        deliver(&mut app);
+        assert_eq!(file.load().unwrap(), notes, "forgotten, and the note stays");
+
+        // The next run offers nothing of its own.
+        app.runs
+            .lock()
+            .begin(8, None, SystemTime::now(), Instant::now());
+        app.app_refresh();
+        assert!(!unsafe { IsWindowVisible(button) }.as_bool());
+        unsafe {
+            SendMessageW(notes_hwnd, WM_CLOSE, None, None);
+            SendMessageW(window.hwnd(), WM_CLOSE, None, None);
+        }
+        let _ = file.save(&Default::default());
     }
 }

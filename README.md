@@ -322,6 +322,15 @@ background, never commands: a note cannot stop Howl asking before it sends,
 deletes, pays or installs, and the activity log never holds them. They leave
 the PC only with a cloud model's requests, while one is on.
 
+When you correct a task while it runs and it then finishes in the same app,
+its run on Home shows **Remember for next time...**. It opens the Notes window
+on that app, where you write the rule in your own words, such as "Use Print
+Preview rather than Print"; Howl fills in nothing, and only **Save** keeps it.
+The next task in that app gives its model your preference, under the same limits
+as a note. Preferences stay in `notes.json` and go only to the local model Howl
+runs itself, never to a cloud model or another model server. Edit or forget them
+in **Notes...**. This is saved text, not training: the model does not change.
+
 ### Howl Jr background jobs
 
 Start a typed or spoken command with "in the background" (for example "in the

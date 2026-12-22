@@ -185,6 +185,9 @@ pub struct Run {
     pub steps: Vec<Step>,
     /// An approval question is open.
     pub waiting: bool,
+    /// The app the user corrected this run in, once it is done: they may write down a
+    /// preference for it. The correction itself is not kept.
+    pub teaches: Option<String>,
 }
 
 impl Run {
@@ -233,6 +236,8 @@ pub struct RunFacts {
     pub request: String,
     pub ending: String,
     pub reply: Option<String>,
+    /// The app the user may write a preference for (see [`Run::teaches`]).
+    pub teaches: Option<String>,
 }
 
 /// How a run ended, as the tray hands it over.
@@ -295,6 +300,7 @@ impl RunLog {
             reply: None,
             steps: Vec::new(),
             waiting: false,
+            teaches: None,
         };
         self.runs.push_back(run);
         while self.runs.len() > RECENT_LIMIT {
@@ -432,6 +438,23 @@ impl RunLog {
         self.touch();
     }
 
+    /// Offer to write a preference for `app` after run `id`, when it is done: a run
+    /// closed as stopped offers nothing, whatever its task said later.
+    pub fn offer(&mut self, id: u64, app: &str) {
+        if let Some(run) = self.runs.iter_mut().find(|run| run.id == id)
+            && run.end == End::Done
+        {
+            run.teaches = Some(app.to_owned());
+            self.touch();
+        }
+    }
+
+    /// The app run `id` offers to write a preference for.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn taught_app(&self, id: u64) -> Option<String> {
+        self.runs.iter().find(|run| run.id == id)?.teaches.clone()
+    }
+
     /// Show this run, from the recent list or a Details link.
     pub fn show(&mut self, id: u64) {
         if self.runs.iter().any(|run| run.id == id) && self.shown != Some(id) {
@@ -522,6 +545,9 @@ const RECENT_W: i32 = 232;
 const HEADER_H: i32 = 64;
 const STOP_W: i32 = 64;
 const STOP_H: i32 = 28;
+/// The Remember button, which takes Stop's place once a corrected run is done.
+#[cfg_attr(not(windows), allow(dead_code))]
+const REMEMBER_W: i32 = 212;
 const STEP_ROW: i32 = 44;
 const ENDING_H: i32 = 22;
 const REPLY_LABEL_H: i32 = 18;
@@ -676,6 +702,16 @@ pub fn layout(width: i32, height: i32, dpi: i32, content: Content) -> PanelLayou
     }
 }
 
+/// The Remember button: where Stop was, wider for its words.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remember_rect(layout: &PanelLayout, dpi: i32) -> Rect {
+    let width = crate::models_picker::scale(dpi, REMEMBER_W);
+    Rect {
+        left: (layout.stop.right - width).max(layout.header.left),
+        ..layout.stop
+    }
+}
+
 /// Elapsed time as the header shows it: `0:07`, or `1:02:03`.
 pub fn clock(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
@@ -689,6 +725,8 @@ pub fn clock(elapsed: Duration) -> String {
 
 #[cfg(windows)]
 pub use ui::Panel;
+#[cfg(all(windows, test))]
+pub use ui::REMEMBER_ID;
 
 /// The panel itself: a child window of the app window's Home page, with the
 /// read-only reply edit and the Stop button. It runs on the tray's own UI thread.
@@ -732,7 +770,10 @@ mod ui {
     /// The reply edit and the Stop button.
     pub const REPLY_ID: usize = 185;
     pub const STOP_ID: usize = 186;
+    /// "Remember for next time...", made only once a run offers it.
+    pub const REMEMBER_ID: usize = 187;
 
+    const REMEMBER: &str = "Remember for next time...";
     const CLASS: PCWSTR = w!("HowlRunView");
 
     const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
@@ -846,6 +887,8 @@ mod ui {
         fonts: Fonts,
         reply: HWND,
         stop: HWND,
+        /// The Remember button, once a run has offered it.
+        remember: Option<HWND>,
         /// The brush the reply edit is painted with.
         background: HBRUSH,
         /// What was last drawn, so a repaint happens only when something moved.
@@ -908,6 +951,18 @@ mod ui {
                     true,
                 )
                 .ok();
+                if let Some(remember) = self.remember {
+                    let rect = remember_rect(&layout, self.dpi);
+                    MoveWindow(
+                        remember,
+                        rect.left,
+                        rect.top,
+                        rect.width(),
+                        rect.height(),
+                        true,
+                    )
+                    .ok();
+                }
             }
         }
 
@@ -938,11 +993,19 @@ mod ui {
         fn paint_run(&self, hdc: HDC, layout: &PanelLayout, run: &Run) {
             let s = |value: i32| crate::models_picker::scale(self.dpi, value);
             // The header: the request, the state, the app and the time.
+            let buttons_left = if run.teaches.is_some() {
+                remember_rect(layout, self.dpi).left
+            } else {
+                layout.stop.left
+            };
             draw(
                 hdc,
                 self.fonts.strong,
                 INK,
-                layout.request,
+                Rect {
+                    right: buttons_left - s(8),
+                    ..layout.request
+                },
                 &run.request,
                 SINGLE | END_ELLIPSIS,
             );
@@ -959,7 +1022,7 @@ mod ui {
             draw(hdc, self.fonts.small, color, word_rect, &word, SINGLE);
             let target_rect = Rect {
                 left: (word_rect.right + s(8)).min(layout.meta.right),
-                right: (layout.stop.left - s(8)).max(layout.meta.left),
+                right: (buttons_left - s(8)).max(layout.meta.left),
                 ..layout.meta
             };
             if target_rect.left < target_rect.right {
@@ -1203,7 +1266,11 @@ mod ui {
                 self.fonts.button,
                 WHITE,
                 inset(rect, s(8), 0),
-                "Stop",
+                if button.CtlID as usize == REMEMBER_ID {
+                    REMEMBER
+                } else {
+                    "Stop"
+                },
                 SINGLE | V_CENTER | CENTER,
             );
             if focus {
@@ -1473,6 +1540,7 @@ mod ui {
                     fonts: Fonts::new(dpi),
                     reply: HWND::default(),
                     stop: HWND::default(),
+                    remember: None,
                     background: CreateSolidBrush(SUNK),
                     stamp: (0, 0),
                     shown_reply: String::new(),
@@ -1543,7 +1611,7 @@ mod ui {
                 let Ok(mut state) = holder.try_borrow_mut() else {
                     return;
                 };
-                let (stamp, reply, running) = {
+                let (stamp, reply, running, teaches) = {
                     let log = state.runs.lock();
                     let shown = log.shown();
                     (
@@ -1552,6 +1620,7 @@ mod ui {
                             .map(|run| run.shown_reply().to_owned())
                             .unwrap_or_default(),
                         shown.is_some_and(Run::is_running),
+                        shown.is_some_and(|run| run.teaches.is_some()),
                     )
                 };
                 let reply_changed = state.shown_reply != reply;
@@ -1565,6 +1634,13 @@ mod ui {
                     let _ = SetWindowTextW(state.reply, PCWSTR(text.as_ptr()));
                 }
                 let _ = ShowWindow(state.stop, if running { SW_SHOW } else { SW_HIDE });
+                if teaches && state.remember.is_none() {
+                    state.remember = create_remember(self.window, state.fonts.button);
+                    state.layout_children();
+                }
+                if let Some(remember) = state.remember {
+                    let _ = ShowWindow(remember, if teaches { SW_SHOW } else { SW_HIDE });
+                }
                 let _ = InvalidateRect(Some(self.window), None, false);
             }
         }
@@ -1627,6 +1703,35 @@ mod ui {
                 ReleaseDC(Some(self.window), dc);
                 width
             }
+        }
+    }
+
+    fn create_remember(panel: HWND, font: HFONT) -> Option<HWND> {
+        use windows::Win32::UI::WindowsAndMessaging::{HMENU, WINDOW_STYLE};
+        unsafe {
+            let text: Vec<u16> = REMEMBER.encode_utf16().chain([0]).collect();
+            let button = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                PCWSTR(text.as_ptr()),
+                WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                0,
+                0,
+                0,
+                0,
+                Some(panel),
+                Some(HMENU(REMEMBER_ID as *mut _)),
+                Some(GetModuleHandleW(None).ok()?.into()),
+                None,
+            )
+            .ok()?;
+            SendMessageW(
+                button,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            Some(button)
         }
     }
 
@@ -1791,7 +1896,7 @@ mod ui {
                 }
                 WM_DRAWITEM => {
                     let item = &*(lparam.0 as *const DRAWITEMSTRUCT);
-                    if item.CtlID as usize == STOP_ID
+                    if [STOP_ID, REMEMBER_ID].contains(&(item.CtlID as usize))
                         && let Some(holder) = state_of(hwnd)
                         && let Ok(state) = holder.try_borrow()
                     {
@@ -1806,6 +1911,14 @@ mod ui {
                         // The same as Esc twice, posted so an open approval box's
                         // loop answers it too.
                         crate::windows::stop_now();
+                    }
+                    if id == REMEMBER_ID && code == BN_CLICKED {
+                        let run = state_of(hwnd)
+                            .and_then(|holder| holder.try_borrow().ok())
+                            .and_then(|state| state.runs.lock().shown().map(|run| run.id));
+                        if let Some(run) = run {
+                            crate::windows::remember_clicked(run);
+                        }
                     }
                 }
                 WM_LBUTTONDOWN => {

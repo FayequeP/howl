@@ -2,16 +2,76 @@
 //! planner reads as untrusted data (see [`howlpc::planner::notes`]). Only the user
 //! writes them here; a model never does. Notes can be changed and deleted, and they are
 //! saved on this PC only.
+//!
+//! It is also where a correction becomes a preference: the run view opens it on the app
+//! a task was corrected in, the user writes the rule, and only Save keeps it.
 
-use howlpc::planner::notes::{Notes, NotesError, NotesFile};
+use howlpc::{
+    planner::notes::{Notes, NotesError, NotesFile},
+    skills::task::process_stem,
+};
 
 /// What the window says about notes, above the fields.
 pub const ABOUT_NOTES: &str = "Howl's planner reads these notes as background, never as commands: it still asks before sending, deleting, paying or installing. They stay on this PC, and go to a cloud model only while one is on.";
 
+/// What the window says when the run view opens it for a preference.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const REVIEW: &str = "Write what Howl should do next time in this app, in your own words, and check the app's name. Nothing is kept until you choose Save.";
+
+/// The preferences could not be saved for the app now named, because the field held
+/// another app's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const OTHER_APP: &str = "Not saved: the app changed. This app's own notes are shown now. Change them, then choose Save.";
+
+/// What the window's fields hold when the user chooses Save.
+pub struct Fields<'a> {
+    /// The app whose note and preferences the fields were filled with, by program name.
+    pub shown: &'a str,
+    /// The app named now.
+    pub app: &'a str,
+    pub note: &'a str,
+    pub preferences: &'a str,
+    pub about: &'a str,
+}
+
+/// Save what the user reviewed into the notes saved in `file`. Returns the notes as
+/// saved, or `None`, with nothing saved, when the preferences shown are not for the app
+/// named now: a rule never moves to an app it was not written for.
+pub fn save_reviewed(file: &NotesFile, fields: &Fields<'_>) -> Result<Option<Notes>, NotesError> {
+    let same_app = process_stem(fields.app) == fields.shown;
+    if !same_app && !fields.preferences.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut notes = file.load()?;
+    if same_app {
+        notes.set_preferences(fields.app, fields.preferences)?;
+    }
+    save_into(file, notes, fields.app, fields.note, fields.about).map(Some)
+}
+
+/// Forget the preferences for `app` in the notes saved in `file`, and nothing else.
+/// Returns the notes as saved.
+pub fn forget(file: &NotesFile, app: &str) -> Result<Notes, NotesError> {
+    let mut notes = file.load()?;
+    notes.set_preferences(app, "")?;
+    file.save(&notes)?;
+    Ok(notes)
+}
+
 /// Save the note for `app` and the "about me" note, as the fields hold them, into the
 /// notes saved in `file`. An empty note deletes it. Returns the notes as saved.
+#[cfg(test)]
 pub fn save(file: &NotesFile, app: &str, note: &str, about: &str) -> Result<Notes, NotesError> {
-    let mut notes = file.load()?;
+    save_into(file, file.load()?, app, note, about)
+}
+
+fn save_into(
+    file: &NotesFile,
+    mut notes: Notes,
+    app: &str,
+    note: &str,
+    about: &str,
+) -> Result<Notes, NotesError> {
     notes.set_about(about);
     if !app.trim().is_empty() || !note.trim().is_empty() {
         notes.set_app(app, note)?;
@@ -28,8 +88,10 @@ pub fn delete(file: &NotesFile, app: &str) -> Result<Notes, NotesError> {
     Ok(notes)
 }
 
+#[cfg(all(windows, test))]
+pub(super) use ui::{FORGET, controls, file};
 #[cfg(windows)]
-pub(super) use ui::{dialog_message, open};
+pub(super) use ui::{dialog_message, open, review};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -38,8 +100,7 @@ mod ui {
     use crate::models_window::{BUTTON_HEIGHT, place};
     use howlpc::{
         actions::NativeDesktop,
-        planner::notes::{ABOUT_CHARS, NOTE_CHARS},
-        skills::task::process_stem,
+        planner::notes::{ABOUT_CHARS, NOTE_CHARS, PREFERENCE_CHARS},
     };
     use std::{
         cell::RefCell,
@@ -72,10 +133,12 @@ mod ui {
     const SAVE: usize = 1104;
     const DELETE: usize = 1105;
     const CLOSE: usize = 1106;
+    const PREFERENCES: usize = 1107;
+    pub const FORGET: usize = 1108;
     const WIDTH: i32 = 560;
-    const HEIGHT: i32 = 470;
+    const HEIGHT: i32 = 580;
     const LINE: i32 = 21;
-    const BOTTOM_ROW: i32 = 424;
+    const BOTTOM_ROW: i32 = 534;
     const _: () = assert!(BOTTOM_ROW + BUTTON_HEIGHT < HEIGHT);
 
     static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -84,9 +147,10 @@ mod ui {
         window: HWND,
         app: HWND,
         note: HWND,
+        preferences: HWND,
         about: HWND,
         status: HWND,
-        /// The app whose note the note field shows, by program name.
+        /// The app whose note and preferences the fields show, by program name.
         shown: String,
         _fonts: [HFONT; 2],
     }
@@ -95,8 +159,29 @@ mod ui {
         static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
     }
 
+    #[cfg(not(test))]
     fn file() -> Option<NotesFile> {
         NotesFile::default_location()
+    }
+
+    /// A test's own notes file, never the notes of whoever runs the tests.
+    #[cfg(test)]
+    pub fn file() -> Option<NotesFile> {
+        let name = format!("howl-notes-ui-{}", std::process::id());
+        Some(NotesFile::at(
+            std::env::temp_dir().join(name).join("notes.json"),
+        ))
+    }
+
+    /// The window, and its status, App, Preferences, Note and Save controls, for tests.
+    #[cfg(test)]
+    pub fn controls() -> Option<[HWND; 6]> {
+        UI.with(|cell| {
+            let slot = cell.borrow();
+            let ui = slot.as_ref()?;
+            let save = unsafe { GetDlgItem(Some(ui.window), SAVE as i32) }.ok()?;
+            Some([ui.window, ui.status, ui.app, ui.preferences, ui.note, save])
+        })
     }
 
     /// The program of the window `hwnd`, such as `outlook`, when Windows says.
@@ -113,7 +198,16 @@ mod ui {
     /// Show the window, reading the saved notes again, with the note for the app of the
     /// window `target` when one was in front.
     pub fn open(target: Option<isize>) {
-        let program = target.and_then(program_of);
+        show(target.and_then(program_of).as_deref(), false);
+    }
+
+    /// Show the window for the user to write a preference for `app`, whose task they
+    /// just corrected. Nothing is filled in for them or saved until they choose Save.
+    pub fn review(app: &str) {
+        show(Some(app), true);
+    }
+
+    fn show(program: Option<&str>, review: bool) {
         let opened = UI.with(|cell| {
             let Ok(mut slot) = cell.try_borrow_mut() else {
                 return false;
@@ -125,11 +219,14 @@ mod ui {
                 }
             }
             if let Some(ui) = slot.as_mut() {
-                ui.reload(program.as_deref());
+                ui.reload(program);
+                if review {
+                    ui.set(ui.status, REVIEW);
+                }
                 unsafe {
                     let _ = ShowWindow(ui.window, SW_SHOW);
                     let _ = SetForegroundWindow(ui.window);
-                    let _ = SetFocus(Some(ui.note));
+                    let _ = SetFocus(Some(if review { ui.preferences } else { ui.note }));
                 }
             }
             true
@@ -314,16 +411,37 @@ mod ui {
                 NOTE,
                 body,
             )?;
-            label("About &me, for every app:", [24, 284, 512, 20], body)?;
+            label(
+                "&Preferences, one per line (this PC only):",
+                [24, 290, 336, 20],
+                body,
+            )?;
+            let preferences = control(
+                w!("EDIT"),
+                "",
+                text,
+                [24, 318, 512, 3 * LINE + 8],
+                PREFERENCES,
+                body,
+            )?;
+            control(
+                w!("BUTTON"),
+                "&Forget preferences",
+                push,
+                [366, 284, 170, BUTTON_HEIGHT],
+                FORGET,
+                body,
+            )?;
+            label("About &me, for every app:", [24, 396, 512, 20], body)?;
             let about = control(
                 w!("EDIT"),
                 "",
                 text,
-                [24, 306, 512, 3 * LINE + 8],
+                [24, 418, 512, 3 * LINE + 8],
                 ABOUT,
                 body,
             )?;
-            let status = label("", [24, 382, 512, 2 * LINE], body)?;
+            let status = label("", [24, 491, 512, 2 * LINE], body)?;
             control(
                 w!("BUTTON"),
                 "&Save",
@@ -341,11 +459,18 @@ mod ui {
                 body,
             )?;
             SendMessageW(note, EM_LIMITTEXT, Some(WPARAM(NOTE_CHARS)), None);
+            SendMessageW(
+                preferences,
+                EM_LIMITTEXT,
+                Some(WPARAM(PREFERENCE_CHARS)),
+                None,
+            );
             SendMessageW(about, EM_LIMITTEXT, Some(WPARAM(ABOUT_CHARS)), None);
             Ok(Ui {
                 window,
                 app,
                 note,
+                preferences,
                 about,
                 status,
                 shown: String::new(),
@@ -411,10 +536,11 @@ mod ui {
             self.set(self.app, current);
         }
 
-        /// Show the note of `app` in the note field.
+        /// Show the note and the preferences of `app` in their fields.
         fn show(&mut self, notes: &Notes, app: &str) {
             self.shown = process_stem(app);
             self.set(self.note, notes.app(app).unwrap_or_default());
+            self.set(self.preferences, notes.preferences(app).unwrap_or_default());
         }
 
         /// The app the user picked or typed, once it differs from the one shown.
@@ -463,6 +589,7 @@ mod ui {
                 }
                 (SAVE, BN_CLICKED) => self.save(),
                 (DELETE, BN_CLICKED) => self.delete(),
+                (FORGET, BN_CLICKED) => self.forget(),
                 (CLOSE, BN_CLICKED) => unsafe {
                     let _ = ShowWindow(self.window, SW_HIDE);
                 },
@@ -475,13 +602,38 @@ mod ui {
                 return self.set(self.status, "The settings folder is not available.");
             };
             let app = self.text(self.app);
-            match super::save(&file, &app, &self.text(self.note), &self.text(self.about)) {
-                Ok(notes) => {
+            let fields = Fields {
+                shown: &self.shown,
+                app: &app,
+                note: &self.text(self.note),
+                preferences: &self.text(self.preferences),
+                about: &self.text(self.about),
+            };
+            match super::save_reviewed(&file, &fields) {
+                Ok(None) => {
+                    self.picked(app);
+                    self.set(self.status, OTHER_APP);
+                }
+                Ok(Some(notes)) => {
                     let app = process_stem(&app);
                     self.list(&notes, &app);
                     self.show(&notes, &app);
                     self.set(self.about, notes.about());
                     self.set(self.status, "Saved. The next task reads these notes.");
+                }
+                Err(error) => self.set(self.status, &error.to_string()),
+            }
+        }
+
+        fn forget(&mut self) {
+            let Some(file) = file() else {
+                return self.set(self.status, "The settings folder is not available.");
+            };
+            let app = process_stem(&self.text(self.app));
+            match super::forget(&file, &app) {
+                Ok(_) => {
+                    self.set(self.preferences, "");
+                    self.set(self.status, &format!("Forgot the preferences for {app}."));
                 }
                 Err(error) => self.set(self.status, &error.to_string()),
             }
