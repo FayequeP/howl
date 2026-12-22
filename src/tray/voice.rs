@@ -626,6 +626,8 @@ fn work(
             WorkerMessage::Start(request) => *request,
         };
         let id = request.id;
+        let stop = controls.stop_check(id);
+        howlpc::actions::stops::run_started(move || stop.stopped());
         let post = |kind| updates.send(Update { id, kind }).is_ok();
         let stopped =
             || stopping.load(Ordering::Relaxed) || stopped_through.load(Ordering::Relaxed) >= id;

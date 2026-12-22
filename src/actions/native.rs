@@ -41,6 +41,7 @@ use windows::{
 };
 
 mod desktop;
+mod front_guard;
 mod gesture;
 mod protected;
 pub use desktop::NativeDesktop;
@@ -131,6 +132,7 @@ impl NativeExecutor {
         // Patterns may set the focus; only a foreground call may let them, and the
         // setting goes back off when this call ends.
         let _foreground_focus = if route.allows_foreground() {
+            front_guard::claim_front();
             self.session.foreground_focus()
         } else {
             None
@@ -214,6 +216,9 @@ impl NativeExecutor {
             action.operation,
             Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_)
         );
+        if !route.allows_foreground() {
+            front_guard::guard_front(self.session.process_id());
+        }
         let dispatched = if filename || (route == Route::Drive && typing) {
             Ok(false)
         } else {
@@ -883,6 +888,7 @@ impl ForegroundLease {
     }
 
     fn acquire_for(window: HWND, duration: Duration) -> Result<Self, ActionError> {
+        front_guard::claim_front();
         let start = Instant::now();
         let previous = unsafe { GetForegroundWindow() };
         if unsafe { IsIconic(window) }.as_bool() {
