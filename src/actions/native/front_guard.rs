@@ -16,7 +16,8 @@ use windows::Win32::{
             GetLastInputInfo, INPUT, LASTINPUTINFO, MOUSE_EVENT_FLAGS, SendInput,
         },
         WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
+            GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+            IsWindowVisible, SetForegroundWindow,
         },
     },
 };
@@ -62,7 +63,9 @@ pub(super) fn guard_front(target: Option<u32>) {
                     if *claims != claimed || last_input() != Some(input) {
                         return;
                     }
-                    if process_of(unsafe { GetForegroundWindow() }) == target {
+                    // Given the front back while it is still losing it, a window ends up in
+                    // front with no focus, and keys go nowhere.
+                    if process_of(unsafe { GetForegroundWindow() }) == target && !is_active(front) {
                         if unsafe { IsWindowVisible(front) }.as_bool() {
                             give_front(front);
                         }
@@ -83,6 +86,16 @@ fn give_front(window: HWND) {
         SendInput(&[nothing], size_of::<INPUT>() as i32);
         let _ = SetForegroundWindow(window);
     }
+}
+
+/// Whether `window`'s thread still counts one of its windows as the active one.
+fn is_active(window: HWND) -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let thread = unsafe { GetWindowThreadProcessId(window, None) };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && !info.hwndActive.is_invalid()
 }
 
 fn process_of(window: HWND) -> u32 {
