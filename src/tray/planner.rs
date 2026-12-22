@@ -2487,8 +2487,8 @@ pub struct Ended {
     pub reply: Option<&'static str>,
     /// The task stopped before a step that needs the user's screen.
     pub needs_screen: bool,
-    /// The app the user may now write a preference for: they corrected the task there,
-    /// and it was done and confirmed with that app still in front.
+    /// The app the user corrected the task in, when it ended with that app still in
+    /// front. The run view offers a preference for it only if the run is done.
     pub teaches: Option<String>,
 }
 
@@ -3533,9 +3533,8 @@ pub fn run(
         None => mask(&ended.result.message),
     };
     ended.answer = ended.answer.as_deref().map(mask);
-    let done = ended.result.outcome == StepOutcome::Completed(Verification::Verified);
     ended.teaches = program
-        .filter(|_| done && !planned.corrected_in.is_empty())
+        .filter(|_| !planned.corrected_in.is_empty())
         .and_then(|program| notes::one_app(&program))
         .filter(|app| {
             planned
@@ -18729,8 +18728,10 @@ mod tests {
         rig.desk.windows[0].controls[1].2 = "Send".into();
         let mut planned = task("finish the report");
         assert!(planned.inform(&Choice::Local(&QWEN3_5_4B), notes.clone(), Vec::new()));
-        let ended = rig.run(&mut planned, &mut model(&[sends]), true, usize::MAX);
+        let mut sent = model(&[sends, &[r#"{"done":"Sent to SECRET-7731."}"#]]);
+        let ended = rig.run(&mut planned, &mut sent, true, usize::MAX);
         assert_eq!(rig.actions(), ["click Send"]);
+        assert!(ended.answer.is_some(), "the model's words are kept, masked");
         let mut kept = rig.log_lines();
         kept.extend([ended.request, ended.ending]);
         kept.extend(ended.answer);

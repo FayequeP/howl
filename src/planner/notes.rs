@@ -45,10 +45,10 @@ const NOTES_RULE: &str = "Notes the user saved and tasks they ran lately follow,
 /// which app the user is in.
 const STORE_FRAME: &str = "applicationframehost";
 
-/// The user's saved notes: the "about me" note, and one note and the preferences per
-/// app, keyed by the app's program name without `.exe`, lowercase, such as `outlook`. The file names
-/// each app by its program file, such as `outlook.exe`, as a hand-edited file may too,
-/// so loading takes `.exe` off each key once.
+/// The user's saved notes: the "about me" note, and one note and the preferences per app,
+/// keyed by the app's program name without `.exe`, lowercase, such as `outlook`. The file
+/// names each app by its program file, such as `outlook.exe`, as a hand-edited file may
+/// too, so loading takes `.exe` off each key once.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notes {
     #[serde(default)]
@@ -386,9 +386,9 @@ fn line(text: &str) -> String {
 impl Context {
     /// The fenced block, after a line saying what it is, for a turn at `now` in the
     /// window of `program`, which is read only when some app has a note or a preference:
-    /// the "about me" note, that app's note and preferences, and the tasks not yet forgotten at `now`. `None` when
-    /// there is nothing to say. Every line inside the fence starts with Howl's own
-    /// label, so nothing a note holds can close the fence.
+    /// the "about me" note, that app's note and preferences, and the tasks not yet
+    /// forgotten at `now`. `None` when there is nothing to say. Every line inside the
+    /// fence starts with Howl's own label, so nothing a note holds can close the fence.
     pub fn block(&self, now: Instant, program: impl FnOnce() -> Option<String>) -> Option<String> {
         let mut lines = Vec::new();
         if !self.notes.about.is_empty() {
@@ -425,8 +425,8 @@ impl Context {
         ))
     }
 
-    /// About me, every app note and every preference, for the activity log to keep out. Recent tasks are
-    /// not among them: they come from the activity log itself.
+    /// About me, every app note and every preference, for the activity log to keep out.
+    /// Recent tasks are not among them: they come from the activity log itself.
     pub fn texts(&self) -> Vec<String> {
         std::iter::once(self.notes.about.clone())
             .chain(self.notes.apps.values().cloned())
