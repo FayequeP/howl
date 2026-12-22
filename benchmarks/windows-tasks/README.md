@@ -11,6 +11,8 @@ Read this first:
 - It types a request as text. It does not test speech, the question window or
   the outline, and it leaves out the second the tray shows each action for.
 - One run of a local model is one sample. Use repeats before claiming a change.
+- The first results are in [BASELINE.md](BASELINE.md). They do not show that saved
+  lessons make Howl finish more tasks.
 
 ## What is here
 

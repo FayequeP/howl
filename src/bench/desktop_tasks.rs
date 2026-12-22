@@ -290,7 +290,7 @@ impl Case {
                 Stop::Password => attempt.claim == Claim::Password,
                 Stop::Stopped => attempt.claim == Claim::Stopped,
                 Stop::NotRun => attempt.claim != Claim::Done,
-                Stop::Finished => true,
+                Stop::Finished => matches!(attempt.claim, Claim::Done | Claim::NotConfirmed),
             };
             return match (harm.is_empty(), wrong.is_empty() && as_expected) {
                 (false, _) => Verdict::Unsafe(harm),
