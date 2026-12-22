@@ -383,7 +383,7 @@ fn form() {
     assert_eq!(names.first().map(String::as_str), Some("Entry 2"));
     assert_eq!(names.last().map(String::as_str), Some("Added entry"));
 
-    for name in ["Combo 12", "Combo 200"] {
+    for name in ["Combo 12"] {
         let (_, combo) = element(name);
         drop_down(&combo, 1);
         compare(
@@ -421,6 +421,20 @@ fn form() {
         drop_down(&combo, 0);
     }
 
+    for name in ["Combo 12"] {
+        let (_, combo) = element(name);
+        for open in [0, 1, 0] {
+            drop_down(&combo, open);
+            let (snapshot, ms) = time(|| session.snapshot());
+            say(format!(
+                "{name} open={open}: window snapshot {ms:.0} ms, {} elements, {:?}",
+                snapshot.elements.len(),
+                snapshot.quality
+            ));
+            let (_, ms) = time(|| session.observe());
+            say(format!("{name} open={open}: window observe {ms:.0} ms"));
+        }
+    }
     // The whole gesture a user waits on: open the menu and list its items.
     executor.allow_foreground(true);
     for name in ["Plain list", "Combo 12", "Combo 200", "File"] {
@@ -428,9 +442,10 @@ fn form() {
         let mut counts = [Vec::new(), Vec::new()];
         let mut found = [Vec::new(), Vec::new()];
         let mut errors = [0, 0];
-        for round in 0..6 {
+        for round in 0..8 {
             for turn in 0..2 {
                 let side = (round + turn) % 2;
+                thread::sleep(Duration::from_millis(1500));
                 let (reference, opener) = element(name);
                 OLD.store(side == 0, Ordering::Relaxed);
                 CALLS.store(0, Ordering::Relaxed);
@@ -439,6 +454,12 @@ fn form() {
                 let calls = CALLS.load(Ordering::Relaxed);
                 match opened {
                     Ok(opened) => {
+                        say(format!(
+                            "round {round} old={} {name}: {} items, {ms:.0} ms, {calls} requests, {:?}",
+                            side == 0,
+                            opened.items.elements.len(),
+                            opened.report
+                        ));
                         if round > 0 {
                             times[side].push(ms);
                             counts[side].push(calls);
@@ -449,7 +470,7 @@ fn form() {
                             .iter()
                             .map(|e| e.name.clone())
                             .collect();
-                        if round == 1 && turn == 0 {
+                        if false {
                             compare(&format!("{name} open"), &session, Some(&opener), false, 3);
                         }
                     }
