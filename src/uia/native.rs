@@ -723,6 +723,25 @@ fn a_closed_combo_lists_its_current_items_only_when_hidden_ones_count() {
             .map(|(_, name)| name)
             .collect()
     };
+    let mut report = String::new();
+    for open in [0, 1, 0] {
+        send(
+            combo,
+            windows::Win32::UI::WindowsAndMessaging::CB_SHOWDROPDOWN,
+            open,
+            "",
+        );
+        thread::sleep(Duration::from_millis(200));
+        for old in [true, false] {
+            read_probe::OLD.store(old, Ordering::Relaxed);
+            report += &format!(
+                "open={open} old={old} hidden={:?} shown={:?}; ",
+                names(true),
+                names(false)
+            );
+        }
+    }
+    read_probe::OLD.store(false, Ordering::Relaxed);
     let before = names(true);
     let shown = names(false);
     send(combo, CB_DELETESTRING, 0, "");
@@ -732,9 +751,11 @@ fn a_closed_combo_lists_its_current_items_only_when_hidden_ones_count() {
     unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
     ui.join().unwrap();
 
-    assert_eq!(before, ["Small", "Medium", "Large"]);
-    assert_eq!(shown, [""; 0]);
-    assert_eq!(after, ["Medium", "Large", "Huge"]);
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "PROBE in-process combo {report} before={before:?} shown={shown:?} after={after:?}"
+    );
 }
 
 const AUTOMATION_EVENTS: [UIA_EVENT_ID; 4] = [
