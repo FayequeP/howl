@@ -1352,11 +1352,7 @@ mod ui {
     };
     use howlpc::{
         brain::ChatGptSignIn,
-        llm::{
-            LocalInstall, LocalSettingsFile,
-            catalog::{CATALOG, KNOWN},
-            memory::system_memory,
-        },
+        llm::{LocalInstall, LocalSettingsFile, catalog::KNOWN, memory::system_memory},
     };
     use std::{
         cell::RefCell,
@@ -1717,7 +1713,7 @@ mod ui {
     #[cfg(test)]
     pub fn exercise_reopen() -> (bool, bool, Option<String>) {
         open();
-        let spec = CATALOG[0];
+        let spec = KNOWN[0];
         let stop = Arc::new(AtomicBool::new(false));
         with_ui(|ui| {
             ui.picked = Item::Local(spec);
@@ -1757,7 +1753,7 @@ mod ui {
     #[allow(clippy::type_complexity)]
     pub fn exercise_cancel() -> (bool, String, bool, bool, String, String, Option<String>) {
         open();
-        let spec = CATALOG[0];
+        let spec = KNOWN[0];
         // Before dispatch: the question is answered No.
         let question = with_ui(|ui| {
             ui.picked = Item::Local(spec);
