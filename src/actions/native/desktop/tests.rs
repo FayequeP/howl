@@ -1,6 +1,24 @@
 use super::*;
-use crate::actions::desktop::WindowQuery;
-use windows::{Win32::UI::WindowsAndMessaging::FindWindowW, core::w};
+use crate::{
+    actions::{
+        contract::{Action, Operation, Route},
+        desktop::WindowQuery,
+    },
+    app::driver::window::WindowScope,
+    core::contract::{InstructionLoop, Operator, Planned, Resolved, Settings, Step, StepOutcome},
+    safety::{
+        FixedPolicy,
+        contract::{Impact, Proposal},
+    },
+    uia::contract::UiReader,
+    verification::{EventVerifier, contract::Verification},
+};
+use windows::{
+    Win32::{
+        System::DataExchange::GetClipboardSequenceNumber, UI::WindowsAndMessaging::FindWindowW,
+    },
+    core::w,
+};
 
 /// A visible window owned by this test process, shown without activation.
 struct OwnWindow(HWND);
@@ -206,4 +224,277 @@ fn a_press_is_refused_when_the_target_cannot_come_to_the_front() {
     assert_ne!(unsafe { GetForegroundWindow() }, window);
     thread::sleep(Duration::from_millis(300));
     assert_eq!(target.text(), "", "the target received nothing");
+}
+
+/// An app whose buttons bring its own window to the front, at once or a little later, as
+/// some apps do when they handle a click, and a second app for the user to be typing in.
+const SELF_ACTIVATING: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = $env:HOWL_TITLE
+$form.Width = 320
+$form.Height = 240
+$script:clicks = 0
+function Add-Button($text, $top, $click) {
+    $button = New-Object Windows.Forms.Button
+    $button.Text = $text
+    $button.Top = $top
+    $button.Width = 200
+    $button.Add_Click($click)
+    $form.Controls.Add($button)
+}
+function Count-Click { $script:clicks++; $form.Text = "$env:HOWL_TITLE, clicks: $script:clicks" }
+if ($env:HOWL_TITLE -like '*notes*') {
+    $box = New-Object Windows.Forms.TextBox
+    $form.Controls.Add($box)
+    $form.Add_Shown({ [void]$box.Focus() })
+} else {
+    $timer = New-Object Windows.Forms.Timer
+    $timer.Interval = 300
+    $timer.Add_Tick({ $timer.Stop(); $form.Activate() })
+    Add-Button 'Come forward' 10 { Count-Click; $form.Activate() }
+    Add-Button 'Come forward later' 50 { Count-Click; $timer.Start() }
+}
+[Windows.Forms.Application]::Run($form)
+"#;
+
+struct SelfActivating {
+    child: std::process::Child,
+    window: HWND,
+    title: String,
+}
+
+impl SelfActivating {
+    fn open(name: &str) -> Self {
+        let title = format!("Howl {name} {}", std::process::id());
+        let mut app = Self {
+            child: Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command"])
+                .arg(SELF_ACTIVATING)
+                .env("HOWL_TITLE", &title)
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("launch the fixture app"),
+            window: HWND::default(),
+            title,
+        };
+        let title = HSTRING::from(&app.title);
+        let start = Instant::now();
+        app.window = loop {
+            if let Ok(window) = unsafe { FindWindowW(None, &title) } {
+                break window;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{title} opens");
+            thread::sleep(Duration::from_millis(100));
+        };
+        app
+    }
+
+    /// The control that gets the keys typed while this app is in front.
+    fn focused(&self) -> HWND {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let thread = unsafe { GetWindowThreadProcessId(self.window, None) };
+        unsafe { GetGUIThreadInfo(thread, &mut info) }.expect("read the app's focus");
+        info.hwndFocus
+    }
+
+    fn assert_clicks(&self, clicks: usize) {
+        assert_eq!(
+            window_text(self.window),
+            format!("{}, clicks: {clicks}", self.title)
+        );
+    }
+}
+
+impl Drop for SelfActivating {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Windows as it is after the user has been idle: any app may come to the front.
+struct ExpiredForegroundLock(u32);
+
+impl ExpiredForegroundLock {
+    fn new() -> Self {
+        let mut before = 0u32;
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETFOREGROUNDLOCKTIMEOUT,
+                0,
+                Some((&raw mut before).cast()),
+                Default::default(),
+            )
+        }
+        .expect("read the foreground lock time-out");
+        Self::set(0).expect("end the foreground lock");
+        Self(before)
+    }
+
+    fn set(timeout: u32) -> windows::core::Result<()> {
+        unsafe {
+            SystemParametersInfoW(
+                SPI_SETFOREGROUNDLOCKTIMEOUT,
+                0,
+                Some(timeout as usize as *mut c_void),
+                Default::default(),
+            )
+        }
+    }
+}
+
+impl Drop for ExpiredForegroundLock {
+    fn drop(&mut self) {
+        let _ = Self::set(self.0);
+    }
+}
+
+struct NoQuestions;
+
+impl Operator for NoQuestions {
+    fn confirm(&mut self, _planned: &Planned<'_>) -> bool {
+        false
+    }
+}
+
+/// Clicks `button` as a background job does: through the instruction loop, with the
+/// background-only route.
+fn click_in_background(scope: &mut WindowScope, button: &str) -> StepOutcome {
+    InstructionLoop {
+        scope,
+        safety: &FixedPolicy,
+        verifier: &mut EventVerifier,
+        operator: &mut NoQuestions,
+        settings: Settings {
+            route: Route::BackgroundOnly,
+            confirm_live: false,
+            timeout: Duration::from_secs(1),
+        },
+    }
+    .run(Step::new(|snapshot| {
+        match snapshot
+            .elements
+            .iter()
+            .find(|element| element.name == button)
+        {
+            Some(element) => Resolved::Proposal(Proposal {
+                action: Action {
+                    target: element.reference,
+                    operation: Operation::Invoke,
+                },
+                impact: Impact::Routine,
+            }),
+            None => Resolved::Unmatched,
+        }
+    }))
+    .outcome
+}
+
+fn attach(app: &SelfActivating) -> WindowScope {
+    let start = Instant::now();
+    loop {
+        if let Ok(mut scope) = WindowScope::attach(app.window, app.title.clone())
+            && scope
+                .snapshot()
+                .elements
+                .iter()
+                .any(|element| element.name == "Come forward later")
+        {
+            return scope;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the app's buttons are in the tree"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whichever window is in front `after` this long.
+fn front_after(after: Duration) -> HWND {
+    thread::sleep(after);
+    unsafe { GetForegroundWindow() }
+}
+
+const CLICKED: StepOutcome = StepOutcome::Completed(Verification::Verified);
+
+#[test]
+#[ignore = "requires an unlocked Windows desktop that grants foreground activation"]
+fn a_background_click_leaves_the_user_typing_where_they_were() {
+    let app = SelfActivating::open("app");
+    let notes = SelfActivating::open("notes");
+    let mut scope = attach(&app);
+    let _idle = ExpiredForegroundLock::new();
+    bring_to_front(notes.window);
+    let focused = notes.focused();
+    let clipboard = unsafe { GetClipboardSequenceNumber() };
+
+    // The app's title changes with each click, so the second one meets a changed window.
+    for (clicks, button) in [(1, "Come forward"), (2, "Come forward later")] {
+        assert_eq!(click_in_background(&mut scope, button), CLICKED, "{button}");
+        assert_eq!(
+            front_after(Duration::from_secs(1)),
+            notes.window,
+            "{button}: the user's window is in front"
+        );
+        assert_eq!(notes.focused(), focused, "{button}: the caret did not move");
+        app.assert_clicks(clicks);
+    }
+    assert_eq!(unsafe { GetClipboardSequenceNumber() }, clipboard);
+
+    let typed = [
+        key(VK_X, 0, KEYBD_EVENT_FLAGS(0)),
+        key(VK_X, 0, KEYEVENTF_KEYUP),
+    ];
+    unsafe { SendInput(&typed, size_of::<INPUT>() as i32) };
+    thread::sleep(Duration::from_millis(300));
+    let mut text = [0u16; 16];
+    let length = unsafe {
+        SendMessageW(
+            focused,
+            WM_GETTEXT,
+            Some(windows::Win32::Foundation::WPARAM(text.len())),
+            Some(LPARAM(text.as_mut_ptr() as isize)),
+        )
+    };
+    assert_eq!(
+        String::from_utf16_lossy(&text[..length.0 as usize]),
+        "x",
+        "the next key went to the user's window"
+    );
+}
+
+#[test]
+#[ignore = "requires an unlocked Windows desktop that grants foreground activation"]
+fn a_window_brought_forward_on_purpose_after_a_background_click_stays() {
+    let app = SelfActivating::open("app");
+    let notes = SelfActivating::open("notes");
+    let mut scope = attach(&app);
+    let _idle = ExpiredForegroundLock::new();
+
+    bring_to_front(notes.window);
+    assert_eq!(click_in_background(&mut scope, "Come forward"), CLICKED);
+    let target = WindowSelector::Window(window_ref(app.window).unwrap());
+    let report = switch_to(&target, None).expect("Howl switches to the app");
+    assert!(report.activated());
+    assert_eq!(
+        front_after(Duration::from_secs(1)),
+        app.window,
+        "Howl's own switch stays"
+    );
+
+    bring_to_front(notes.window);
+    assert_eq!(click_in_background(&mut scope, "Come forward"), CLICKED);
+    // `bring_to_front` taps a key, as a user going to the app would.
+    bring_to_front(app.window);
+    assert_eq!(
+        front_after(Duration::from_secs(1)),
+        app.window,
+        "the user's own switch stays"
+    );
+    app.assert_clicks(2);
 }
