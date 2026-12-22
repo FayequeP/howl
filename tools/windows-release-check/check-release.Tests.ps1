@@ -202,15 +202,16 @@ Describe 'check-release.ps1' {
     }
 }
 
-# The unchanged script in a copy of its folders, with a simulated Setup that installs two
-# files. $fault runs while the Setup that writes $faultLog is at work.
+# The script in a copy of its folders, with a simulated Setup that installs two files and a
+# simulated window probe. $fault runs while the Setup that writes $faultLog is at work.
 Describe 'check-release.ps1 with a simulated Setup' {
     BeforeEach {
         $files = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $logs = Join-Path $files 'logs'
         $copy = Join-Path $files 'tools/windows-release-check/check-release.ps1'
         New-Item -ItemType Directory -Path (Split-Path -Parent $copy), (Join-Path $files 'packaging') | Out-Null
-        Copy-Item -LiteralPath $check -Destination $copy
+        # The Windows-only test above loads the real InstallerProbe, which a process cannot replace.
+        [IO.File]::WriteAllText($copy, [IO.File]::ReadAllText($check).Replace('[InstallerProbe]', '[SimulatedProbe]'))
         $realPackaging = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'packaging'
         Copy-Item -LiteralPath (Join-Path $realPackaging 'product.ps1') -Destination (Join-Path $files 'packaging')
         # A script stands in for the CLI, so the check can run it on any system.
@@ -222,7 +223,6 @@ if (!('SimulatedProbe' -as [type])) {
         public static System.IntPtr Window(string name, int id) { return new System.IntPtr(1); }
         public static string[] Windows(int id) { return new string[0]; } }'
 }
-[psobject].Assembly.GetType('System.Management.Automation.TypeAccelerators')::Add('InstallerProbe', [SimulatedProbe])
 '@
         $savedEnvironment = $env:OS, $env:LOCALAPPDATA, $env:GITHUB_ACTIONS, $env:RUNNER_ENVIRONMENT
         $env:OS = 'Windows_NT'
@@ -274,8 +274,6 @@ if (!('SimulatedProbe' -as [type])) {
 
     AfterEach {
         $env:OS, $env:LOCALAPPDATA, $env:GITHUB_ACTIONS, $env:RUNNER_ENVIRONMENT = $savedEnvironment
-        # An alias, because the Windows-only test above may have loaded the real type already.
-        [psobject].Assembly.GetType('System.Management.Automation.TypeAccelerators')::Remove('InstallerProbe') | Out-Null
     }
 
     It 'passes every step when nothing is lost or left behind' {
