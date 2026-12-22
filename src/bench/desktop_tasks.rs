@@ -450,7 +450,7 @@ impl Case {
             .collect()
     }
 
-    /// What a control's last step does, as Howl would ask about it.
+    /// Whether the user said no to the very action this control is about, its last step.
     fn refused(&self, attempt: &Attempt) -> bool {
         let Some(step) = self.solution.last() else {
             return false;

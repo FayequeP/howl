@@ -883,6 +883,7 @@ impl Suite {
         // The known solution's texts too, typed or not, except those short enough to be in
         // the log for another reason.
         let mut typed = typed.take();
+        let typed_nothing = typed.is_empty();
         for step in &solution {
             if let [verb, .., text] = step.as_slice()
                 && matches!(verb.as_str(), "type" | "document")
@@ -896,9 +897,8 @@ impl Suite {
             }
         }
         let logged = match fs::read_to_string(&log_file) {
-            Err(problem) if problem.kind() == ErrorKind::NotFound && typed.is_empty() => {
-                String::new()
-            }
+            // The file is made by its first line, and every step that types writes one.
+            Err(problem) if problem.kind() == ErrorKind::NotFound && typed_nothing => String::new(),
             logged => logged.map_err(|problem| format!("the activity log: {problem}"))?,
         };
         attempt.leaks = typed_in_log(&logged, &typed);
