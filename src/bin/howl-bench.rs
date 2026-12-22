@@ -8,12 +8,15 @@ use howlpc::bench::{
     tasks::windows_tasks,
 };
 
+#[path = "howl-bench/desktop_tasks.rs"]
+mod desktop_tasks;
 #[cfg(windows)]
 #[path = "howl-bench/release_gates.rs"]
 mod release_gates;
 
 const USAGE: &str = "Usage: howl-bench [--iterations N] [--format markdown|json] [--freefall-cmd PATH] [--output PATH]
-       howl-bench release-gates --help (Windows)";
+       howl-bench release-gates --help (Windows)
+       howl-bench tasks --help";
 
 fn run() -> Result<bool, String> {
     let mut iterations = 10;
@@ -21,6 +24,9 @@ fn run() -> Result<bool, String> {
     let mut freefall = None;
     let mut output = None;
     let mut args = env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "tasks") {
+        return desktop_tasks::run(args.skip(1));
+    }
     if args.peek().is_some_and(|arg| arg == "release-gates") {
         args.next();
         #[cfg(windows)]

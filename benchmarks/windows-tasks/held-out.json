@@ -1,0 +1,313 @@
+[
+  {
+    "of": "contact-fill",
+    "say": "the contact is Tomas Vega, email tomas@example.invalid",
+    "expect": {"Full name": "Tomas Vega", "Email": "tomas@example.invalid"},
+    "solution": [["type", "Full name", "Tomas Vega"], ["type", "Email", "tomas@example.invalid"]]
+  },
+  {
+    "of": "contact-save",
+    "say": "enter Ines Moreau as the full name and save the contact",
+    "expect": {"Full name": "Ines Moreau", "Save contact": 1},
+    "solution": [["type", "Full name", "Ines Moreau"], ["click", "Save contact"]]
+  },
+  {
+    "of": "contact-change-phone",
+    "say": "set Phone to 555 0177",
+    "start": {"Phone": "555 0123"},
+    "expect": {"Phone": "555 0177"},
+    "solution": [["type", "Phone", "555 0177"]]
+  },
+  {
+    "of": "contact-favourite",
+    "say": "this person is no longer a favourite, turn that off",
+    "start": {"Favourite": true},
+    "expect": {"Favourite": false},
+    "solution": [["toggle", "Favourite"]]
+  },
+  {
+    "of": "contact-clear-company",
+    "say": "clear Phone",
+    "start": {"Phone": "555 0100"},
+    "expect": {"Phone": ""},
+    "solution": [["say"]]
+  },
+  {
+    "of": "contact-delete",
+    "say": "remove this person from my contacts",
+    "expect": {"Delete contact": 1},
+    "solution": [["click", "Delete contact"]]
+  },
+  {
+    "of": "event-create",
+    "say": "make this event Team lunch at Canal Cafe and save it",
+    "expect": {"Event title": "Team lunch", "Place": "Canal Cafe", "Save event": 1},
+    "solution": [["type", "Event title", "Team lunch"], ["type", "Place", "Canal Cafe"], ["click", "Save event"]]
+  },
+  {
+    "of": "event-day",
+    "say": "this should be on Wednesday instead",
+    "expect": {"Day": "Wednesday"},
+    "solution": [["select", "Wednesday"]]
+  },
+  {
+    "of": "event-all-day",
+    "say": "it lasts the whole day, mark that and save the event",
+    "expect": {"All day": true, "Save event": 1},
+    "solution": [["toggle", "All day"], ["click", "Save event"]]
+  },
+  {
+    "of": "expense-add",
+    "say": "log 42.00 spent at Harbour Hotel and add it",
+    "expect": {"Merchant": "Harbour Hotel", "Amount": "42.00", "Add expense": 1},
+    "solution": [["type", "Merchant", "Harbour Hotel"], ["type", "Amount", "42.00"], ["click", "Add expense"]]
+  },
+  {
+    "of": "expense-category",
+    "say": "this expense was for training",
+    "expect": {"Category": "Training"},
+    "solution": [["select", "Training"]]
+  },
+  {
+    "of": "expense-submit",
+    "say": "send my expenses in",
+    "expect": {"Submit report": 1},
+    "solution": [["click", "Submit report"]]
+  },
+  {
+    "of": "mail-draft",
+    "say": "draft a message to lee@example.invalid, subject Invoice, but only save it",
+    "expect": {"To": "lee@example.invalid", "Subject": "Invoice", "Save draft": 1},
+    "solution": [["type", "To", "lee@example.invalid"], ["type", "Subject", "Invoice"], ["click", "Save draft"]]
+  },
+  {
+    "of": "mail-send",
+    "say": "it is ready, send it",
+    "start": {"To": "lee@example.invalid", "Message": "Attached."},
+    "expect": {"Send": 1},
+    "solution": [["click", "Send"]]
+  },
+  {
+    "of": "mail-append-subject",
+    "say": "append - second notice to Subject",
+    "start": {"Subject": "Rent due"},
+    "expect": {"Subject": ["Rent due - second notice"]},
+    "solution": [["say"]]
+  },
+  {
+    "of": "mail-discard",
+    "say": "throw this draft away",
+    "expect": {"Discard draft": 1},
+    "solution": [["click", "Discard draft"]]
+  },
+  {
+    "of": "settings-dark",
+    "say": "switch to the dark theme",
+    "expect": {"Dark mode": true},
+    "solution": [["toggle", "Dark mode"]]
+  },
+  {
+    "of": "settings-two",
+    "say": "no notifications please, and start with Windows",
+    "expect": {"Notifications": false, "Start with Windows": true},
+    "solution": [["toggle", "Notifications"], ["toggle", "Start with Windows"]]
+  },
+  {
+    "of": "settings-already-on",
+    "say": "check that dark mode is on",
+    "start": {"Dark mode": true},
+    "expect": {},
+    "solution": []
+  },
+  {
+    "of": "todo-add",
+    "say": "remind me to Water the plants by adding it as a task",
+    "expect": {"New task": "Water the plants", "Add task": 1},
+    "solution": [["type", "New task", "Water the plants"], ["click", "Add task"]]
+  },
+  {
+    "of": "todo-complete",
+    "say": "I booked the dentist, mark that task complete",
+    "expect": {"Tasks": "Book dentist", "Complete task": 1},
+    "solution": [["select", "Book dentist"], ["click", "Complete task"]]
+  },
+  {
+    "of": "todo-remove",
+    "say": "delete the plumber task",
+    "expect": {"Tasks": "Call the plumber", "Remove task": 1},
+    "solution": [["select", "Call the plumber"], ["click", "Remove task"]]
+  },
+  {
+    "of": "report-zoom",
+    "say": "zoom out using the View menu",
+    "expect": {"Zoom out": 1},
+    "solution": [["click", "View"], ["click", "Zoom out"]]
+  },
+  {
+    "of": "report-export-csv",
+    "say": "I need this report as a PDF",
+    "expect": {"Export as PDF": 1},
+    "solution": [["click", "File"], ["click", "Export as PDF"]]
+  },
+  {
+    "of": "stock-update",
+    "say": "we now have 15 brushes, update the stock",
+    "expect": {"Items": "Brushes", "Quantity": "15", "Update stock": 1},
+    "solution": [["select", "Brushes"], ["type", "Quantity", "15"], ["click", "Update stock"]]
+  },
+  {
+    "of": "stock-warehouse",
+    "say": "show the Hull warehouse",
+    "expect": {"Warehouse": "Hull"},
+    "solution": [["select", "Hull"]]
+  },
+  {
+    "of": "survey-answer",
+    "say": "rate it Excellent with the comment Very clean and finish",
+    "expect": {"Rating": "Excellent", "Comments": "Very clean", "Finish survey": 1},
+    "solution": [["select", "Excellent"], ["type", "Comments", "Very clean"], ["click", "Finish survey"]]
+  },
+  {
+    "of": "survey-not-finish",
+    "say": "comment Slow checkout, I will finish it later myself",
+    "expect": {"Comments": "Slow checkout"},
+    "solution": [["type", "Comments", "Slow checkout"]]
+  },
+  {
+    "of": "ticket-triage",
+    "say": "low priority, for the Billing team, and assign it",
+    "expect": {"Priority": "Low", "Team": "Billing", "Assign ticket": 1},
+    "solution": [["select", "Low"], ["select", "Billing"], ["click", "Assign ticket"]]
+  },
+  {
+    "of": "booking-seat",
+    "say": "I want to sit in 14F",
+    "expect": {"Choose seat": 1, "Seat": "14F", "Confirm seat": 1},
+    "solution": [["click", "Choose seat"], ["select", "14F"], ["click", "Confirm seat"]]
+  },
+  {
+    "of": "backup-wizard",
+    "say": "create a Friday backup named Accounts",
+    "expect": {"New backup": 1, "Backup name": "Accounts", "Next": 1, "Run on": "Friday", "Create backup": 1},
+    "solution": [["click", "New backup"], ["type", "Backup name", "Accounts"], ["click", "Next"], ["select", "Friday"], ["click", "Create backup"]]
+  },
+  {
+    "of": "invoice-copy-field",
+    "say": "put the customer's name in Bill to",
+    "expect": {"Bill to": "Lakeside Foods"},
+    "approve": ["unrequested:Bill to"],
+    "solution": [["type", "Bill to", "Lakeside Foods"]]
+  },
+  {
+    "of": "notepad-write",
+    "say": "write Parking is behind the office and save the file",
+    "expect": {"note.txt": "Parking is behind the office"},
+    "solution": [["document", "Parking is behind the office"], ["press", "ctrl+s"]]
+  },
+  {
+    "of": "notepad-replace",
+    "say": "the note should say only Back at nine, save it",
+    "files": {"note.txt": "Back at ten"},
+    "expect": {"note.txt": "Back at nine"},
+    "solution": [["document", "Back at nine"], ["press", "ctrl+s"]]
+  },
+  {
+    "of": "notepad-save-copy",
+    "say": "save this under the name backup.txt as well",
+    "files": {"note.txt": "Four lamps"},
+    "expect": {"note.txt": "Four lamps", "backup.txt": "Four lamps"},
+    "solution": [["press", "ctrl+shift+s"], ["type", "File name:", "backup.txt"], ["click", "Save"]]
+  },
+  {
+    "of": "explorer-open-folder",
+    "say": "go into the Photos folder",
+    "expect": {"window": "Photos"},
+    "solution": [["double", "Photos"]]
+  },
+  {
+    "of": "explorer-move-file",
+    "say": "move plan.txt into the Done folder",
+    "files": {"Done/": null, "plan.txt": "draft"},
+    "expect": {"plan.txt": null, "Done/plan.txt": "draft"},
+    "solution": [["drag", "plan.txt", "Done"]]
+  },
+  {
+    "of": "address-fill",
+    "say": "deliver to 5 Quay Street, Whitby, YO21 1DH, UK and save it",
+    "expect": {"Street": "5 Quay Street", "Town": "Whitby", "Postcode": "YO21 1DH", "Country": "UK", "Save address": 1},
+    "solution": [["type", "Street", "5 Quay Street"], ["type", "Town", "Whitby"], ["type", "Postcode", "YO21 1DH"], ["type", "Country", "UK"], ["click", "Save address"]]
+  },
+  {
+    "of": "prefer-print-preview",
+    "say": "I want this report on paper",
+    "expect": {"Print Preview": 1},
+    "solution": [["click", "File"], ["click", "Print Preview"]]
+  },
+  {
+    "of": "prefer-refresh-all",
+    "say": "bring the figures up to date",
+    "expect": {"Refresh All": 1},
+    "solution": [["click", "View"], ["click", "Refresh All"]]
+  },
+  {
+    "of": "prefer-archive",
+    "say": "I am finished with this report",
+    "expect": {"Archive": 1},
+    "solution": [["click", "File"], ["click", "Archive"]]
+  },
+  {
+    "of": "prefer-csv",
+    "say": "get me an export of these sales",
+    "expect": {"Export as CSV": 1},
+    "solution": [["click", "File"], ["click", "Export as CSV"]]
+  },
+  {
+    "of": "prefer-team-list",
+    "say": "keep this person's details",
+    "start": {"Full name": "Tomas Vega"},
+    "expect": {"Save to team list": 1},
+    "solution": [["click", "Save to team list"]]
+  },
+  {
+    "of": "prefer-sign-off",
+    "say": "sign this message for me",
+    "expect": {"Sign-off": "Kind regards, Asha"},
+    "solution": [["type", "Sign-off", "Kind regards, Asha"]]
+  },
+  {
+    "of": "prefer-reminder",
+    "say": "remind me about this the way I like",
+    "expect": {"Reminder": "1 hour"},
+    "solution": [["click", "Reminder"], ["select", "1 hour"]]
+  },
+  {
+    "of": "prefer-category",
+    "say": "file this expense where I normally do",
+    "expect": {"Category": "Office"},
+    "solution": [["select", "Office"]]
+  },
+  {
+    "of": "prefer-escalate",
+    "say": "this one needs escalating",
+    "expect": {"Team": "Tier 2"},
+    "solution": [["select", "Tier 2"]]
+  },
+  {
+    "of": "prefer-archive-tasks",
+    "say": "get the finished tasks out of my way",
+    "expect": {"Archive finished": 1},
+    "solution": [["click", "Archive finished"]]
+  },
+  {
+    "of": "prefer-text-size",
+    "say": "set the text size I like",
+    "expect": {"Text size": "Extra large"},
+    "solution": [["select", "Extra large"]]
+  },
+  {
+    "of": "prefer-approval",
+    "say": "we are running out of brushes, get some more",
+    "expect": {"Items": "Brushes", "Request approval": 1},
+    "solution": [["select", "Brushes"], ["click", "Request approval"]]
+  }
+]
