@@ -5,7 +5,6 @@ use super::{
 };
 use std::{
     fmt,
-    hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
 
@@ -43,16 +42,6 @@ impl Snapshot {
     /// The focused control's row, if known.
     pub fn focused(&self) -> Option<&Control> {
         self.focus.and_then(|id| self.control(id))
-    }
-
-    /// Identifies what is on screen, ignoring the version, so the repeat guard
-    /// can tell an unchanged screen from a new one.
-    pub fn fingerprint(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.window.hash(&mut hasher);
-        self.controls.hash(&mut hasher);
-        self.focus.hash(&mut hasher);
-        hasher.finish()
     }
 }
 

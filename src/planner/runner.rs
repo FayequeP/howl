@@ -13,8 +13,9 @@ use super::{
 };
 use crate::{commands, vision::Area};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
+    hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
 
@@ -29,7 +30,8 @@ pub struct Limits {
     /// Actions tried per instruction.
     pub max_actions: usize,
     pub max_time: Duration,
-    /// Tries of the same action on an unchanged screen.
+    /// Tries of the same action on an unchanged screen, labels that tick by themselves
+    /// aside.
     pub max_repeats: u32,
 }
 
@@ -121,6 +123,120 @@ struct Hands<'h> {
     clock: &'h dyn Clock,
 }
 
+/// What a snapshot showed, as hashes only, to compare it with a later one.
+#[derive(Clone)]
+struct Screen {
+    /// The window's title and the focus.
+    frame: u64,
+    rows: Vec<Row>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Row {
+    id: ControlId,
+    /// The whole row.
+    exact: u64,
+    /// The row with every number in its name and value taken as the same.
+    wording: u64,
+}
+
+impl Screen {
+    fn of(snapshot: &Snapshot) -> Self {
+        Self {
+            frame: hash(&(&snapshot.window, snapshot.focus)),
+            rows: snapshot
+                .controls
+                .iter()
+                .map(|row| Row {
+                    id: row.id,
+                    exact: hash(row),
+                    wording: hash(&(
+                        &row.role,
+                        row.enabled,
+                        without_numbers(&row.name),
+                        without_numbers(&row.value),
+                    )),
+                })
+                .collect(),
+        }
+    }
+}
+
+fn hash(value: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn without_numbers(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let c = if c.is_ascii_digit() { '0' } else { c };
+        if c != '0' || !out.ends_with('0') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The attempts no change was seen for, to tell a retry on the same screen from one on
+/// a new screen.
+#[derive(Default)]
+struct Attempts {
+    tried: Vec<(String, Screen)>,
+    /// Labels whose numbers go on changing while nothing is played, such as a clock.
+    ticking: HashSet<ControlId>,
+    /// The screen the latest attempt was made on, until the next action.
+    last: Option<Screen>,
+    /// The screen the reply being read was asked for, until an attempt.
+    shown: Option<Screen>,
+}
+
+impl Attempts {
+    /// Find the labels that tick, from the screen right before the first action after an
+    /// attempt. A late effect of the attempt changes a label once, so only one whose
+    /// numbers changed both before and after the model was shown the screen ticks.
+    fn find_ticking(&mut self, now: &Screen) {
+        let (Some(last), Some(shown)) = (self.last.take(), &self.shown) else {
+            return;
+        };
+        let ticked =
+            |a: &Row, b: &Row| a.id == b.id && a.wording == b.wording && a.exact != b.exact;
+        self.ticking.extend(
+            last.rows
+                .iter()
+                .zip(&shown.rows)
+                .zip(&now.rows)
+                .filter(|((last, shown), now)| ticked(last, shown) && ticked(shown, now))
+                .map(|(_, now)| now.id),
+        );
+    }
+
+    fn count(&self, signature: &str, now: &Screen) -> usize {
+        self.tried
+            .iter()
+            .filter(|(tried, screen)| tried == signature && self.same(screen, now))
+            .count()
+    }
+
+    fn same(&self, then: &Screen, now: &Screen) -> bool {
+        then.frame == now.frame
+            && then.rows.len() == now.rows.len()
+            && then.rows.iter().zip(&now.rows).all(|(then, now)| {
+                then == now
+                    || then.id == now.id
+                        && then.wording == now.wording
+                        && self.ticking.contains(&now.id)
+            })
+    }
+
+    fn add(&mut self, signature: String, screen: Screen) {
+        self.last = Some(screen.clone());
+        self.shown = None;
+        self.tried.push((signature, screen));
+    }
+}
+
 /// One task: its instructions, its plan and its budget. `run` drives it until
 /// it is done or needs the user; after `instruct` it can run again and keeps
 /// the steps already done.
@@ -144,8 +260,7 @@ pub struct Task {
     new_steps: usize,
     invalid_in_row: u32,
     feedback: Option<String>,
-    /// Attempts that changed nothing, by action and screen.
-    attempts: HashMap<(String, u64), u32>,
+    attempts: Attempts,
     started: Option<Duration>,
     /// Set by a new instruction: nothing plays until the next reply has ended,
     /// so the model can replace or cancel queued steps first.
@@ -198,7 +313,7 @@ impl Task {
             new_steps: 0,
             invalid_in_row: 0,
             feedback: None,
-            attempts: HashMap::new(),
+            attempts: Attempts::default(),
             started: None,
             hold: false,
             writing: false,
@@ -275,7 +390,7 @@ impl Task {
         self.actions = 0;
         self.new_steps = 0;
         self.invalid_in_row = 0;
-        self.attempts.clear();
+        self.attempts = Attempts::default();
         self.started = None;
     }
 
@@ -323,6 +438,7 @@ impl Task {
             }
             self.cancel_guesses();
             let table = hands.observer.snapshot();
+            self.attempts.shown = Some(Screen::of(&table));
             let windows = hands.observer.windows();
             let notes = self
                 .context
@@ -723,6 +839,8 @@ impl Task {
             .clone();
         self.queue.seal_before(action.step);
         let mut before = hands.observer.snapshot();
+        let screen = Screen::of(&before);
+        self.attempts.find_ticking(&screen);
         if let Some((previous, seen)) = &self.reply_seen
             && self.guesses.get(&act) != Some(previous)
             && moved_on(seen, &before)
@@ -775,8 +893,8 @@ impl Task {
             return Ok(());
         }
 
-        let attempt = (action.op.signature(), before.fingerprint());
-        if self.attempts.get(&attempt).copied().unwrap_or_default() >= self.limits.max_repeats {
+        let signature = action.op.signature();
+        if self.attempts.count(&signature, &screen) >= self.limits.max_repeats as usize {
             return Err(Interrupt::Stop(Outcome::Stuck(Stuck::Repeated {
                 act,
                 description: safety::describe(&action, &before),
@@ -843,7 +961,7 @@ impl Task {
             },
         };
         if !matches!(state, ActState::Verified(_)) {
-            *self.attempts.entry(attempt).or_default() += 1;
+            self.attempts.add(signature, screen);
         }
         self.queue.record(act, state);
         Ok(())
@@ -966,5 +1084,191 @@ fn same_window((id, title): &(Option<u64>, String), now: &Snapshot) -> bool {
     match (id, now.window_id) {
         (Some(id), Some(now_id)) => *id == now_id,
         _ => *title == now.window,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::{
+        boundary::Control,
+        fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, trace},
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    const BUTTON: ControlId = 21;
+
+    /// A window whose button never shows a confirmed effect, with labels that depend on
+    /// how often the screen was read and the button clicked.
+    #[derive(Clone)]
+    struct Labelled {
+        screen: FakeScreen,
+        reads: Rc<Cell<u32>>,
+        clicks: Rc<Cell<u32>>,
+        labels: fn(u32, u32) -> Vec<String>,
+    }
+
+    impl Executor for Labelled {
+        fn execute(&mut self, action: &Action, table: &Snapshot) -> Execution {
+            if matches!(action.op, Op::Click { .. }) {
+                self.clicks.set(self.clicks.get() + 1);
+            }
+            self.screen.execute(action, table)
+        }
+    }
+
+    impl Observer for Labelled {
+        fn snapshot(&mut self) -> Snapshot {
+            self.reads.set(self.reads.get() + 1);
+            let mut table = self.screen.snapshot();
+            let labels = (self.labels)(self.reads.get(), self.clicks.get());
+            table
+                .controls
+                .extend(labels.into_iter().zip(90..).map(|(name, id)| Control {
+                    id,
+                    role: "other".into(),
+                    name,
+                    value: String::new(),
+                    enabled: true,
+                }));
+            table
+        }
+
+        fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence {
+            self.screen.evidence(action, before)
+        }
+    }
+
+    struct Ran {
+        outcome: Outcome,
+        clicks: u32,
+        replies: usize,
+        questions: usize,
+    }
+
+    /// Click `button` once per reply for `tries` replies, waiting before each retry when
+    /// `waits`, then ask. `said` are the user's words at the given polls.
+    fn retry(
+        button: &str,
+        labels: fn(u32, u32) -> Vec<String>,
+        tries: u32,
+        waits: bool,
+        said: &[(usize, &str)],
+    ) -> Ran {
+        let trace = trace();
+        let mut model = ScriptedModel::new(&trace);
+        let mut act = 0;
+        for turn in 0..tries {
+            let mut lines = vec![r#"{"step":1,"goal":"It worked"}"#.to_owned()];
+            if waits && turn > 0 {
+                act += 1;
+                lines.push(format!(r#"{{"act":{act},"step":1,"do":"wait","ms":500}}"#));
+            }
+            act += 1;
+            lines.push(format!(
+                r#"{{"act":{act},"step":1,"do":"click","control":{BUTTON}}}"#
+            ));
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            model = model.lines(&lines);
+        }
+        model = model.lines(&[r#"{"ask":"What now?"}"#]);
+        let screen = Labelled {
+            screen: FakeScreen::new(&trace, "Form", &[(BUTTON, "button", button)]).ignore(BUTTON),
+            reads: Rc::default(),
+            clicks: Rc::default(),
+            labels,
+        };
+        let mut approver = ScriptedApprover::new(&trace, &[]);
+        let outcome = Task::new("Do it", Limits::default()).run(&mut Boundaries {
+            model: &mut model,
+            executor: &mut screen.clone(),
+            observer: &mut screen.clone(),
+            approver: &mut approver,
+            inbox: &mut ScriptedInbox::new(&trace, said),
+            clock: &FakeClock::default(),
+        });
+        Ran {
+            outcome,
+            clicks: screen.clicks.get(),
+            replies: model.prompts.len(),
+            questions: approver.requests.len(),
+        }
+    }
+
+    fn clock(reads: u32) -> String {
+        format!("12:{:02}:{:02}", reads / 60, reads % 60)
+    }
+
+    #[test]
+    fn a_ticking_label_does_not_make_an_ineffective_retry_look_new() {
+        for waits in [false, true] {
+            let ran = retry("Refresh", |reads, _| vec![clock(reads)], 6, waits, &[]);
+            assert!(
+                matches!(ran.outcome, Outcome::Stuck(Stuck::Repeated { .. })),
+                "waits {waits}: {:?}",
+                ran.outcome
+            );
+            assert_eq!((ran.clicks, ran.replies), (2, 3), "waits {waits}");
+        }
+    }
+
+    #[test]
+    fn a_retry_goes_on_while_anything_but_a_ticking_label_changes() {
+        // Each click turns the page, though no event confirmed it: at once, or only
+        // after the model was shown the screen (two reads per turn).
+        let at_once: fn(u32, u32) -> Vec<String> =
+            |reads, clicks| vec![clock(reads), format!("Page {}", clicks + 1)];
+        let late: fn(u32, u32) -> Vec<String> =
+            |reads, _| vec![clock(reads), format!("Page {}", reads / 2 + 1)];
+        let status: fn(u32, u32) -> Vec<String> = |reads, clicks| {
+            let status = ["Offline", "Connecting", "Busy", "Ready", "Online"];
+            vec![clock(reads), status[clicks as usize % 5].into()]
+        };
+        let loading: fn(u32, u32) -> Vec<String> = |reads, _| {
+            let page = match reads {
+                1 => "Page 1".into(),
+                _ if reads % 2 == 1 => "Loading".into(),
+                _ => format!("Page {}", reads / 2),
+            };
+            vec![clock(reads), page]
+        };
+        // The fifth read is the third turn's first.
+        let countdown: fn(u32, u32) -> Vec<String> = |reads, _| match reads {
+            ..5 => vec![format!("Ready in {} s", 60 - reads)],
+            _ => vec!["Ready".into()],
+        };
+        for (case, labels, tries) in [
+            ("page", at_once, 5),
+            ("late page", late, 5),
+            ("loading page", loading, 5),
+            ("status", status, 5),
+            ("countdown", countdown, 3),
+        ] {
+            let ran = retry("Next", labels, tries, false, &[]);
+            assert_eq!(ran.outcome, Outcome::Asked("What now?".into()), "{case}");
+            assert_eq!(ran.clicks, tries, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_correction_lets_an_ineffective_action_run_again_beside_a_ticking_label() {
+        // Polls 1 to 4 are the first two turns; the fifth starts the third turn.
+        let labels = |reads, _| vec![clock(reads)];
+        let ran = retry("Refresh", labels, 6, false, &[(5, "try again")]);
+        assert!(matches!(
+            ran.outcome,
+            Outcome::Stuck(Stuck::Repeated { .. })
+        ));
+        assert_eq!(ran.clicks, 4);
+    }
+
+    #[test]
+    fn an_unconfirmed_send_beside_a_ticking_label_asks_each_time_and_stops() {
+        let ran = retry("Send", |reads, _| vec![clock(reads)], 6, false, &[]);
+        assert!(matches!(
+            ran.outcome,
+            Outcome::Stuck(Stuck::Repeated { .. })
+        ));
+        assert_eq!((ran.clicks, ran.questions), (2, 2));
     }
 }
