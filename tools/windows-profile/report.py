@@ -63,39 +63,45 @@ def cpu_at(samples, at):
     return low + (high - low) * (at - before["at_ms"]) / (after["at_ms"] - before["at_ms"])
 
 
-def model_runs(sample):
-    return sample["roles"].get("model", {}).get("processes", 0) > 0
+def runs(sample, *roles):
+    return any(sample["roles"].get(role, {}).get("processes", 0) > 0 for role in roles)
 
 
 def measure(trial, sessions):
-    """The trial's resources, or None when no session sampled its whole window."""
+    """What the trial used, or None when that is unknown, and the problem with it."""
+    fitting = []
     for session in sessions:
         samples = session["samples"]
         origin = session["started_unix_ms"]
         start = trial.get("started_unix_ms", origin) - origin
         end = trial["ended_unix_ms"] - origin
-        if session["label"] != trial["label"] or start < 0 or not start < end <= samples[-1]["at_ms"]:
-            continue
-        inside = [s for s in samples if start <= s["at_ms"] <= end]
-        if not inside:
-            return None
-        before = [s for s in samples if s["at_ms"] <= start][-1]
-        conflict = None
-        if trial["state"] == "cold" and model_runs(before):
-            conflict = "marked cold, but the model was already running"
-        if trial["state"] == "warm" and not model_runs(before) and any(map(model_runs, samples)):
-            conflict = "marked warm, but the model was not running yet"
-        return {
-            "elapsed_ms": end - start,
-            "cpu_ms": cpu_at(samples, end) - cpu_at(samples, start),
-            "samples": len(inside),
-            "conflict": conflict,
-            "memory": {
-                field: [value for s in inside if (value := total(s, field)) is not None]
-                for field in MEMORY
-            },
-        }
-    return None
+        if session["label"] == trial["label"] and 0 <= start < end <= samples[-1]["at_ms"]:
+            fitting.append((samples, start, end))
+    if len(fitting) > 1:
+        return None, "more than one session with its label covers its window"
+    samples, start, end = fitting[0] if fitting else ([], 0, 0)
+    inside = [s for s in samples if start <= s["at_ms"] <= end]
+    if not inside or samples[0]["at_ms"] > start:
+        return None, "no session with its label sampled its whole window"
+    measured = {"elapsed_ms": end - start, "samples": len(inside)}
+    if not any(runs(s, *HOWL_ROLES) for s in inside):
+        unknown = {"cpu_ms": None, "memory": {field: [] for field in MEMORY}}
+        return measured | unknown, "no Howl or model process was seen in its window"
+    measured["cpu_ms"] = cpu_at(samples, end) - cpu_at(samples, start)
+    measured["memory"] = {
+        field: [value for s in inside if (value := total(s, field)) is not None] for field in MEMORY
+    }
+    before = [s for s in samples if s["at_ms"] <= start][-1]
+    problem = None
+    if trial["state"] == "cold" and runs(before, "model"):
+        problem = "marked cold, but the model was already running"
+    if trial["state"] == "warm" and not runs(before, "model") and any(runs(s, "model") for s in samples):
+        problem = "marked warm, but the model was not running yet"
+    return measured, problem
+
+
+def resources_known(measured):
+    return measured is not None and measured["cpu_ms"] is not None
 
 
 def summarize(sessions, trials, baseline=None):
@@ -108,13 +114,11 @@ def summarize(sessions, trials, baseline=None):
         if session["unreadable_processes"]:
             problems.append(f"session {number}: {session['unreadable_processes']} processes could not be read")
     for number, trial in enumerate(trials, 1):
-        measured = measure(trial, sessions)
-        if measured is None:
-            problems.append(f"trial {number}: no session with its label sampled its whole window")
-        elif measured["conflict"]:
-            problems.append(f"trial {number}: {measured['conflict']}")
+        measured, problem = measure(trial, sessions)
+        if problem:
+            problems.append(f"trial {number}: {problem}")
         if trial["state"] == "idle":
-            if measured:
+            if resources_known(measured):
                 idle[trial["label"], trial["case"]].append(measured)
         else:
             groups[trial["label"], trial["state"]].append((trial, measured))
@@ -135,18 +139,18 @@ def summarize_group(rows):
     measured = [m for _, m in rows if m]
     passed = [t for t, _ in rows if t.get("verified") is True]
     times = [m["elapsed_ms"] for t, m in rows if m and t.get("verified") is True]
-    complete = len(measured) == len(rows)
+    unmeasured = sum(not resources_known(m) for _, m in rows)
     return {
         "attempts": len(rows),
         "verified": len(passed),
         "ungraded": sum(t.get("verified") is None for t, _ in rows),
-        "unmeasured": len(rows) - len(measured),
+        "unmeasured": unmeasured,
         "timed": len(times),
         "elapsed_ms": {
             "p50": median(times), "p95": percentile(times, 95), "max": max(times),
         } if times else None,
         "cpu_ms_per_verified":
-            sum(m["cpu_ms"] for m in measured) / len(passed) if passed and complete else None,
+            sum(m["cpu_ms"] for m in measured) / len(passed) if passed and not unmeasured else None,
         **{
             f"peak_{field}": max((p for m in measured if (p := peak(m, field)) is not None), default=None)
             for field in MEMORY
@@ -189,22 +193,24 @@ def compare(label, base, new, problems):
         if key not in base or key not in new:
             problems.append(f"{label}: {name} ran on one side only")
             continue
-        old_runs, new_runs = (
-            [m for t, m in side[key] if m and t.get("verified") is True] for side in (base, new)
+        old_passed, new_passed = (
+            [m for t, m in side[key] if t.get("verified") is True] for side in (base, new)
         )
-        if old_runs and new_runs:
-            for field, read in (
-                ("elapsed", lambda m: m["elapsed_ms"]),
-                ("cpu", lambda m: m["cpu_ms"]),
-                ("peak_working_set", peak),
-            ):
-                before = median(map(read, old_runs))
-                if before:
-                    ratios[field].append(median(map(read, new_runs)) / before)
-        elif old_runs:
+        if old_passed and not new_passed:
             lost.append(name)
-        elif new_runs:
+        if new_passed and not old_passed:
             gained.append(name)
+        old_runs, new_runs = ([m for m in passed if m] for passed in (old_passed, new_passed))
+        if not old_runs or not new_runs:
+            continue
+        for field, read in (
+            ("elapsed", lambda m: m["elapsed_ms"]),
+            ("cpu", lambda m: m["cpu_ms"]),
+            ("peak_working_set", peak),
+        ):
+            before, after = (list(map(read, side)) for side in (old_runs, new_runs))
+            if None not in before + after and median(before):
+                ratios[field].append(median(after) / median(before))
     return {
         "pairs": len(ratios["elapsed"]),
         "faster": sum(r < 1 for r in ratios["elapsed"]),

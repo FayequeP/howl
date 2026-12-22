@@ -96,6 +96,7 @@ class KnownWorkloads(unittest.TestCase):
         session = self.measure(HOLD.format(mib=1, seconds=0.2))
         times = [session["started_unix_ms"], *(s["at_ms"] for s in session["samples"])]
         self.assertTrue(all(type(at) is int for at in times), "fractions do not survive adding a Unix time")
+        self.assertEqual(session["samples"][0]["at_ms"], 0)
 
     def test_cpu_time_is_the_time_the_work_used(self):
         session = self.measure(spawn(BURN.format(seconds=2)))

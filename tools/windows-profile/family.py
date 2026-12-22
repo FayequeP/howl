@@ -184,8 +184,8 @@ def run(command, interval_ms, timeout=None, stop_after=None):
             at = (perf_counter() - start) * 1000
             samples.append({"at_ms": round(at), "roles": family.sample()})
 
+        samples.append({"at_ms": 0, "roles": family.sample()})
         start, started_unix_ms = perf_counter(), time() * 1000
-        sample()
         if resume(thread) == 0xFFFFFFFF:
             raise C.WinError(C.get_last_error())
         limit_s = timeout or stop_after

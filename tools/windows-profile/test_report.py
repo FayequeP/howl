@@ -84,6 +84,44 @@ class Trials(unittest.TestCase):
         summary = summarize([session(label="base")], [trial(1000, 3000, label="new")])
         self.assertEqual(group(summary, label="new")["unmeasured"], 1)
 
+    def test_a_late_first_sample_costs_only_the_trial_that_needed_it(self):
+        late = session()
+        late["samples"][0]["at_ms"] = 1
+        from_launch = trial(0, 3000)
+        del from_launch["started_unix_ms"]
+        summary = summarize(
+            [late, session(label="new", started=START + 20_000)],
+            [from_launch, trial(1000, 3000), trial(21_000, 23_000, label="new")],
+        )
+        self.assertEqual((group(summary)["verified"], group(summary)["unmeasured"]), (2, 1))
+        self.assertEqual(group(summary, label="new")["elapsed_ms"]["p50"], 2000)
+        self.assertEqual(len(summary["problems"]), 1)
+        self.assertIn("trial 1:", summary["problems"][0])
+
+    def test_a_trial_that_fits_two_sessions_is_refused_in_either_order(self):
+        sessions = [session(), session(started=START + 200, model_mib=4000)]
+        for order in (sessions, sessions[::-1]):
+            summary = summarize(order, [trial(1000, 3000)])
+            self.assertEqual((group(summary)["verified"], group(summary)["unmeasured"]), (1, 1))
+            self.assertIsNone(group(summary)["peak_working_set"])
+            self.assertIn("trial 1: more than one session", summary["problems"][0])
+
+    def test_a_late_first_sample_does_not_hand_the_trial_to_an_overlapping_session(self):
+        late = session()
+        late["samples"][0]["at_ms"] = 1
+        row = trial(0, 3000)
+        del row["started_unix_ms"]
+        summary = summarize([late, session(started=START + 200, model_mib=4000)], [row])
+        self.assertEqual(group(summary)["unmeasured"], 1)
+        self.assertIsNone(group(summary)["peak_working_set"])
+
+    def test_a_trial_that_fits_one_of_two_overlapping_sessions_is_measured(self):
+        sessions = [session(), session(started=START + 5000, model_mib=4000)]
+        for order in (sessions, sessions[::-1]):
+            summary = summarize(order, [trial(1000, 3000)])
+            self.assertEqual(group(summary)["peak_working_set"], 1050 * MIB)
+            self.assertEqual(summary["problems"], [])
+
     def test_leaving_out_the_start_measures_from_the_launch(self):
         row = trial(0, 3000, state="cold")
         del row["started_unix_ms"]
@@ -110,6 +148,46 @@ class Trials(unittest.TestCase):
         got = summary["idle"]["base", "after-task"]
         self.assertEqual(got["working_set"], 1050 * MIB)
         self.assertAlmostEqual(got["cpu_percent_of_one_core"], 110)
+
+
+def without_howl(measured):
+    for sample in measured["samples"]:
+        sample["roles"] = {"other": role(400, sample["at_ms"])}
+    return measured
+
+
+class Unseen(unittest.TestCase):
+    """No Howl process in the samples is not the same as Howl using nothing."""
+
+    def test_cpu_and_memory_are_unknown_and_the_outcome_and_time_stay(self):
+        summary = summarize([without_howl(session())], [trial(1000, 3000)])
+        got = group(summary)
+        self.assertEqual((got["verified"], got["unmeasured"], got["elapsed_ms"]["p50"]), (1, 1, 2000))
+        for field in ("cpu_ms_per_verified", "peak_working_set", "peak_private_working_set", "peak_commit"):
+            self.assertIsNone(got[field], field)
+        self.assertIn("trial 1: no Howl or model process", summary["problems"][0])
+
+    def test_howl_that_exited_before_the_window_was_not_seen_in_it(self):
+        measured = session(model_from=99_999)
+        for sample in measured["samples"][5:]:
+            sample["roles"]["howl"] = role(0, 50, processes=0)
+        summary = summarize([measured], [trial(1000, 3000)])
+        self.assertIsNone(group(summary)["cpu_ms_per_verified"])
+        self.assertIn("no Howl or model process", summary["problems"][0])
+
+    def test_an_idle_window_makes_no_claim(self):
+        summary = summarize([without_howl(session())], [trial(1000, 3000, state="idle")])
+        self.assertEqual(summary["idle"], {})
+        self.assertIn("no Howl or model process", summary["problems"][0])
+
+    def test_howl_that_was_seen_and_used_no_cpu_is_a_real_zero(self):
+        measured = session(model_from=99_999)
+        for sample in measured["samples"]:
+            sample["roles"]["howl"]["cpu_ms"] = 70
+        summary = summarize([measured], [trial(1000, 3000)])
+        self.assertEqual(group(summary)["cpu_ms_per_verified"], 0)
+        self.assertEqual(group(summary)["peak_working_set"], 50 * MIB)
+        self.assertEqual(summary["problems"], [])
 
 
 class Sessions(unittest.TestCase):
@@ -142,8 +220,8 @@ class Percentiles(unittest.TestCase):
 class Matched(unittest.TestCase):
     later = 20_000
 
-    def pair(self, base_rows, new_rows, **changes):
-        new = session(label="new", started=START + self.later, **changes)
+    def pair(self, base_rows, new_rows, new=None, **changes):
+        new = new or session(label="new", started=START + self.later, **changes)
         shifted = [
             row | {"label": "new", "started_unix_ms": row["started_unix_ms"] + self.later,
                    "ended_unix_ms": row["ended_unix_ms"] + self.later}
@@ -168,6 +246,25 @@ class Matched(unittest.TestCase):
         )
         got = summary["matched"]["new"]
         self.assertEqual((got["pairs"], got["lost"], got["gained"]), (1, ["T02 warm"], []))
+
+    def test_a_case_both_sides_completed_is_neither_lost_nor_gained_when_unmeasured(self):
+        seen, unsampled = trial(1000, 3000), trial(1010, 1080)
+        for base_row, new_row in ((seen, unsampled), (unsampled, seen)):
+            summary = self.pair([base_row], [new_row])
+            got = summary["matched"]["new"]
+            self.assertEqual((got["pairs"], got["lost"], got["gained"]), (0, [], []))
+            self.assertEqual(len(summary["problems"]), 1)
+
+    def test_an_unmeasured_success_is_still_gained_over_a_failure(self):
+        got = self.pair([trial(1000, 3000, verified=False)], [trial(1010, 1080)])["matched"]["new"]
+        self.assertEqual((got["lost"], got["gained"]), ([], ["T01 warm"]))
+
+    def test_no_howl_process_on_one_side_gives_no_cpu_or_memory_ratio(self):
+        unseen = without_howl(session(label="new", started=START + self.later))
+        got = self.pair([trial(1000, 3000)], [trial(1000, 3000)], new=unseen)["matched"]["new"]
+        self.assertEqual((got["pairs"], got["elapsed_ratio"]), (1, 1))
+        self.assertIsNone(got["cpu_ratio"])
+        self.assertIsNone(got["peak_working_set_ratio"])
 
     def test_a_case_that_one_side_never_ran_is_a_problem(self):
         summary = self.pair([trial(1000, 3000), trial(4000, 5000, case="T02")], [trial(1000, 2000)])

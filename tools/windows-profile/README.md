@@ -73,9 +73,15 @@ python $tool report (Get-ChildItem $out\*.json).FullName --trials $out\trials.js
 - With `--baseline`, each case is compared with itself in the same state, and
   the median of those ratios is shown. Cases that only one side completed are
   listed as lost or gained.
-- **Problems** lists attempts that no session covered, a `cold` or `warm` label
-  the samples contradict, and cases that ran on one side only. The exit code is
-  then 1. Fix the trial rather than quoting the numbers.
+  This follows the grades alone; an attempt that was not measured is never lost
+  for that reason.
+- "–" means unknown, not zero. "Unmeasured" counts attempts without CPU and
+  memory: no session covered them, more than one did, or no Howl process was
+  seen. A runner whose program name does not start with `howl` is such a case.
+- **Problems** lists those attempts, a `cold` or `warm` label the samples
+  contradict, and cases that ran on one side only. The exit code is then 1. Fix
+  the trial rather than quoting the numbers.
+- Sessions with the same label must not overlap in time, on one PC or two.
 
 For a fair comparison: same PC, release builds, power plan and sampling
 interval; nothing else running; alternate the sides (baseline, new, baseline,
