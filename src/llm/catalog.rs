@@ -66,6 +66,19 @@ pub struct ModelSpec {
     /// Free physical memory needed to start: the peak resident memory measured
     /// in use with `--no-repack` and a 4096-token context, plus headroom.
     pub min_available: u64,
+    /// The drafter the model runs with. Howl downloads neither file of such a
+    /// pair: the user puts both in the models folder.
+    pub draft: Option<DraftSpec>,
+}
+
+/// A DFlash2 drafter pinned by size and SHA-256. It guesses tokens for the one
+/// model it was trained for, which keeps only those it would have picked, and
+/// cannot run on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftSpec {
+    pub file: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
 }
 
 /// Best planner in the local model trial (26/38 tasks); peaks at 3.1-3.3 GiB.
@@ -77,6 +90,7 @@ pub const QWEN3_5_4B: ModelSpec = ModelSpec {
     sha256: "d6981ab4d77ba712b48ef69d69042d75b5e39b9dce5fb5a5b054fd08e06afb95",
     license: "Apache-2.0",
     min_available: 3584 * MIB,
+    draft: None,
 };
 
 /// Half the accuracy of Qwen3.5-4B (14/38) at 2.6 GiB peak.
@@ -88,6 +102,7 @@ pub const MINISTRAL_3_3B: ModelSpec = ModelSpec {
     sha256: "9ed150d4367e68df0ac8e1540f6ddc65b42d0ee26378329d1ecbca60f93fc5f8",
     license: "Apache-2.0",
     min_available: 2944 * MIB,
+    draft: None,
 };
 
 /// Fits easily (1.7 GiB peak) but reached the goal on only 6/38 tasks.
@@ -99,14 +114,41 @@ pub const QWEN3_5_2B: ModelSpec = ModelSpec {
     sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
     license: "Apache-2.0",
     min_available: 1984 * MIB,
+    draft: None,
 };
 
-/// Every model the user can choose, best first.
+/// Liquid AI's LFM3-1.7B with its DFlash2 drafter, used only when
+/// `local-model.json` names it. Peaks at 1.6 GiB with both files loaded.
+/// On a 4-core Linux CPU it was slower than LFM3-1.7B without the drafter.
+pub const LFM3_1_7B_DFLASH2: ModelSpec = ModelSpec {
+    name: "LFM3-1.7B-DFlash2",
+    file: "LFM3-1.7B-QAD-Q4_0.gguf",
+    url: "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-QAD-Q4_0.gguf",
+    bytes: 1_049_615_680,
+    sha256: "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452",
+    license: "LFM Open License v1.0",
+    min_available: 2048 * MIB,
+    draft: Some(DraftSpec {
+        file: "LFM3-1.7B-DFlash2-Q4_0.gguf",
+        bytes: 231_948_000,
+        sha256: "21f902addbb3c402f022a63fc2b06f94393eccc091de3c9da7f61451ddd63707",
+    }),
+};
+
+/// Every model the Models window offers, best first.
 pub const CATALOG: [&ModelSpec; 3] = [&QWEN3_5_4B, &MINISTRAL_3_3B, &QWEN3_5_2B];
+
+/// Every model `local-model.json` may name: [`CATALOG`], then the opt-in pair.
+pub const KNOWN: [&ModelSpec; 4] = [
+    &QWEN3_5_4B,
+    &MINISTRAL_3_3B,
+    &QWEN3_5_2B,
+    &LFM3_1_7B_DFLASH2,
+];
 
 impl ModelSpec {
     pub fn by_name(name: &str) -> Option<&'static ModelSpec> {
-        CATALOG
+        KNOWN
             .into_iter()
             .find(|spec| spec.name.eq_ignore_ascii_case(name))
     }
@@ -123,7 +165,7 @@ pub fn enabled_by_default(total_memory: u64) -> bool {
 }
 
 /// Qwen3.5-4B where memory allows; on a smaller PC the lighter
-/// Ministral-3-3B. The user can choose any model in [`CATALOG`].
+/// Ministral-3-3B. The user can choose any model in [`KNOWN`].
 pub fn default_model(total_memory: u64) -> &'static ModelSpec {
     if total_memory >= EIGHT_GB_PC {
         &QWEN3_5_4B

@@ -113,6 +113,15 @@ pub fn llama_command(
         .arg("--slot-save-path")
         .arg(prompt_state_dir(config))
         .args(["--no-repack", "--no-webui", "--offline"]);
+    if let Some(draft) = &installed.draft {
+        command
+            .arg("--spec-draft-model")
+            .arg(draft)
+            .args(["--spec-type", "draft-dflash2"])
+            .args(["--spec-draft-n-max", "15"])
+            .args(["--flash-attn", "on"])
+            .arg("--jinja");
+    }
     if let Some(dir) = installed.server.parent() {
         command.current_dir(dir);
     }
@@ -136,8 +145,15 @@ impl Server {
     /// Whether the server unloaded the model after [`IDLE_UNLOAD`]. The
     /// question itself does not wake it.
     fn sleeping(&self) -> bool {
+        self.get("/props")
+            .and_then(|props| props.get("is_sleeping").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
+    /// The JSON the server answers a GET of `path` with, if it does.
+    fn get(&self, path: &str) -> Option<Value> {
         self.agent
-            .get(format!("{}/props", self.base))
+            .get(format!("{}{path}", self.base))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .config()
             .timeout_global(Some(Duration::from_secs(2)))
@@ -147,8 +163,16 @@ impl Server {
             .filter(|response| response.status().as_u16() == 200)
             .and_then(|response| response.into_body().read_to_string().ok())
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|props| props.get("is_sleeping").and_then(Value::as_bool))
-            .unwrap_or(false)
+    }
+
+    /// Whether every slot drafts. A server that cannot use its drafter only
+    /// logs that and runs the model alone.
+    fn drafts(&self) -> bool {
+        self.get("/slots").is_some_and(|slots| {
+            slots.as_array().is_some_and(|slots| {
+                !slots.is_empty() && slots.iter().all(|slot| slot["speculative"] == true)
+            })
+        })
     }
 
     fn post_ok(&self, path: &str, body: &Value) -> bool {
@@ -344,6 +368,7 @@ impl LocalModel {
         }
         let installed = self.config.install.check(&self.config.model)?;
         check_memory(&self.config.model, (self.memory)())?;
+        self.config.install.verify_pair(&self.config.model)?;
 
         let port = free_port().map_err(|err| LocalModelError::StartFailed(err.to_string()))?;
         let api_key = new_api_key()?;
@@ -393,6 +418,12 @@ impl LocalModel {
             prompt_state: None,
         };
         wait_healthy(&mut server, self.config.start_timeout)?;
+        if server.installed.draft.is_some() && !server.drafts() {
+            return Err(LocalModelError::StartFailed(format!(
+                "the llama.cpp runtime did not take the drafter of {}",
+                self.config.model.name
+            )));
+        }
         self.server = Some(server);
         Ok(())
     }
@@ -871,6 +902,7 @@ mod tests {
         let installed = Installed {
             server: PathBuf::from("/llm/llama-b13335/llama-server"),
             model: PathBuf::from("/llm/models/Qwen3.5-4B-Q3_K_M.gguf"),
+            draft: None,
         };
         let command = llama_command(&installed, &config(), Endpoint { port: 4321 });
         let args: Vec<String> = command
