@@ -91,12 +91,18 @@ def measure(trial, sessions):
     measured["memory"] = {
         field: [value for s in inside if (value := total(s, field)) is not None] for field in MEMORY
     }
-    before = [s for s in samples if s["at_ms"] <= start][-1]
+    before = [s for s in samples if s["at_ms"] <= start]
+    running, ran = runs(before[-1], "model"), any(runs(s, "model") for s in before)
+    used = any(runs(s, "model") for s in samples)
     problem = None
-    if trial["state"] == "cold" and runs(before, "model"):
-        problem = "marked cold, but the model was already running"
-    if trial["state"] == "warm" and not runs(before, "model") and any(runs(s, "model") for s in samples):
-        problem = "marked warm, but the model was not running yet"
+    if trial["state"] == "cold" and ran:
+        problem = "marked cold, but the model " + (
+            "was already running" if running else "already ran earlier in the session"
+        )
+    if trial["state"] == "warm" and used and not running:
+        problem = "marked warm, but the model was not running"
+    if trial["state"] == "after_idle" and used and not ran:
+        problem = "marked after_idle, but the model had not run yet"
     return measured, problem
 
 
