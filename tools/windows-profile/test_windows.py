@@ -114,6 +114,7 @@ class KnownWorkloads(unittest.TestCase):
         session = self.measure(code, "--interval-ms", "1")
         self.assertEqual(self.ran.returncode, 0, self.ran.stderr)
         self.assertGreaterEqual(session["job"]["processes"], 151)
+        self.assertEqual(session["unreadable_processes"], 0)
 
     def test_the_model_server_is_measured_inside_howls_own_job(self):
         server, env = self.named_python("llama-server.exe")

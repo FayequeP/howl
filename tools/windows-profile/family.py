@@ -20,6 +20,7 @@ CREATE_SUSPENDED = 0x4
 QUERY_LIMITED = 0x1000
 GONE, MORE_DATA = 87, 234
 RUNNING = 258
+ENDING_MS = 1000
 
 open_process = api(k32, "OpenProcess", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
 in_job = api(k32, "IsProcessInJob", W.BOOL, W.HANDLE, W.HANDLE, C.POINTER(W.BOOL))
@@ -48,18 +49,15 @@ def machine():
     }
 
 
-def has_exited(handle):
-    return _winapi.WaitForSingleObject(handle, 0) != RUNNING
+def has_exited(handle, wait_ms=0):
+    return _winapi.WaitForSingleObject(handle, wait_ms) != RUNNING
 
 
 def role_of(handle):
-    """None when the process ended before its name could be read."""
+    """None when Windows does not say, as for a process that is ending."""
     path = C.create_unicode_buffer(32768)
     if not image_name(handle, 0, path, C.byref(W.DWORD(len(path)))):
-        error = C.WinError(C.get_last_error())
-        if has_exited(handle):
-            return None
-        raise error
+        return None
     name = path.value.rsplit("\\", 1)[-1].lower()
     if name.startswith("howl"):
         return "howl"
@@ -124,8 +122,10 @@ class Family:
             role = role_of(handle) if inside else None
             if role:
                 self.running[pid] = handle, role
-            else:
-                _winapi.CloseHandle(handle)
+                continue
+            if inside and not has_exited(handle, ENDING_MS):
+                self.unreadable.add(pid)
+            _winapi.CloseHandle(handle)
 
     def sample(self):
         self.find_new()
