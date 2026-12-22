@@ -1352,7 +1352,7 @@ mod ui {
     };
     use howlpc::{
         brain::ChatGptSignIn,
-        llm::{LocalInstall, LocalSettingsFile, catalog::CATALOG, memory::system_memory},
+        llm::{LocalInstall, LocalSettingsFile, catalog::KNOWN, memory::system_memory},
     };
     use std::{
         cell::RefCell,
@@ -1637,7 +1637,7 @@ mod ui {
         View {
             settings,
             local,
-            on_disk: CATALOG.iter().map(|spec| on_disk(spec)).collect(),
+            on_disk: KNOWN.iter().map(|spec| on_disk(spec)).collect(),
             ..View::default()
         }
         .in_use()
@@ -1713,7 +1713,7 @@ mod ui {
     #[cfg(test)]
     pub fn exercise_reopen() -> (bool, bool, Option<String>) {
         open();
-        let spec = CATALOG[0];
+        let spec = KNOWN[0];
         let stop = Arc::new(AtomicBool::new(false));
         with_ui(|ui| {
             ui.picked = Item::Local(spec);
@@ -1753,7 +1753,7 @@ mod ui {
     #[allow(clippy::type_complexity)]
     pub fn exercise_cancel() -> (bool, String, bool, bool, String, String, Option<String>) {
         open();
-        let spec = CATALOG[0];
+        let spec = KNOWN[0];
         // Before dispatch: the question is answered No.
         let question = with_ui(|ui| {
             ui.picked = Item::Local(spec);
@@ -2014,7 +2014,7 @@ mod ui {
                 settings: self.saved.clone(),
                 settings_error: self.settings_error,
                 local: self.local.clone(),
-                on_disk: CATALOG.iter().map(|spec| on_disk(spec)).collect(),
+                on_disk: KNOWN.iter().map(|spec| on_disk(spec)).collect(),
                 chatgpt: self.form.account.clone(),
                 opencode_signed_in: self.form.has_opencode_key(&credentials),
                 saved_key,

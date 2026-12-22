@@ -17717,6 +17717,52 @@ mod tests {
     }
 
     #[test]
+    fn invalid_draft_config_never_falls_back_to_cloud() {
+        use howlpc::llm::catalog::{LFM3_1_7B_DFLASH2, RUNTIME_FILES};
+        let root = std::env::temp_dir().join(format!("howlpc-planner-pair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = LocalInstall::new(&root);
+        std::fs::create_dir_all(install.runtime_dir()).unwrap();
+        for name in RUNTIME_FILES {
+            std::fs::write(install.runtime_dir().join(name), b"x").unwrap();
+        }
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        let sized = |file: &str, bytes: u64| {
+            let file = std::fs::File::create(root.join("models").join(file)).unwrap();
+            file.set_len(bytes).unwrap();
+        };
+        let settings = root.join("local-model.json");
+        let choice = |model: &str| {
+            let text = format!(r#"{{"enabled":true,"model":"{model}"}}"#);
+            std::fs::write(&settings, text).unwrap();
+            let file = LocalSettingsFile::at(&settings);
+            choose(
+                Ok(ModelSettings::Off),
+                saved_local(Some(&file), Some(16 << 30)),
+                |spec| install.check(spec).map(drop),
+            )
+        };
+        let reason = |model: &str| match choice(model) {
+            Choice::None(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+
+        let pair = &LFM3_1_7B_DFLASH2;
+        let draft = pair.draft.as_ref().unwrap();
+        assert!(reason(pair.name).contains(pair.file), "no model file");
+        sized(pair.file, pair.bytes);
+        assert!(reason(pair.name).contains(draft.file), "no drafter");
+        sized(draft.file, draft.bytes - 1);
+        assert!(reason(pair.name).contains("expected 231948000"));
+        assert_eq!(reason("LFM3-1.7B-DFlash3"), NEEDS_MODEL, "an unknown name");
+
+        sized(draft.file, draft.bytes);
+        let ready = choice(pair.name);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(ready, Choice::Local(pair));
+    }
+
+    #[test]
     fn the_local_model_follows_the_models_window_setting_not_memory_size() {
         let saved = |name: &str, enabled: bool, model: &str| {
             let dir = std::env::temp_dir().join(format!(

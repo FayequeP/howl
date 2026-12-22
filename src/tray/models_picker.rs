@@ -8,7 +8,7 @@ use howlpc::{
     brain::models::ModelSettings,
     llm::{
         LocalSettings, ModelSpec,
-        catalog::{CATALOG, RUNTIME_BYTES},
+        catalog::{CATALOG, KNOWN, RUNTIME_BYTES},
         install::OnDisk,
     },
 };
@@ -198,7 +198,7 @@ pub struct View {
     pub settings_error: bool,
     /// local-model.json: whether the local model is on, and which one.
     pub local: LocalSettings,
-    /// What is on disk for each catalog model, in catalog order.
+    /// What is on disk for each model of [`KNOWN`], in its order.
     pub on_disk: Vec<OnDisk>,
     /// The ChatGPT account signed in, if any.
     pub chatgpt: Option<String>,
@@ -258,7 +258,7 @@ impl Default for View {
 impl View {
     /// What is on disk for `spec`.
     pub fn on_disk(&self, spec: &ModelSpec) -> OnDisk {
-        CATALOG
+        KNOWN
             .iter()
             .position(|entry| entry.name == spec.name)
             .and_then(|index| self.on_disk.get(index).copied())
@@ -348,20 +348,18 @@ impl View {
     }
 
     /// The row the window opens on: what plans the next task, else the local
-    /// model that is chosen but not downloaded yet, else Off.
+    /// model that is chosen but not downloaded yet, else Off. A local model the
+    /// list does not offer has no row, so Off, which turns it off, is picked.
     pub fn opening_item(&self) -> Item {
-        if let Some(item) = self.in_use().item {
-            return item;
+        let item = match self.in_use().item {
+            Some(item) => item,
+            None if self.settings_error || !self.local.enabled => Item::Off,
+            None => self.local.spec().map_or(Item::Off, Item::Local),
+        };
+        match item {
+            Item::Local(spec) if !CATALOG.contains(&spec) => Item::Off,
+            item => item,
         }
-        if self.settings_error {
-            return Item::Off;
-        }
-        if self.local.enabled
-            && let Some(spec) = self.local.spec()
-        {
-            return Item::Local(spec);
-        }
-        Item::Off
     }
 
     /// Whether the badge beside the in-use line says nothing leaves the PC.
@@ -1328,6 +1326,32 @@ mod tests {
             local.where_line(),
             "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC"
         );
+    }
+
+    #[test]
+    fn a_pair_named_in_the_settings_file_is_in_use_but_never_offered() {
+        let pair = KNOWN[CATALOG.len()];
+        let mut view = View {
+            local: LocalSettings {
+                enabled: true,
+                model: pair.name.to_owned(),
+            },
+            on_disk: vec![downloaded(); KNOWN.len()],
+            ..View::default()
+        };
+        let line = view.in_use();
+        assert_eq!((line.name.as_str(), line.private), (pair.name, true));
+        assert!(!view.rows().contains(&Row::Item(Item::Local(pair))));
+
+        for on_disk in [downloaded(), nothing()] {
+            view.on_disk = vec![on_disk; KNOWN.len()];
+            view.picked = view.opening_item();
+            assert_eq!(
+                view.primary().map(|primary| primary.press),
+                Some(Press::TurnOff),
+                "no download is offered: {on_disk:?}"
+            );
+        }
     }
 
     #[test]

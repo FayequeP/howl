@@ -11,6 +11,11 @@ pub enum LocalModelError {
     NotDownloaded {
         item: String,
     },
+    /// A file the user must put in the models folder is not there.
+    MissingFile {
+        model: String,
+        file: String,
+    },
     /// Part of the download is there but broken or the wrong size.
     Incomplete {
         item: String,
@@ -51,6 +56,7 @@ impl LocalModelError {
     pub fn title(&self) -> &'static str {
         match self {
             Self::NotDownloaded { .. } => "Local model not downloaded",
+            Self::MissingFile { .. } => "Local model file missing",
             Self::Incomplete { .. } => "Local model files are damaged",
             Self::NotEnoughMemory { .. } | Self::MemoryUnknown => "Not enough memory",
             Self::Download { .. } => "Download did not finish",
@@ -75,6 +81,10 @@ impl fmt::Display for LocalModelError {
             Self::NotDownloaded { item } => {
                 write!(f, "the local model is not set up: {item} is not downloaded")
             }
+            Self::MissingFile { model, file } => write!(
+                f,
+                "{model} needs the file {file} in %LOCALAPPDATA%\\HowlPC\\llm\\models, and it is not there; Howl does not download it"
+            ),
             Self::Incomplete { item, detail } => write!(
                 f,
                 "the local model files are damaged ({item}: {detail}); download them again"

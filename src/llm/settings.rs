@@ -15,7 +15,7 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct LocalSettings {
     pub enabled: bool,
-    /// A [`ModelSpec::name`] from the catalog.
+    /// The [`ModelSpec::name`] of a model Howl knows.
     pub model: String,
 }
 
@@ -58,7 +58,7 @@ impl LocalSettingsFile {
     }
 
     /// The saved choice, or `None` when nothing was saved yet. A file that
-    /// cannot be read or names no catalog model is an error.
+    /// cannot be read or names no model Howl knows is an error.
     pub fn load(&self) -> Result<Option<LocalSettings>, LocalModelError> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,

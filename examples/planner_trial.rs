@@ -11,7 +11,8 @@
 //! Set `TRIAL_WARM` to read the system prompt after the start and before the first
 //! task, as the tray does before a task's time limit starts.
 //!
-//! The model must be one of the catalog's pinned files. Each run prints its replies to
+//! The model must be one of the catalog's pinned files; one with a drafter needs the
+//! drafter's file beside it. Each run prints its replies to
 //! stderr and a JSON line to stdout. Linux only: the runtime and model are linked into
 //! a temporary install folder.
 
@@ -28,7 +29,7 @@ fn main() {
 #[cfg(unix)]
 mod trial {
     use howlpc::{
-        llm::{LocalInstall, LocalModel, LocalModelConfig, catalog::CATALOG},
+        llm::{LocalInstall, LocalModel, LocalModelConfig, catalog::KNOWN},
         planner::{
             Action, Approval, ApprovalRequest, Approver, Boundaries, Control, Evidence, Execution,
             Executor, Impact, Limits, Model, ModelError, Observer, Op, Outcome, Prompt, Snapshot,
@@ -550,6 +551,11 @@ mod trial {
             .ok()
     }
 
+    fn link(from: &Path, to: PathBuf) {
+        let _ = fs::remove_file(&to);
+        std::os::unix::fs::symlink(from.canonicalize().unwrap(), to).unwrap();
+    }
+
     /// Lay out the runtime and model as the installer does, linking the given files.
     fn install(server: &Path, gguf: &Path) -> LocalInstall {
         let root = env::temp_dir().join("planner-trial");
@@ -557,10 +563,6 @@ mod trial {
         let runtime = install.runtime_dir();
         fs::create_dir_all(&runtime).unwrap();
         fs::create_dir_all(root.join("models")).unwrap();
-        let link = |from: &Path, to: PathBuf| {
-            let _ = fs::remove_file(&to);
-            std::os::unix::fs::symlink(from.canonicalize().unwrap(), to).unwrap();
-        };
         for entry in fs::read_dir(server.parent().unwrap()).unwrap() {
             let path = entry.unwrap().path();
             link(&path, runtime.join(path.file_name().unwrap()));
@@ -576,11 +578,18 @@ mod trial {
         let runs: usize = args.get(2).map_or(3, |n| n.parse().unwrap());
         let only = args.get(3).cloned();
         let file = gguf.file_name().unwrap().to_string_lossy().to_string();
-        let spec = CATALOG
+        let spec = KNOWN
             .into_iter()
             .find(|spec| spec.file == file)
-            .expect("a pinned catalog model");
-        let mut config = LocalModelConfig::new(install(&server, &gguf), spec.clone());
+            .expect("a pinned model");
+        let install = install(&server, &gguf);
+        if let Some(draft) = &spec.draft {
+            link(
+                &gguf.with_file_name(draft.file),
+                install.root.join("models").join(draft.file),
+            );
+        }
+        let mut config = LocalModelConfig::new(install, spec.clone());
         if let Ok(threads) = env::var("TRIAL_THREADS") {
             config.threads = threads.parse().unwrap();
         }

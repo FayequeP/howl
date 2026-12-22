@@ -313,6 +313,35 @@ saves the model's reading of its own fixed instructions (no task data, about
 90-240 MB) in `%LOCALAPPDATA%\HowlPC\llm\prompt-state`; uninstalling with
 data removal deletes it with the rest.
 
+### LFM3 with a DFlash2 drafter (opt-in)
+
+The pinned llama.cpp runtime can run Liquid AI's LFM3-1.7B with its DFlash2
+drafter, which guesses tokens that LFM3 then checks. Howl does not offer the
+pair in **Models...** and does not download it. Both files are under the LFM
+Open License v1.0, which limits commercial use; read it first.
+
+1. Use any local model from **Models...** once, so the runtime is on the PC.
+2. Put [LFM3-1.7B-QAD-Q4_0.gguf](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/blob/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-QAD-Q4_0.gguf)
+   and [LFM3-1.7B-DFlash2-Q4_0.gguf](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF/blob/d061c25fbbc1c516a1e0ff077e0195bf860d2277/LFM3-1.7B-DFlash2-Q4_0.gguf)
+   in `%LOCALAPPDATA%\HowlPC\llm\models`.
+3. In **Models...**, turn models off. Then save this as
+   `%LOCALAPPDATA%\HowlPC\local-model.json` and restart Howl:
+   `{"enabled": true, "model": "LFM3-1.7B-DFlash2"}`
+
+It needs 2 GB of free memory. Howl checks both files against their pinned
+SHA-256 each time the model loads, also after it was unloaded idle. If a file is missing or different, or the
+runtime does not take the drafter, tasks stop with the reason; Howl does not
+switch to another model. To go back, choose a model in **Models...**.
+
+**Do not expect a speedup from the drafter.** On a 4-core Linux cloud CPU with
+seven of Howl's own prompts, five times each, the first complete action took a
+median 3.6 s (2.7-4.5) with the drafter and 2.8 s (2.2-3.8) with LFM3 alone;
+about a quarter of the drafted tokens were kept. Liquid AI's published speeds
+come from its own engines on an Apple GPU and a phone NPU, which Howl does not
+use. In the simulated tasks of `planner_trial`, three runs each, the pair
+reached the goal in 3 of 21 runs and the default Qwen3.5-4B in 6 of 21. Speed
+on Windows is not measured.
+
 **Notes...** in the tray menu keeps an "about me" note and a note for each app,
 by its program name (such as `outlook`), in `%LOCALAPPDATA%\HowlPC\notes.json`.
 A multi-step task's model reads the "about me" note, the note for the app it

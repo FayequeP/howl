@@ -3,14 +3,14 @@
 
 use super::{
     catalog::{
-        MIB, ModelSpec, RUNTIME_BYTES, RUNTIME_CPU_VARIANTS, RUNTIME_DIR, RUNTIME_FILES,
+        DraftSpec, MIB, ModelSpec, RUNTIME_BYTES, RUNTIME_CPU_VARIANTS, RUNTIME_DIR, RUNTIME_FILES,
         RUNTIME_SHA256, RUNTIME_URL, SERVER_EXE,
     },
     error::LocalModelError,
 };
-use crate::voice::setup::{SetupError, download_and_verify_until};
+use crate::voice::setup::{SetupError, download_and_verify_until, sha256_hex};
 use std::{
-    fs,
+    fs::{self, File},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -29,6 +29,8 @@ const MAX_DOWNLOAD_OVERHEAD: u64 = MIB;
 pub struct Installed {
     pub server: PathBuf,
     pub model: PathBuf,
+    /// The model's drafter, when it runs with one.
+    pub draft: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,13 +72,20 @@ impl LocalInstall {
     }
 
     pub fn model_path(&self, model: &ModelSpec) -> PathBuf {
-        self.root.join("models").join(model.file)
+        self.models_dir().join(model.file)
+    }
+
+    fn models_dir(&self) -> PathBuf {
+        self.root.join("models")
     }
 
     /// The runtime and `model` as they are on disk now. The model's size is
     /// checked on every start; its checksum was checked when it was saved.
     pub fn check(&self, model: &ModelSpec) -> Result<Installed, LocalModelError> {
         self.check_runtime()?;
+        if let Some(draft) = &model.draft {
+            return self.check_pair(model, draft);
+        }
         let path = self.model_path(model);
         let size = match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => meta.len(),
@@ -95,17 +104,65 @@ impl LocalInstall {
         Ok(Installed {
             server: self.runtime_dir().join(SERVER_EXE),
             model: path,
+            draft: None,
         })
+    }
+
+    /// [`check`](Self::check) for a pair of files the user puts in place.
+    fn check_pair(
+        &self,
+        model: &ModelSpec,
+        draft: &DraftSpec,
+    ) -> Result<Installed, LocalModelError> {
+        let sized = |file: &str, bytes: u64| {
+            let path = self.models_dir().join(file);
+            match fs::metadata(&path) {
+                Ok(meta) if !meta.is_file() => Err(missing(model, file)),
+                Ok(meta) if meta.len() != bytes => Err(LocalModelError::Incomplete {
+                    item: file.to_owned(),
+                    detail: format!("the file is {} bytes, expected {bytes}", meta.len()),
+                }),
+                Ok(_) => Ok(path),
+                Err(_) => Err(missing(model, file)),
+            }
+        };
+        Ok(Installed {
+            server: self.runtime_dir().join(SERVER_EXE),
+            model: sized(model.file, model.bytes)?,
+            draft: Some(sized(draft.file, draft.bytes)?),
+        })
+    }
+
+    /// Read a user-supplied pair in full and check it against its pinned
+    /// checksums: no download checked it, and the server runs a model with a
+    /// drafter made for another. Does nothing for a downloaded model.
+    pub fn verify_pair(&self, model: &ModelSpec) -> Result<(), LocalModelError> {
+        let Some(draft) = &model.draft else {
+            return Ok(());
+        };
+        for (file, expected) in [(model.file, model.sha256), (draft.file, draft.sha256)] {
+            let found = File::open(self.models_dir().join(file)).and_then(sha256_hex);
+            if found.map_err(|err| LocalModelError::Disk(err.to_string()))? != expected {
+                return Err(LocalModelError::Incomplete {
+                    item: file.to_owned(),
+                    detail: "its SHA-256 is not the one Howl expects".to_owned(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Which of the runtime and `model` are complete on disk now.
     pub fn on_disk(&self, model: &ModelSpec) -> OnDisk {
         OnDisk {
             runtime: self.check_runtime().is_ok(),
-            model: matches!(
-                fs::metadata(self.model_path(model)),
-                Ok(meta) if meta.is_file() && meta.len() == model.bytes
-            ),
+            model: match &model.draft {
+                Some(draft) => self.check_pair(model, draft).is_ok(),
+                None => matches!(
+                    fs::metadata(self.model_path(model)),
+                    Ok(meta) if meta.is_file() && meta.len() == model.bytes
+                ),
+            },
         }
     }
 
@@ -147,6 +204,7 @@ impl LocalInstall {
     /// [`download`](Self::download) that stops when `stop` is set: the transfer
     /// ends, its partial file is deleted, and nothing is moved into place. The
     /// error names the cancellation; the caller that set `stop` knows it asked.
+    /// A pair the user puts in place is only checked, never fetched.
     pub fn download_until(
         &self,
         model: &ModelSpec,
@@ -154,6 +212,9 @@ impl LocalInstall {
         stop: &AtomicBool,
         mut on_progress: impl FnMut(Progress),
     ) -> Result<Installed, LocalModelError> {
+        if model.draft.is_some() {
+            return self.check(model);
+        }
         let stopped = || stop.load(Ordering::Relaxed);
         let now = self.on_disk(model);
         let need_runtime = !now.runtime;
@@ -309,6 +370,13 @@ impl LocalInstall {
     }
 }
 
+fn missing(model: &ModelSpec, file: &str) -> LocalModelError {
+    LocalModelError::MissingFile {
+        model: model.name.to_owned(),
+        file: file.to_owned(),
+    }
+}
+
 fn from_setup(item: &str, error: SetupError) -> LocalModelError {
     let item = item.to_owned();
     match error {
@@ -379,6 +447,7 @@ mod tests {
         sha256: "0000000000000000000000000000000000000000000000000000000000000000",
         license: "Apache-2.0",
         min_available: MIB,
+        draft: None,
     };
 
     fn temp_root(label: &str) -> PathBuf {
@@ -431,6 +500,7 @@ mod tests {
             Ok(Installed {
                 server: runtime.join(SERVER_EXE),
                 model: install.model_path(&TINY),
+                draft: None,
             })
         );
         fs::remove_dir_all(&install.root).unwrap();
