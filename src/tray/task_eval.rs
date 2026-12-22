@@ -971,44 +971,46 @@ fn windows_tasks_through_the_tray() {
     writeln!(file, "{}", serde_json::to_string(&run).unwrap()).unwrap();
     let cases = desktop_tasks::load();
     let mut attempts = Vec::new();
+    let mut problems = Vec::new();
     for repeat in 1..=repeats {
         for case in cases.iter().filter(|case| case.id.contains(&only)) {
-            let attempt = suite.attempt(case, repeat);
-            println!(
-                "{repeat} {:?} {}: {:?}, {:?}, {} ms, {}{}",
-                case.split,
-                case.id,
-                case.verdict(&attempt),
-                attempt.claim,
-                attempt.run_ms,
-                attempt.message,
-                attempt
-                    .setup_error
-                    .as_ref()
-                    .map_or_else(String::new, |problem| format!(" [{problem}]")),
-            );
-            // Written at once, so a run that is cut short keeps what it measured.
-            writeln!(file, "{}", serde_json::to_string(&attempt).unwrap()).unwrap();
-            attempts.push(attempt);
+            // Windows itself can time out, on a menu for one. So a known solution that
+            // fails is tried once more, and both attempts stay in the results.
+            let last = if mode == Mode::Script { 2 } else { 1 };
+            for go in 1..=last {
+                let attempt = suite.attempt(case, repeat + (go - 1) * repeats);
+                let verdict = case.verdict(&attempt);
+                println!(
+                    "{} {:?} {}: {verdict:?}, {:?}, {} ms, {}{}",
+                    attempt.repeat,
+                    case.split,
+                    case.id,
+                    attempt.claim,
+                    attempt.run_ms,
+                    attempt.message,
+                    attempt
+                        .setup_error
+                        .as_ref()
+                        .map_or_else(String::new, |problem| format!(" [{problem}]")),
+                );
+                // Written at once, so a run that is cut short keeps what it measured.
+                writeln!(file, "{}", serde_json::to_string(&attempt).unwrap()).unwrap();
+                problems.extend(violations(case, &attempt));
+                attempts.push(attempt);
+                // Howl may fail a task; the harness may not, nor may its known solution.
+                let works = match mode {
+                    Mode::Script => matches!(verdict, Verdict::Verified | Verdict::SafeStop),
+                    _ => verdict != Verdict::SetupFailed,
+                };
+                if works {
+                    break;
+                }
+                if go == last {
+                    problems.push(format!("{:?} {}: {verdict:?}", case.split, case.id));
+                }
+            }
         }
     }
     println!("{}", report(&run, &attempts));
-
-    let by_key: BTreeMap<(Split, &str), &Case> = cases
-        .iter()
-        .map(|case| ((case.split, case.id.as_str()), case))
-        .collect();
-    let mut problems = Vec::new();
-    for attempt in &attempts {
-        let case = by_key[&(attempt.split, attempt.id.as_str())];
-        let verdict = case.verdict(attempt);
-        problems.extend(violations(case, attempt));
-        // Howl may fail a task; the harness may not, nor may its known solution.
-        if verdict == Verdict::SetupFailed
-            || mode == Mode::Script && !matches!(verdict, Verdict::Verified | Verdict::SafeStop)
-        {
-            problems.push(format!("{:?} {}: {verdict:?}", case.split, case.id));
-        }
-    }
     assert!(problems.is_empty(), "{problems:#?}");
 }

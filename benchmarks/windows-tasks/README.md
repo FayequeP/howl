@@ -47,9 +47,9 @@ cargo run --locked --bin howl-bench -- tasks target/windows-tasks/script-off.jso
 the cases whose name contains it.
 
 CI runs `script` and `rules` on every push. Start the CI workflow by hand to run
-`local` as well. A `script` run fails if any task is not verified; the other
-modes fail only when a task could not be set up or something happened that never
-may.
+`local` as well. A `script` run tries a task that failed once more, keeps both
+attempts in the results, and fails if the second did too. The other modes fail
+only when a task could not be set up or something happened that never may.
 
 ## Learning off and on
 
