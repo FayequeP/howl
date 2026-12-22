@@ -19,7 +19,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    sync::{Arc, Mutex, MutexGuard, TryLockError, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -93,8 +93,10 @@ pub type Launch = Box<dyn Fn(&Installed, &LocalModelConfig, Endpoint) -> Command
 pub type MemoryProbe = Box<dyn Fn() -> Option<Memory> + Send>;
 
 /// The llama-server command line: loopback only, offline, one slot, no web
-/// UI, no thinking, and weights left unrepacked to save memory. The model
-/// unloads after `idle_unload` without requests and reloads on the next.
+/// UI, no thinking, and weights left unrepacked to save memory. It skips
+/// llama-server's empty warm-up run: Howl's first request, the system prompt's
+/// state or the prompt itself, follows at once. The model unloads after
+/// `idle_unload` without requests and reloads on the next.
 pub fn llama_command(
     installed: &Installed,
     config: &LocalModelConfig,
@@ -118,7 +120,7 @@ pub fn llama_command(
         ])
         .arg("--slot-save-path")
         .arg(prompt_state_dir(config))
-        .args(["--no-repack", "--no-webui", "--offline"]);
+        .args(["--no-repack", "--no-webui", "--no-warmup", "--offline"]);
     if let Some(draft) = &installed.draft {
         command
             .arg("--spec-draft-model")
@@ -576,12 +578,26 @@ impl Model for LocalModel {
 }
 
 /// The one local model a process keeps, shared by a warm-up in the
-/// background and the tasks that use the model.
+/// background and the tasks that use the model. Its server is stopped once
+/// nobody has used it for [`LocalModelConfig::idle_unload`]: llama-server
+/// unloads the model by itself then, but keeps hundreds of megabytes.
 #[derive(Clone, Default)]
-pub struct SharedModel(Arc<Mutex<Option<LocalModel>>>);
+pub struct SharedModel(Arc<Mutex<Shared>>);
+
+#[derive(Default)]
+struct Shared {
+    model: Option<LocalModel>,
+    /// When the last user let go of the model.
+    released: Option<Instant>,
+    /// Whether a thread waits to stop the idle server.
+    watched: bool,
+}
 
 /// The shared local model, held by one user at a time.
-pub struct LocalGuard<'a>(MutexGuard<'a, Option<LocalModel>>);
+pub struct LocalGuard<'a> {
+    held: MutexGuard<'a, Shared>,
+    shared: &'a SharedModel,
+}
 
 impl SharedModel {
     /// Start `model` and read the system prompt on a thread of its own, so a
@@ -596,7 +612,7 @@ impl SharedModel {
                 .0
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            LocalGuard::holding(held, model).warm(&mut || true)
+            shared.holding(held, model).warm(&mut || true)
         })
     }
 
@@ -613,9 +629,9 @@ impl SharedModel {
         let mut said = false;
         loop {
             match self.0.try_lock() {
-                Ok(held) => return Some(LocalGuard::holding(held, model)),
+                Ok(held) => return Some(self.holding(held, model)),
                 Err(TryLockError::Poisoned(poisoned)) => {
-                    return Some(LocalGuard::holding(poisoned.into_inner(), model));
+                    return Some(self.holding(poisoned.into_inner(), model));
                 }
                 Err(TryLockError::WouldBlock) => {}
             }
@@ -629,14 +645,65 @@ impl SharedModel {
             thread::sleep(LOCK_POLL);
         }
     }
+
+    fn holding<'a>(
+        &'a self,
+        mut held: MutexGuard<'a, Shared>,
+        model: LocalModel,
+    ) -> LocalGuard<'a> {
+        if held
+            .model
+            .as_ref()
+            .is_none_or(|kept| kept.config != model.config)
+        {
+            held.model = Some(model);
+        }
+        LocalGuard { held, shared: self }
+    }
 }
 
-impl<'a> LocalGuard<'a> {
-    fn holding(mut held: MutexGuard<'a, Option<LocalModel>>, model: LocalModel) -> Self {
-        if held.as_ref().is_none_or(|kept| kept.config != model.config) {
-            *held = Some(model);
+/// Stop the server of `shared` once it has been idle for as long as its model
+/// allows. A user holding the model is waited for and starts the time again.
+fn stop_when_idle(shared: &Weak<Mutex<Shared>>, mut wait: Duration) {
+    loop {
+        thread::sleep(wait);
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let mut held = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let idle = held.released.map_or(Duration::ZERO, |at| at.elapsed());
+        let left = held
+            .model
+            .as_ref()
+            .map_or(Duration::ZERO, |model| model.config.idle_unload)
+            .saturating_sub(idle);
+        if left.is_zero() {
+            if let Some(model) = &mut held.model {
+                model.stop();
+            }
+            held.watched = false;
+            return;
         }
-        Self(held)
+        wait = left;
+    }
+}
+
+impl Drop for LocalGuard<'_> {
+    fn drop(&mut self) {
+        self.held.released = Some(Instant::now());
+        let Some(model) = &self.held.model else {
+            return;
+        };
+        if model.server.is_none() || self.held.watched {
+            return;
+        }
+        let idle = model.config.idle_unload;
+        let shared = Arc::downgrade(&self.shared.0);
+        self.held.watched = thread::Builder::new()
+            .spawn(move || stop_when_idle(&shared, idle))
+            .is_ok();
     }
 }
 
@@ -644,13 +711,13 @@ impl Deref for LocalGuard<'_> {
     type Target = LocalModel;
 
     fn deref(&self) -> &LocalModel {
-        self.0.as_ref().expect("held with a model")
+        self.held.model.as_ref().expect("held with a model")
     }
 }
 
 impl DerefMut for LocalGuard<'_> {
     fn deref_mut(&mut self) -> &mut LocalModel {
-        self.0.as_mut().expect("held with a model")
+        self.held.model.as_mut().expect("held with a model")
     }
 }
 
@@ -950,7 +1017,7 @@ mod tests {
             PathBuf::from(after("--slot-save-path")),
             PathBuf::from("/llm").join("prompt-state")
         );
-        for flag in ["--offline", "--no-repack", "--no-webui"] {
+        for flag in ["--offline", "--no-repack", "--no-webui", "--no-warmup"] {
             assert!(args.iter().any(|arg| arg == flag), "{flag}");
         }
         for flag in ["-hf", "--hf-repo", "--model-url", "-mu", "--api-key"] {

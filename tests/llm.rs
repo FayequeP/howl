@@ -113,6 +113,10 @@ impl Rig {
         if mode == "late_sleep" {
             config.idle_unload = LATE_SLEEP;
         }
+        self.configured(config, mode, free)
+    }
+
+    fn configured(&self, config: LocalModelConfig, mode: &str, free: u64) -> LocalModel {
         let mode = mode.to_owned();
         let requests = self.record("requests.jsonl");
         let starts = self.record("starts.txt");
@@ -731,6 +735,82 @@ fn a_task_waits_for_the_warm_up_and_a_stop_ends_the_wait() {
     assert!(local.is_some());
     assert_eq!(warming.join().unwrap(), Ok(true));
     assert_eq!(rig.ports().len(), 1, "one server");
+}
+
+/// [`Rig::model`] whose shared server is stopped after `idle` without use.
+fn stops_after(rig: &Rig, idle: Duration) -> LocalModel {
+    let mut config = rig.model("ok").config().clone();
+    config.idle_unload = idle;
+    rig.configured(config, "ok", 6 * GIB)
+}
+
+#[test]
+fn a_shared_model_nobody_uses_leaves_no_server_and_starts_checked_again() {
+    let idle = Duration::from_millis(500);
+    let rig = Rig::new("shared-idle").installed();
+    let shared = SharedModel::default();
+    let lock = || {
+        shared
+            .lock(stops_after(&rig, idle), &|| false, &|| {})
+            .unwrap()
+    };
+    let warmed = shared.warm_in_background(stops_after(&rig, idle));
+    assert_eq!(warmed.join().unwrap(), Ok(true));
+    let port = rig.ports()[0];
+    assert!(
+        wait_until(|| !listening(port)),
+        "a server only warmed up is stopped too"
+    );
+
+    fs::write(rig.record("low-memory"), b"").unwrap();
+    let error = reply(&mut lock()).unwrap_err();
+    assert!(error.contains("needs 3072 MB of free memory"), "{error}");
+    assert_eq!(rig.ports().len(), 1, "no server starts");
+
+    fs::remove_file(rig.record("low-memory")).unwrap();
+    assert_eq!(lock().warm(&mut || true), Ok(true));
+    let ports = rig.ports();
+    assert_eq!(ports.len(), 2);
+    let state = rig.states().remove(0);
+    assert_eq!(
+        rig.lines("slots.txt"),
+        [
+            "prime".to_owned(),
+            format!("save {state}"),
+            format!("restore {state}")
+        ],
+        "the new server gets the saved state"
+    );
+    assert!(
+        wait_until(|| !listening(ports[1])),
+        "each later server is stopped as well"
+    );
+}
+
+#[test]
+fn a_shared_model_in_use_keeps_its_server() {
+    let idle = Duration::from_millis(1500);
+    let rig = Rig::new("shared-busy").installed();
+    let shared = SharedModel::default();
+    let lock = || {
+        shared
+            .lock(stops_after(&rig, idle), &|| false, &|| {})
+            .unwrap()
+    };
+    let mut task = lock();
+    reply(&mut task).unwrap();
+    drop(task);
+
+    let mut long_task = lock();
+    thread::sleep(idle * 2);
+    assert!(long_task.is_running(), "a held model is never stopped");
+    drop(long_task);
+
+    for _ in 0..3 {
+        thread::sleep(idle / 2);
+        reply(&mut lock()).unwrap();
+    }
+    assert_eq!(rig.ports().len(), 1, "one server for every task");
 }
 
 #[test]
