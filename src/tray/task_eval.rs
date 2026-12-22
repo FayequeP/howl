@@ -673,6 +673,10 @@ impl Suite {
         let log = |entry| controls.log.record(entry);
 
         let asked_before = self.local.as_ref().map(Local::requests);
+        let server_before = self
+            .local
+            .as_ref()
+            .and_then(|local| local.model().process_id());
         attempt.cold = match &self.local {
             Some(local) => !local.model().is_loaded(),
             None => false,
@@ -745,12 +749,11 @@ impl Suite {
         attempt.claim = claim(&result, asked, &attempt.questions);
         attempt.message.clone_from(&result.message);
         if let (Some(local), Some(before)) = (&self.local, asked_before) {
-            let now = local.requests();
-            // A server started meanwhile began a new log.
-            attempt.model_calls = Some(if attempt.cold { now } else { now - before });
-            attempt.model_bytes = local
-                .model()
-                .process_id()
+            let (now, server) = (local.requests(), local.model().process_id());
+            // A server started meanwhile began a new log; one that only woke did not.
+            let same = server == server_before;
+            attempt.model_calls = Some(if same { now - before } else { now });
+            attempt.model_bytes = server
                 .and_then(process_memory)
                 .map(|sample| sample.working_set_bytes);
         }
