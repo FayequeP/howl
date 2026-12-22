@@ -4317,8 +4317,8 @@ $form.Controls.Add($edit)
 "#;
 
     /// Types the goal's name into the first text box the planner lists, then says done.
-    /// Like a real model, it types again when the planner says the step did not finish,
-    /// so a confirmation that comes late on a busy desktop does not end the job.
+    /// It types once: a second try could hide a first one that failed, or overwrite text
+    /// that did land, so a step that is not confirmed fails the test.
     struct FillFirstEdit {
         turn: usize,
     }
@@ -4335,24 +4335,12 @@ $form.Controls.Add($edit)
                 let id = cells.next()?.trim().parse::<u32>().ok()?;
                 (cells.next()? == "edit").then_some(id)
             });
-            let next_act = prompt.user.lines().find_map(|line| {
-                line.strip_prefix("Next ids: ")?
-                    .split_once(", act ")?
-                    .1
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-            });
-            let held = prompt.user.contains("Step 1 did not finish");
-            let reply = match (edit, next_act) {
-                (Some(id), _) if self.turn == 1 => format!(
+            let reply = match edit {
+                Some(id) if self.turn == 1 => format!(
                     "{{\"step\":1,\"goal\":\"Customer name is Asha Rao\"}}\n{{\"act\":1,\"step\":1,\"do\":\"type\",\"control\":{id},\"text\":\"Asha Rao\"}}\n{{\"done\":\"Filled in.\"}}\n"
                 ),
-                (Some(id), Some(act)) if held => format!(
-                    "{{\"act\":{act},\"step\":1,\"do\":\"type\",\"control\":{id},\"text\":\"Asha Rao\"}}\n{{\"done\":\"Filled in.\"}}\n"
-                ),
-                (Some(_), _) => "{\"done\":\"Filled in.\"}\n".to_owned(),
-                (None, _) => "{\"ask\":\"No text box listed.\"}\n".to_owned(),
+                Some(_) => "{\"done\":\"Filled in.\"}\n".to_owned(),
+                None => "{\"ask\":\"No text box listed.\"}\n".to_owned(),
             };
             Box::new(std::iter::once(Ok(reply)))
         }
@@ -4481,15 +4469,14 @@ $form.Controls.Add($edit)
             drop(fixture);
             let _ = std::fs::remove_file(&out);
 
-            assert!(questions.is_empty(), "{questions:?}");
             // The log hides typed text, so it can be shown in full when the job fails.
-            assert_eq!(
-                end.kind,
-                EndKind::Finished,
-                "{}\n{:#?}",
-                end.message,
-                logged.borrow()
+            let log = logged.borrow();
+            assert!(
+                questions.is_empty(),
+                "the job asked {} question(s)\n{log:#?}",
+                questions.len()
             );
+            assert_eq!(end.kind, EndKind::Finished, "{}\n{log:#?}", end.message);
             assert_eq!(typed, "Asha Rao", "the job set the text in its window");
             assert_eq!(
                 front, other,
