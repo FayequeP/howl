@@ -1516,3 +1516,41 @@ fn stopping_one_job_leaves_the_foreground_commands_actions_alone() {
     controls.request_stop();
     assert!(command());
 }
+
+#[test]
+fn a_stop_during_a_newer_job_reaches_what_earlier_jobs_left_running() {
+    type Stop = fn(&crate::safety_controls::TaskControls);
+    let stops: [(&str, Stop); 2] = [
+        ("the user's Stop", |controls| controls.request_stop()),
+        ("a preview nobody answered", |controls| {
+            controls.request_stop_from_preview_timeout();
+        }),
+    ];
+    for (name, stop) in stops {
+        let controls =
+            crate::safety_controls::TaskControls::new(crate::activity_log::ActivityLog::new(None));
+        let earlier = [(); 2].map(|()| {
+            let (_, stopped, ended) = job_that_acted(&controls, true);
+            ended.recv_timeout(WAIT).unwrap();
+            stopped
+        });
+        let (number, newer, ended) = job_that_acted(&controls, false);
+        assert!(controls.jobs.stop(number));
+        ended.recv_timeout(WAIT).unwrap();
+        assert!(newer());
+        assert!(
+            !earlier.iter().any(|stopped| stopped()),
+            "{name}: stopping one job leaves the earlier ones alone"
+        );
+
+        let (_, newest, ended) = job_that_acted(&controls, false);
+        stop(&controls);
+        ended.recv_timeout(WAIT).unwrap();
+        assert!(newest(), "{name}");
+        assert!(earlier.iter().all(|stopped| stopped()), "{name}");
+
+        let (_, next, ended) = job_that_acted(&controls, true);
+        ended.recv_timeout(WAIT).unwrap();
+        assert!(!next(), "{name}: the next job starts afresh");
+    }
+}
