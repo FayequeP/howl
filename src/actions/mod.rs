@@ -4,6 +4,7 @@ pub mod gesture;
 pub mod input;
 mod messages;
 pub mod open;
+pub mod stops;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]

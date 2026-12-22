@@ -4,6 +4,7 @@
 //! (`SPI_GETFOREGROUNDLOCKTIMEOUT`), and the next key would then go to the wrong app.
 
 use super::mouse;
+use crate::actions::stops;
 use std::{
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
@@ -11,19 +12,23 @@ use std::{
 };
 use windows::Win32::{
     Foundation::HWND,
+    System::SystemInformation::GetTickCount,
     UI::{
         Input::KeyboardAndMouse::{
             GetLastInputInfo, INPUT, LASTINPUTINFO, MOUSE_EVENT_FLAGS, SendInput,
         },
         WindowsAndMessaging::{
             GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-            IsWindowVisible, SetForegroundWindow,
+            IsWindowVisible, SPI_GETFOREGROUNDLOCKTIMEOUT, SetForegroundWindow,
+            SystemParametersInfoW,
         },
     },
 };
 
 /// An app may handle a click only after the call that sent it returned.
 const GUARD_DURATION: Duration = Duration::from_secs(2);
+/// Something the user opened may take this long to show, with no further input.
+const OPENING: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(10);
 
 /// How many times Howl itself has brought a window forward. A guard ends when it changes.
@@ -39,16 +44,19 @@ pub(super) fn claim_front() {
 }
 
 /// Call before a background action on an app of process `target`. For
-/// [`GUARD_DURATION`], or until the user gives any input or Howl brings a window forward
-/// itself, the first window of `target` to come to the front is put back behind the one
-/// in front now. Nothing is guarded when `target` is already in front.
+/// [`GUARD_DURATION`], or until the user gives any input, the run is stopped or Howl
+/// brings a window forward itself, the first window of `target` to come to the front is
+/// put back behind the one in front now. Nothing is guarded when `target` is already in
+/// front, or when the user is not [`away`], since the window may then be one they just
+/// opened.
 pub(super) fn guard_front(target: Option<u32>) {
     let claimed = *claims();
+    let stopped = stops::current();
     let (Some(target), Some(input)) = (target, last_input()) else {
         return;
     };
     let front = unsafe { GetForegroundWindow() };
-    if front.is_invalid() || process_of(front) == target {
+    if front.is_invalid() || process_of(front) == target || stopped() || !away(input) {
         return;
     }
     let front = front.0 as usize;
@@ -60,13 +68,13 @@ pub(super) fn guard_front(target: Option<u32>) {
             while start.elapsed() < GUARD_DURATION {
                 {
                     let claims = claims();
-                    if *claims != claimed || last_input() != Some(input) {
+                    if *claims != claimed || last_input() != Some(input) || stopped() {
                         return;
                     }
                     // Given the front back while it is still losing it, a window ends up in
                     // front with no focus, and keys go nowhere.
                     if process_of(unsafe { GetForegroundWindow() }) == target && !is_active(front) {
-                        if unsafe { IsWindowVisible(front) }.as_bool() {
+                        if unsafe { IsWindowVisible(front) }.as_bool() && !stopped() {
                             give_front(front);
                         }
                         return;
@@ -102,6 +110,25 @@ fn process_of(window: HWND) -> u32 {
     let mut process = 0;
     unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
     process
+}
+
+/// Whether the user, last active at `input`, has been idle for so long that Windows may
+/// let an app bring itself forward while the guard lasts, and that nothing they opened is
+/// still about to show.
+fn away(input: u32) -> bool {
+    let mut lock = 0u32;
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETFOREGROUNDLOCKTIMEOUT,
+            0,
+            Some((&raw mut lock).cast()),
+            Default::default(),
+        )
+    };
+    // The last input can carry a time slightly ahead of the clock.
+    let idle = (unsafe { GetTickCount() }.wrapping_sub(input) as i32).max(0);
+    let idle = Duration::from_millis(idle as u64);
+    read.is_ok() && idle >= OPENING && idle + GUARD_DURATION > Duration::from_millis(lock.into())
 }
 
 /// When the user, or Howl's own synthesized input, last pressed or moved anything.

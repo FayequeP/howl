@@ -780,6 +780,8 @@ const ROW_GOAL_LIMIT: usize = 40;
 #[derive(Default)]
 struct Shared {
     last: u64,
+    /// The Stop of job `last`, whether or not it still holds the slot.
+    last_stop: Arc<AtomicBool>,
     slot: Option<Slot>,
 }
 
@@ -809,6 +811,7 @@ impl Jobs {
         shared.last += 1;
         let number = shared.last;
         let stop = Arc::new(AtomicBool::new(false));
+        shared.last_stop = stop.clone();
         let progress = Arc::new(Progress::default());
         shared.slot = Some(Slot {
             number,
@@ -828,6 +831,8 @@ impl Jobs {
         let started = thread::Builder::new()
             .name("howl-jr-job".into())
             .spawn(move || {
+                let stop = context.stop();
+                howlpc::actions::stops::run_started(move || stop.load(Ordering::SeqCst));
                 let end = body(&context);
                 let end = jobs.finish(number, end, &log);
                 done(number, end);
@@ -842,11 +847,10 @@ impl Jobs {
     }
 
     /// Stop every job, from wherever the stop arrives. A running job ends at its next
-    /// check and reports its end; a paused job ends at [`Jobs::release_stopped`].
+    /// check and reports its end; a paused job ends at [`Jobs::release_stopped`]. A job
+    /// that just ended is stopped too, for what its last action left running.
     pub fn stop_all(&self) {
-        if let Some(slot) = &self.lock().slot {
-            slot.stop.store(true, Ordering::SeqCst);
-        }
+        self.lock().last_stop.store(true, Ordering::SeqCst);
     }
 
     /// Stop job `number` alone, as [`Jobs::stop_all`] stops it; the foreground command

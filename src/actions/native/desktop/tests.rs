@@ -3,6 +3,7 @@ use crate::{
     actions::{
         contract::{Action, Operation, Route},
         desktop::WindowQuery,
+        stops::run_started,
     },
     app::driver::window::WindowScope,
     core::contract::{InstructionLoop, Operator, Planned, Resolved, Settings, Step, StepOutcome},
@@ -12,6 +13,10 @@ use crate::{
     },
     uia::contract::UiReader,
     verification::{EventVerifier, contract::Verification},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use windows::{
     Win32::{
@@ -227,7 +232,8 @@ fn a_press_is_refused_when_the_target_cannot_come_to_the_front() {
 }
 
 /// An app whose buttons bring its own window to the front, at once or a little later, as
-/// some apps do when they handle a click, and a second app for the user to be typing in.
+/// some apps do when they handle a click, and a second app for the user to be typing in,
+/// where F9 opens the first one after a moment.
 const SELF_ACTIVATING: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $form = New-Object Windows.Forms.Form
@@ -248,13 +254,18 @@ if ($env:HOWL_TITLE -like '*notes*') {
     $box = New-Object Windows.Forms.TextBox
     $form.Controls.Add($box)
     $form.Add_Shown({ [void]$box.Focus() })
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $timer = New-Object Windows.Forms.Timer
+    $timer.Interval = 1500
+    $timer.Add_Tick({ $timer.Stop(); [Microsoft.VisualBasic.Interaction]::AppActivate([int]$env:HOWL_OPENS) })
+    $box.Add_KeyDown({ if ($_.KeyCode -eq 'F9') { $timer.Start() } })
 } else {
     $timer = New-Object Windows.Forms.Timer
-    $timer.Interval = 300
     $timer.Add_Tick({ $timer.Stop(); $form.Activate() })
     Add-Button 'Only count' 90 { Count-Click }
     Add-Button 'Raise now' 10 { Count-Click; $form.Activate() }
-    Add-Button 'Raise later' 50 { Count-Click; $timer.Start() }
+    Add-Button 'Raise later' 50 { Count-Click; $timer.Interval = 300; $timer.Start() }
+    Add-Button 'Raise much later' 130 { Count-Click; $timer.Interval = 1500; $timer.Start() }
 }
 [Windows.Forms.Application]::Run($form)
 "#;
@@ -267,12 +278,22 @@ struct SelfActivating {
 
 impl SelfActivating {
     fn open(name: &str) -> Self {
+        Self::launch(name, 0)
+    }
+
+    /// The app the user types in, where F9 opens `app`.
+    fn notes(app: &Self) -> Self {
+        Self::launch("notes", app.child.id())
+    }
+
+    fn launch(name: &str, opens: u32) -> Self {
         let title = format!("Howl {name} {}", std::process::id());
         let mut app = Self {
             child: Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-STA", "-Command"])
                 .arg(SELF_ACTIVATING)
                 .env("HOWL_TITLE", &title)
+                .env("HOWL_OPENS", opens.to_string())
                 .stdout(Stdio::null())
                 .spawn()
                 .expect("launch the fixture app"),
@@ -354,11 +375,12 @@ fn type_as_the_user(text: &str) {
     assert!(status.success());
 }
 
-/// Windows as it is after the user has been idle: any app may come to the front.
-struct ExpiredForegroundLock(u32);
+/// How long Windows keeps other apps from the front after the last input. At 0, any app
+/// may come forward at any time.
+struct ForegroundLock(u32);
 
-impl ExpiredForegroundLock {
-    fn new() -> Self {
+impl ForegroundLock {
+    fn lasting(timeout: u32) -> Self {
         let mut before = 0u32;
         unsafe {
             SystemParametersInfoW(
@@ -370,7 +392,7 @@ impl ExpiredForegroundLock {
         }
         .expect("read the foreground lock time-out");
         send_last_input();
-        Self::set(0).expect("end the foreground lock");
+        Self::set(timeout).expect("change the foreground lock");
         Self(before)
     }
 
@@ -386,7 +408,7 @@ impl ExpiredForegroundLock {
     }
 }
 
-impl Drop for ExpiredForegroundLock {
+impl Drop for ForegroundLock {
     fn drop(&mut self) {
         send_last_input();
         let _ = Self::set(self.0);
@@ -454,10 +476,31 @@ fn attach(app: &SelfActivating) -> WindowScope {
     }
 }
 
-/// Whichever window is in front `after` this long.
-fn front_after(after: Duration) -> HWND {
-    thread::sleep(after);
-    unsafe { GetForegroundWindow() }
+/// No input for longer than the guard asks of a user who is away.
+fn stay_idle() {
+    thread::sleep(Duration::from_millis(10_500));
+}
+
+/// Whether `window` comes to the front by itself within 3 s and then never leaves it for
+/// longer than the guard lasts. Changes nothing, so a reversal is not repaired.
+fn comes_and_stays(window: HWND) -> bool {
+    let in_front = || unsafe { GetForegroundWindow() } == window;
+    let poll = Duration::from_millis(1);
+    let start = Instant::now();
+    while !in_front() {
+        if start.elapsed() > Duration::from_secs(3) {
+            return false;
+        }
+        thread::sleep(poll);
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(2_500) {
+        if !in_front() {
+            return false;
+        }
+        thread::sleep(poll);
+    }
+    true
 }
 
 const CLICKED: StepOutcome = StepOutcome::Completed(Verification::Verified);
@@ -466,9 +509,9 @@ const CLICKED: StepOutcome = StepOutcome::Completed(Verification::Verified);
 #[ignore = "requires an unlocked Windows desktop that grants foreground activation"]
 fn a_background_click_leaves_the_user_typing_where_they_were() {
     let app = SelfActivating::open("app");
-    let notes = SelfActivating::open("notes");
+    let notes = SelfActivating::notes(&app);
     let mut scope = attach(&app);
-    let _idle = ExpiredForegroundLock::new();
+    let _lock = ForegroundLock::lasting(0);
     bring_to_front(notes.window);
     let focused = notes.focused();
     let clipboard = unsafe { GetClipboardSequenceNumber() };
@@ -476,9 +519,11 @@ fn a_background_click_leaves_the_user_typing_where_they_were() {
     // The app's title changes with each click, so the second one meets a changed window.
     for (clicks, button) in [(1, "Raise now"), (2, "Raise later")] {
         type_as_the_user("a");
+        stay_idle();
         assert_eq!(click_in_background(&mut scope, button), CLICKED, "{button}");
+        thread::sleep(Duration::from_secs(1));
         assert_eq!(
-            front_after(Duration::from_secs(1)),
+            unsafe { GetForegroundWindow() },
             notes.window,
             "{button}: the user's window is in front"
         );
@@ -498,29 +543,89 @@ fn a_background_click_leaves_the_user_typing_where_they_were() {
 #[ignore = "requires an unlocked Windows desktop that grants foreground activation"]
 fn a_window_brought_forward_on_purpose_after_a_background_click_stays() {
     let app = SelfActivating::open("app");
-    let notes = SelfActivating::open("notes");
+    let notes = SelfActivating::notes(&app);
     let mut scope = attach(&app);
-    let _idle = ExpiredForegroundLock::new();
+    let _lock = ForegroundLock::lasting(0);
 
     bring_to_front(notes.window);
+    stay_idle();
     assert_eq!(click_in_background(&mut scope, "Only count"), CLICKED);
     let target = WindowSelector::Window(window_ref(app.window).unwrap());
-    let report = switch_to(&target, None).expect("Howl switches to the app");
-    assert!(report.activated());
-    assert_eq!(
-        front_after(Duration::from_secs(1)),
-        app.window,
-        "Howl's own switch stays"
-    );
+    switch_to(&target, None).expect("Howl switches to the app");
+    assert!(comes_and_stays(app.window), "Howl's own switch stays");
 
     bring_to_front(notes.window);
+    stay_idle();
     assert_eq!(click_in_background(&mut scope, "Only count"), CLICKED);
-    // `bring_to_front` taps a key, as a user going to the app would.
-    bring_to_front(app.window);
-    assert_eq!(
-        front_after(Duration::from_secs(1)),
-        app.window,
-        "the user's own switch stays"
-    );
+    let alt = [
+        key(VK_MENU, 0, KEYBD_EVENT_FLAGS(0)),
+        key(VK_MENU, 0, KEYEVENTF_KEYUP),
+    ];
+    // Once: trying again would hide a guard that undid it.
+    unsafe {
+        SendInput(&alt, size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(app.window);
+    }
+    assert!(comes_and_stays(app.window), "the user's own switch stays");
     app.assert_clicks(2);
+}
+
+#[test]
+#[ignore = "requires an unlocked Windows desktop that grants foreground activation"]
+fn an_app_the_user_opened_just_before_a_background_click_stays() {
+    let app = SelfActivating::open("app");
+    let notes = SelfActivating::notes(&app);
+    let mut scope = attach(&app);
+    for (clicks, timeout) in [(1, 0), (2, 200_000)] {
+        let _lock = ForegroundLock::lasting(timeout);
+        bring_to_front(notes.window);
+        type_as_the_user("{F9}");
+        assert_eq!(click_in_background(&mut scope, "Only count"), CLICKED);
+        assert_eq!(
+            unsafe { GetForegroundWindow() },
+            notes.window,
+            "the click came before the app the user opened"
+        );
+        assert!(comes_and_stays(app.window), "lock of {timeout} ms");
+        app.assert_clicks(clicks);
+    }
+}
+
+#[test]
+#[ignore = "requires an unlocked Windows desktop that grants foreground activation"]
+fn after_a_stop_howl_sends_no_input_and_moves_no_window() {
+    let app = SelfActivating::open("app");
+    let notes = SelfActivating::notes(&app);
+    let mut scope = attach(&app);
+    let _lock = ForegroundLock::lasting(0);
+    let last_input = || {
+        let mut info = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        assert!(unsafe { GetLastInputInfo(&mut info) }.as_bool());
+        info.dwTime
+    };
+    // The Stop comes after the click was sent, then while it was about to be.
+    for (clicks, stop_first) in [(1, false), (2, true)] {
+        bring_to_front(notes.window);
+        stay_idle();
+        let input = last_input();
+        let stop = Arc::new(AtomicBool::new(stop_first));
+        let stopped = stop.clone();
+        run_started(move || stopped.load(Ordering::SeqCst));
+        assert_eq!(click_in_background(&mut scope, "Raise much later"), CLICKED);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(
+            unsafe { GetForegroundWindow() },
+            notes.window,
+            "the Stop came before the app did"
+        );
+        assert!(
+            comes_and_stays(app.window),
+            "stopped before the click: {stop_first}"
+        );
+        assert_eq!(last_input(), input, "no input after the Stop");
+        app.assert_clicks(clicks);
+    }
 }
