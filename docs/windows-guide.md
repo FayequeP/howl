@@ -22,8 +22,9 @@ not needed.
 3. Run the installer. If Windows warns about an unknown publisher, choose
    **More info → Run anyway**. A work or school PC may not offer that; ask your
    administrator.
-4. Untick **Start Howl with Windows** if you don't want it. You can change this
-   later in Windows [Startup settings](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows).
+4. Untick **Start Howl with Windows** if you don't want it. To add it later, run
+   the installer again and tick it. If you leave it ticked, you can switch it off
+   and on in Windows [Startup settings](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows).
 
 A matching hash shows you have the file that was published. It does not replace a
 signature.
@@ -62,9 +63,10 @@ about 54 MB once, then listens on your PC.
    *Check: the document still says `Hello from Howl`.*
 5. Close the document without saving.
 
-This path is tested with the Notepad on Windows Server, not by hand with the
-Windows 11 Notepad. If Howl shows anything other than typing that line, click
-**Stop** and [report it](#get-help).
+Automated tests on Windows Server open Notepad and type into it. They don't run
+these steps as a whole, including **Go** and **Don't delete**, and nobody has tried
+them by hand with the Windows 11 Notepad. If Howl shows anything other than typing
+that line, click **Stop** and [report it](#get-help).
 
 ## What it can do
 
@@ -137,6 +139,11 @@ the window being worked on**. Choose **What is sent?** in **Models...** to see t
 your choice. Close private windows first, and don't use a cloud model on anything
 you may not share.
 
+**Saved tasks can send their text too.** If a saved task can't find a button or box,
+Howl can ask your chosen model to finish it. With a cloud model on, that request can
+include the task's name and saved steps, **including text they type**, even if no step
+has run yet. Turn models off before you run a saved task with private text.
+
 **To stop sending:** in **Models...**, choose **Off → Turn models off**. That keeps a
 saved key or sign-in. To remove those:
 
@@ -170,10 +177,10 @@ Howl does not save your voice recordings.
 | No sound from the microphone | **Setup guide & voice...** → Step 6 of 7 |
 | Howl is stuck | Press Esc twice, then **Quit Howl**. If that fails, end `howl-tray.exe` in Task Manager. Check your app before trying again. |
 
-**Start fresh without losing anything:** quit Howl, rename
-`%LOCALAPPDATA%\HowlPC` to `HowlPC-backup`, and start Howl. It opens as new and needs
-its downloads again. Saved keys and sign-ins stay. To go back, quit Howl, delete the
-new `HowlPC` folder and rename the backup.
+**Don't rename or delete the whole `HowlPC` folder to reset Howl.** If you used Howl
+when it was called Zipline, files left in `%LOCALAPPDATA%\Zipline` can move into its
+place, including an old cloud model choice. There is no tested way to reset Howl and
+keep your data.
 
 **Update:** Howl doesn't update itself. Run the installer from a newer
 [release](https://github.com/FayequeP/howl/releases); it closes Howl and keeps your
@@ -183,14 +190,15 @@ data. Going back to an older version has not been tested.
 
 1. Open **Settings → Apps → Installed apps** (**Apps & features** on Windows 10),
    find **Howl** and choose [Uninstall](https://support.microsoft.com/en-us/windows/apps/uninstall-or-remove-apps-and-programs-in-windows).
-2. Howl asks whether to remove its data too:
+2. If Howl finds saved data, it lists where and asks whether to remove it too. Read
+   the list first:
    - **No** (the default) keeps settings, models, logs and sign-ins for a reinstall.
-   - **Yes** deletes the `HowlPC` data folder and saved keys and sign-ins. This can't
-     be undone.
+   - **Yes** deletes everything listed: the `HowlPC` data folder, any `Zipline` data
+     folder left from Howl's old name, and the saved keys and sign-ins of both. This
+     can't be undone.
 
-*Check: **Howl** is gone from the Start menu. If you chose Yes,
-`%LOCALAPPDATA%\HowlPC` is gone too.* Delete any `HowlPC-backup` folder yourself.
-Files you made in other apps are not touched.
+*Check: **Howl** is gone from the Start menu. If you chose Yes, the `HowlPC` and
+`Zipline` folders in `%LOCALAPPDATA%` are gone too.* Files you made in other apps are not touched.
 
 ## Get help
 
