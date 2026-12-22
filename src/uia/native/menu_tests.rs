@@ -292,6 +292,37 @@ fn a_combo_lists_plain_and_grouped_items_in_order_with_repeats() {
     });
 }
 
+/// Groups take no room from the items, so none is cut off and a repeat stays a repeat.
+#[test]
+fn a_long_combo_lists_every_item_however_many_groups_it_has() {
+    let rows = |count: usize| {
+        let mut names = vec!["Row"; count];
+        names[0] = "Small";
+        names[count - 2] = "Medium";
+        names[count - 1] = "Small";
+        names
+    };
+    let sizes = |count, groups| {
+        let mut parts: Vec<Node> = rows(count).into_iter().map(row).collect();
+        parts.splice(1..1, (0..groups).map(|_| group(Vec::new())));
+        parts
+    };
+    let window = node(
+        UIA_WindowControlTypeId,
+        "Window",
+        vec![
+            combo("Many items", sizes(511, 4)),
+            combo("Many groups", sizes(3, 520)),
+            combo("Over 512 items", sizes(600, 1)),
+        ],
+    );
+    with_windows(vec![window], |session| {
+        assert_eq!(names(session, Some("Many items"), true), rows(511));
+        assert_eq!(names(session, Some("Many groups"), true), rows(3));
+        assert_eq!(names(session, Some("Over 512 items"), true), rows(600));
+    });
+}
+
 #[test]
 fn combos_and_lists_never_list_another_menus_items() {
     let list = |name, rows| node(UIA_ListControlTypeId, name, rows);

@@ -1243,12 +1243,21 @@ impl Session {
             return Vec::new();
         }
         let mut found: Vec<IUIAutomationElement> = Vec::new();
+        let shown = |item: &IUIAutomationElement| {
+            !unsafe { item.CachedIsOffscreen() }
+                .map(|offscreen| offscreen.as_bool())
+                .unwrap_or(true)
+        };
+        let kind = opener.and_then(|opener| unsafe { opener.CurrentControlType() }.ok());
+        let own_items = kind
+            .is_some_and(|kind| [UIA_ComboBoxControlTypeId, UIA_ListControlTypeId].contains(&kind));
+        if let Some(combo) = opener.filter(|_| kind == Some(UIA_ComboBoxControlTypeId)) {
+            found = self.combo_items(combo, &cache).unwrap_or_default();
+            found.retain(|item| hidden || shown(item));
+        }
         let mut add = |items: Vec<IUIAutomationElement>, hidden: bool| {
             for item in items {
-                let shown = !unsafe { item.CachedIsOffscreen() }
-                    .map(|offscreen| offscreen.as_bool())
-                    .unwrap_or(true);
-                if (hidden || shown)
+                if (hidden || shown(&item))
                     && !found.iter().any(|known| {
                         unsafe { self.automation.CompareElements(known, &item) }
                             .is_ok_and(|same| same.as_bool())
@@ -1258,12 +1267,8 @@ impl Session {
                 }
             }
         };
-        let kind = opener.and_then(|opener| unsafe { opener.CurrentControlType() }.ok());
-        let own_items = kind
-            .is_some_and(|kind| [UIA_ComboBoxControlTypeId, UIA_ListControlTypeId].contains(&kind));
-        if let Some(combo) = opener.filter(|_| kind == Some(UIA_ComboBoxControlTypeId)) {
-            add(self.combo_items(combo, &cache).unwrap_or_default(), hidden);
-        } else if let Some(opener) = opener
+        if kind != Some(UIA_ComboBoxControlTypeId)
+            && let Some(opener) = opener
             && let Ok(items) = unsafe { self.automation.CreateOrCondition(&menu_item, &list_item) }
         {
             add(
@@ -1318,8 +1323,9 @@ impl Session {
 
     /// The items of a combo box in tree order, from its list and any groups. Its other
     /// children are left alone: an open Win32 combo box's lead back to its window and
-    /// that window's menus. None when a part cannot be read, since an item missing from
-    /// the answer could make another of the same name look like the only one.
+    /// that window's menus. None when a part cannot be read or there are too many to read
+    /// all, since an item missing from the answer could make another of the same name look
+    /// like the only one.
     fn combo_items(
         &self,
         combo: &IUIAutomationElement,
@@ -1345,31 +1351,30 @@ impl Session {
                 .ok()?
         };
         let children = |holder: &IUIAutomationElement| {
-            let mut found =
-                match unsafe { holder.FindAllBuildCache(TreeScope_Children, &parts, cache) } {
-                    // No match is a null array, which reads as an error that succeeded.
-                    Err(error) if error.code().is_err() => return None,
-                    found => elements(found),
-                };
-            found.reverse();
-            Some(found)
+            let found = match unsafe { holder.FindAllBuildCache(TreeScope_Children, &parts, cache) }
+            {
+                Ok(found) => found,
+                // No match is a null array, which reads as an error that succeeded.
+                Err(error) => return error.code().is_ok().then(Vec::new),
+            };
+            (0..unsafe { found.Length() }.ok()?)
+                .rev()
+                .map(|i| unsafe { found.GetElement(i) }.ok())
+                .collect::<Option<Vec<_>>>()
         };
         let mut items = Vec::new();
-        let mut holders = 0;
         let mut pending = children(combo)?;
-        while let Some(part) = pending.pop() {
+        for _ in 0..MAX_ELEMENTS {
+            let Some(part) = pending.pop() else {
+                return Some(items);
+            };
             if unsafe { part.CachedControlType() }.ok()? == UIA_ListItemControlTypeId {
                 items.push(part);
-                continue;
+            } else {
+                pending.extend(children(&part)?);
             }
-            holders += 1;
-            if holders > MAX_MENU_ITEMS {
-                return None;
-            }
-            pending.extend(children(&part)?);
         }
-        items.truncate(MAX_MENU_ITEMS as usize);
-        Some(items)
+        None
     }
 
     /// Make an open menu's items the current snapshot, so actions can name them.
