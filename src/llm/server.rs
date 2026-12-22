@@ -383,19 +383,32 @@ impl LocalModel {
     /// already runs, except that a pair whose server may have unloaded it is
     /// started anew, so every load of a pair is checked.
     pub fn start(&mut self) -> Result<(), LocalModelError> {
+        self.start_if(&mut || true).map(drop)
+    }
+
+    /// [`LocalModel::start`], asking `may_start` before a new server's checks
+    /// and again after them, as reading a pair's files can take seconds. A no
+    /// starts nothing and gives `false`.
+    fn start_if(&mut self, may_start: &mut dyn FnMut() -> bool) -> Result<bool, LocalModelError> {
         if let Some(server) = &mut self.server {
             match server.exited() {
                 None if server.installed.draft.is_none()
                     || server.holds_model(self.config.idle_unload) =>
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
                 _ => self.server = None,
             }
         }
+        if !may_start() {
+            return Ok(false);
+        }
         let installed = self.config.install.check(&self.config.model)?;
         check_memory(&self.config.model, (self.memory)())?;
         self.config.install.verify_pair(&self.config.model)?;
+        if !may_start() {
+            return Ok(false);
+        }
 
         let port = free_port().map_err(|err| LocalModelError::StartFailed(err.to_string()))?;
         let api_key = new_api_key()?;
@@ -453,7 +466,7 @@ impl LocalModel {
             )));
         }
         self.server = Some(server);
-        Ok(())
+        Ok(true)
     }
 
     /// Stop the server if it runs.
@@ -475,7 +488,9 @@ impl LocalModel {
         system: &str,
         may_send: &mut dyn FnMut() -> bool,
     ) -> Result<bool, LocalModelError> {
-        self.start()?;
+        if !self.start_if(may_send)? {
+            return Ok(false);
+        }
         let dir = prompt_state_dir(&self.config);
         let server = self.server.as_mut().expect("started");
         if server.sleeping() == Some(true) {
@@ -492,8 +507,9 @@ impl LocalModel {
 
     /// Send `prompt` with its grammar and stream the reply text. A start and
     /// the system prompt's warm-up can take seconds, so `may_send` is asked
-    /// immediately before the warm-up and again immediately before the
-    /// request; a no sends nothing more and gives `None`.
+    /// before a server is started, immediately before the warm-up and again
+    /// immediately before the request; a no does nothing more and gives
+    /// `None`.
     pub fn complete(
         &mut self,
         prompt: &Prompt,

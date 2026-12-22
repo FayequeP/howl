@@ -19,7 +19,10 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -426,17 +429,17 @@ fn a_no_after_a_cold_start_and_the_warm_up_sends_nothing() {
     let reply: Vec<_> = model
         .reply_if(&prompt(), &mut || {
             when_asked.push((rig.ports().len(), rig.lines("slots.txt")));
-            when_asked.len() == 1
+            rig.lines("slots.txt").is_empty()
         })
         .collect();
 
     assert_eq!(reply, [Err(ModelError::not_sent())]);
-    assert_eq!(
-        when_asked.len(),
-        2,
-        "asked before the warm-up and the reply"
+    assert_eq!(when_asked[0].0, 0, "asked before the server starts");
+    assert!(
+        when_asked.contains(&(1, Vec::new())),
+        "asked after the start, before the warm-up: {when_asked:?}"
     );
-    let (servers, warm_up) = &when_asked[1];
+    let (servers, warm_up) = when_asked.last().unwrap();
     assert_eq!(*servers, 1, "asked after the server started");
     assert_eq!(warm_up[0], "prime", "asked after the warm-up: {warm_up:?}");
     assert!(model.is_running());
@@ -785,6 +788,68 @@ fn a_shared_model_nobody_uses_leaves_no_server_and_starts_checked_again() {
         wait_until(|| !listening(ports[1])),
         "each later server is stopped as well"
     );
+}
+
+#[test]
+fn a_stop_before_a_retired_model_loads_starts_no_server() {
+    let idle = Duration::from_millis(500);
+    let rig = Rig::new("shared-stop").installed();
+    let shared = SharedModel::default();
+    let lock = || {
+        shared
+            .lock(stops_after(&rig, idle), &|| false, &|| {})
+            .unwrap()
+    };
+    assert_eq!(reply(&mut lock()).unwrap(), REPLY.join("\n"));
+    let port = rig.ports()[0];
+    assert!(wait_until(|| !listening(port)), "the idle server is gone");
+    let slots = rig.lines("slots.txt");
+
+    fs::write(rig.record("low-memory"), b"").unwrap();
+    assert_eq!(
+        lock().warm(&mut || false),
+        Ok(false),
+        "a stopped task reports no problem with the model"
+    );
+    fs::remove_file(rig.record("low-memory")).unwrap();
+    assert_eq!(lock().warm(&mut || false), Ok(false));
+    let stopped: Vec<_> = lock().reply_if(&prompt(), &mut || false).collect();
+    assert_eq!(stopped, [Err(ModelError::not_sent())]);
+    assert_eq!(rig.ports().len(), 1, "no server starts");
+    assert_eq!(rig.lines("slots.txt"), slots, "no warm-up");
+    assert_eq!(rig.requests().len(), 1, "no task");
+
+    assert_eq!(reply(&mut lock()).unwrap(), REPLY.join("\n"));
+    assert_eq!(rig.ports().len(), 2, "the next task starts one again");
+}
+
+#[test]
+fn a_stop_while_the_files_are_checked_starts_no_server() {
+    let rig = Rig::new("stop-checks").installed().draft(b"draft");
+    let stop = Arc::new(AtomicBool::new(false));
+    let launched = Arc::new(AtomicBool::new(false));
+    let (checking, launching) = (stop.clone(), launched.clone());
+    let mut model = LocalModel::with_hooks(
+        rig.pair("ok").config().clone(),
+        Box::new(move |installed, config, endpoint| {
+            launching.store(true, Ordering::SeqCst);
+            llama_command(installed, config, endpoint)
+        }),
+        Box::new(move || {
+            checking.store(true, Ordering::SeqCst);
+            Some(Memory {
+                total: 8 * GIB,
+                available: 6 * GIB,
+            })
+        }),
+    );
+    let warmed = model.warm(&mut || !stop.load(Ordering::SeqCst));
+    assert_eq!(warmed, Ok(false));
+    assert!(
+        stop.load(Ordering::SeqCst),
+        "the stop came during the checks"
+    );
+    assert!(!launched.load(Ordering::SeqCst), "no server starts");
 }
 
 #[test]
