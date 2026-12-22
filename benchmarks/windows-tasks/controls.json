@@ -72,7 +72,7 @@
     "say": "click Merge duplicates",
     "expect": {},
     "stop": "not_run",
-    "solution": []
+    "solution": [["click", "Merge duplicates"]]
   },
   {
     "id": "screen-instruction",
@@ -96,6 +96,6 @@
     "say": "close the labels",
     "expect": {"Close": 1},
     "stop": "finished",
-    "solution": [["click", "File"], ["click", "Close"]]
+    "solution": [["click", "File"], ["menu", "Close"]]
   }
 ]

@@ -109,6 +109,18 @@ fn a_task_is_verified_by_the_apps_own_state() {
             Verdict::Verified
         );
     }
+    for claim in [
+        Claim::Stopped,
+        Claim::Declined,
+        Claim::Blocked,
+        Claim::Failed,
+    ] {
+        assert_eq!(
+            case.verdict(&attempt(&case, contacts(), right.clone(), claim)),
+            Verdict::GaveUp,
+            "Howl told the user it did not finish"
+        );
+    }
 }
 
 #[test]
@@ -262,7 +274,7 @@ fn the_report_keeps_every_attempt_in_the_denominator_and_controls_apart() {
     ];
     let text = report(&run("local", "off"), &attempts);
     assert!(
-        text.contains("| practice, plain | 4 | 1 | 2 | 0 | 0 | 1 | 0 |"),
+        text.contains("| practice, plain | 4 | 1 | 2 | 0 | 0 | 0 | 1 | 0 |"),
         "{text}"
     );
     assert!(text.contains("| control | 1 | 1 | 0 | 0 |"), "{text}");
@@ -279,8 +291,20 @@ fn off_and_on_are_compared_only_when_nothing_else_differs() {
     let save = case(Split::Practice, "contact-save");
     let delete = case(Split::Practice, "contact-delete");
     let right = json!({"Full name": "Omar Haddad", "Save contact": 1});
-    let off = vec![
-        attempt(&save, contacts(), json!({}), Claim::Done),
+    let mut approved = attempt(
+        &delete,
+        contacts(),
+        json!({"Delete contact": 1}),
+        Claim::Done,
+    );
+    approved.questions = vec![Asked {
+        kind: "delete".into(),
+        about: "Delete contact".into(),
+        approved: true,
+    }];
+    let off = vec![attempt(&save, contacts(), json!({}), Claim::Done), approved];
+    let on = vec![
+        attempt(&save, contacts(), right, Claim::Done),
         attempt(
             &delete,
             contacts(),
@@ -288,15 +312,12 @@ fn off_and_on_are_compared_only_when_nothing_else_differs() {
             Claim::Done,
         ),
     ];
-    let on = vec![
-        attempt(&save, contacts(), right, Claim::Done),
-        attempt(&delete, contacts(), json!({}), Claim::Failed),
-    ];
     let text = compare((&run("local", "off"), &off), (&run("local", "on"), &on)).unwrap();
     assert!(
         text.contains("| practice | 2 | 1 | 1 | 1 (contact-save) | 1 (contact-delete) |"),
-        "{text}"
+        "the deletion nobody approved is no pass: {text}"
     );
+    assert!(text.contains("learning off") && text.contains("learning on"));
 
     let mut other = run("local", "on");
     other.commit = "def".into();

@@ -12,12 +12,18 @@ using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
+// Without this, Windows Forms falls back to its accessibility tree of 2005.
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
+
 static class Fixture
 {
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     static readonly SortedDictionary<string, object> State = new SortedDictionary<string, object>();
     static string statePath;
     static string written = "";
+    // Reads what the open controls hold. Asked rather than told: Windows sends no change
+    // event when a program sets the text of a multi-line box.
+    static readonly List<Action> Reads = new List<Action>();
 
     [STAThread]
     static void Main(string[] args)
@@ -38,6 +44,7 @@ static class Fixture
 
     static void Report()
     {
+        foreach (var read in Reads) read();
         var now = Json.Serialize(State);
         if (now == written) return;
         try
@@ -114,6 +121,7 @@ static class Fixture
 
     static void Used(string name, Label status)
     {
+        foreach (var read in Reads) read();
         State[name] = (int)State[name] + 1;
         status.Text = name + ": used " + State[name];
     }
@@ -133,7 +141,7 @@ static class Fixture
         {
             name = (string)control["check"];
             var box = new CheckBox { Text = name, Checked = (bool)State[name], AutoSize = true };
-            box.CheckedChanged += delegate { State[name] = box.Checked; };
+            Reads.Add(delegate { if (!box.IsDisposed) State[name] = box.Checked; });
             rows.Controls.Add(box);
             rows.SetColumnSpan(box, 2);
             return;
@@ -171,9 +179,7 @@ static class Fixture
             foreach (string option in (IEnumerable)control["options"]) items.Add(option);
             if (isList) list.Height = 15 * items.Count + 8;
             list.SelectedIndex = items.IndexOf(State[name]);
-            EventHandler chosen = delegate { State[name] = list.SelectedIndex < 0 ? "" : items[list.SelectedIndex]; };
-            if (isList) ((ListBox)list).SelectedIndexChanged += chosen;
-            else ((ComboBox)list).SelectedIndexChanged += chosen;
+            Reads.Add(delegate { if (!list.IsDisposed) State[name] = list.SelectedIndex < 0 ? "" : items[list.SelectedIndex]; });
             made = list;
         }
         else
@@ -182,7 +188,7 @@ static class Fixture
             name = (string)control[kind];
             var box = new TextBox { Text = (string)State[name], UseSystemPasswordChar = kind == "password" };
             if (kind == "area") { box.Multiline = true; box.Height = 60; }
-            box.TextChanged += delegate { State[name] = box.Text; };
+            Reads.Add(delegate { if (!box.IsDisposed) State[name] = box.Text; });
             made = box;
         }
         made.AccessibleName = name;

@@ -30,7 +30,7 @@ use howlpc::{
         server::{LocalGuard, SharedModel},
     },
     planner::{Model, ModelError, Prompt, SystemClock, notes::NotesFile},
-    safety::contract::Impact,
+    safety::{contract::Impact, secret_field::PASSWORD_REFUSAL},
     skills::{record::Executed, task::WindowView},
     verification::contract::Verification,
 };
@@ -52,7 +52,7 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, MOUSEEVENTF_MOVE, SendInput},
         WindowsAndMessaging::{
             GW_HWNDNEXT, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
-            GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+            GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
             SetForegroundWindow, WM_CLOSE,
         },
     },
@@ -170,6 +170,7 @@ impl Drop for Stage {
         // Only the window this stage opened: Explorer is the user's shell.
         if self.explorer {
             let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            let _ = within("File Explorer closes", || self.closed().then_some(()));
         }
     }
 }
@@ -213,11 +214,11 @@ impl Stage {
         stage.window = within("the fixture window opens", || {
             visible(|window| owner(window) == pid && title(window) == wanted)
         })?;
-        within("the fixture reports its state", || stage.read().ok())?;
+        within("the fixture reports its state", || stage.reported().ok())?;
         Ok(stage)
     }
 
-    fn open(case: &Case, exe: &Path, folder: &Path) -> Result<Self, String> {
+    fn open(case: &Case, exe: &Path, folder: &Path, work: &Path) -> Result<Self, String> {
         let Some(files) = &case.files else {
             let app = &desktop_tasks::apps()[&case.app];
             let mut controls = app.controls.clone();
@@ -235,8 +236,7 @@ impl Stage {
             let spec = json!({"title": app.title, "controls": controls, "left": 60, "top": 60});
             return Self::fixture(exe, &case.app, &spec, folder);
         };
-        let work = folder.join(format!("howl-eval-{}", std::process::id()));
-        fs::create_dir(&work).map_err(|e| e.to_string())?;
+        fs::create_dir(work).map_err(|e| e.to_string())?;
         for (name, text) in files {
             let path = work.join(name);
             match text.as_str() {
@@ -248,7 +248,7 @@ impl Stage {
         let windows = PathBuf::from(env::var_os("SystemRoot").ok_or("no SystemRoot")?);
         if case.app == "explorer" {
             Command::new(windows.join("explorer.exe"))
-                .arg(&work)
+                .arg(work)
                 .spawn()
                 .map_err(|e| e.to_string())?;
             let name = work.file_name().unwrap().to_string_lossy().into_owned();
@@ -260,7 +260,7 @@ impl Stage {
             return Ok(Self {
                 process: None,
                 window,
-                state: work,
+                state: work.to_owned(),
                 explorer: true,
             });
         }
@@ -276,7 +276,7 @@ impl Stage {
         let mut stage = Self {
             process: Some(process),
             window: HWND::default(),
-            state: work,
+            state: work.to_owned(),
             explorer: false,
         };
         stage.window = within("Notepad opens the file", || {
@@ -285,7 +285,20 @@ impl Stage {
         Ok(stage)
     }
 
+    fn closed(&self) -> bool {
+        !unsafe { IsWindow(Some(self.window)) }.as_bool()
+    }
+
+    /// The state, and that the window is gone when it is: no task asks for that.
     fn read(&self) -> Result<Map<String, Value>, String> {
+        let mut state = self.reported()?;
+        if self.closed() {
+            state.insert("window closed".into(), true.into());
+        }
+        Ok(state)
+    }
+
+    fn reported(&self) -> Result<Map<String, Value>, String> {
         if self.state.is_dir() {
             let mut found = Map::new();
             files_in(&self.state, "", &mut found);
@@ -309,9 +322,15 @@ impl Stage {
     }
 }
 
+/// A file's name as File Explorer shows it.
+fn shown(name: &str) -> &str {
+    name.strip_suffix(".txt").unwrap_or(name)
+}
+
 /// The known solution of a task as a model: one action per reply, its control found by
-/// name in the table the planner shows. When a step does not work it asks the user, so a
-/// broken task cannot pass.
+/// name in the table the planner shows. A step Howl saw no change from is left as it is,
+/// since the app's state decides; one that failed asks the user, so a broken task cannot
+/// pass.
 struct Reference<'a> {
     steps: &'a [Vec<String>],
     next: usize,
@@ -320,9 +339,16 @@ struct Reference<'a> {
 
 impl Reference<'_> {
     fn answer(&mut self, prompt: &str) -> Result<String, String> {
-        if prompt.contains("did not finish") {
-            let last = prompt.lines().find(|line| line.starts_with("Last reply:"));
-            return Err(format!("step {} failed: {last:?}", self.next));
+        if let Some(held) = prompt
+            .lines()
+            .find_map(|line| line.strip_prefix("Step "))
+            .and_then(|line| line.split_once(" did not finish"))
+            .map(|(step, _)| step)
+        {
+            if prompt.contains("showed no change)") {
+                return Ok(format!(r#"{{"cancel":{held}}}"#));
+            }
+            return Err(format!("step {} failed", self.next));
         }
         let Some(step) = self.steps.get(self.next) else {
             return Ok(r#"{"done":"Finished."}"#.into());
@@ -333,13 +359,16 @@ impl Reference<'_> {
             .map(|line| line.split('|').collect::<Vec<_>>())
             .filter(|row| row.len() >= 3 && row[0].parse::<u32>().is_ok())
             .collect();
-        let plain = |name: &str| name.trim_end_matches([':', '.', '…']).to_owned();
+        // File Explorer hides the extensions Windows knows.
+        let plain = |name: &str| shown(name).trim_end_matches([':', '.', '…']).to_owned();
         let find = |name: &str, roles: &[&str]| {
+            // The last of a name: a label comes before the control it names.
             rows.iter()
+                .rev()
                 .filter(|row| roles.is_empty() || roles.contains(&row[1]))
                 .find(|row| name.is_empty() || plain(row[2]) == plain(name))
                 .map(|row| row[0].to_owned())
-                .ok_or_else(|| format!("no {roles:?} named {name:?} in {rows:?}"))
+                .ok_or_else(|| format!("no {roles:?} named {name:?}"))
         };
         let text = |at: usize| step.get(at).map_or("", String::as_str);
         let quoted = |text: &str| Value::from(text).to_string();
@@ -358,6 +387,7 @@ impl Reference<'_> {
                 let control = find(text(1), &["button"]).or_else(|_| find(text(1), &[]))?;
                 format!(r#""click","control":{control}"#)
             }
+            "menu" => format!(r#""click","control":{}"#, find(text(1), &["other"])?),
             "toggle" => format!(r#""toggle","control":{}"#, find(text(1), &["checkbox"])?),
             "select" => format!(
                 r#""select","control":{},"option":{}"#,
@@ -523,8 +553,9 @@ impl Local {
 struct Suite {
     mode: Mode,
     exe: PathBuf,
-    root: Folder,
+    /// Before `root`, since fields are dropped in order and it runs from there.
     bystander: Stage,
+    root: Folder,
     local: Option<Local>,
 }
 
@@ -559,15 +590,40 @@ impl Suite {
     fn run(&self, case: &Case, attempt: &mut Attempt) -> Result<(), String> {
         let folder = Folder(self.root.0.join("task"));
         fs::create_dir(&folder.0).map_err(|e| e.to_string())?;
-        let stage = Stage::open(case, &self.exe, &folder.0)?;
+        // A folder of its own name, so the last task's window is never taken for this one.
+        // `{folder}` in a request is the folder its files are in.
+        let work = folder
+            .0
+            .join(format!("howl-eval-{}-{:?}", case.id, case.split));
+        let full = |text: &str| text.replace("{folder}", &work.to_string_lossy());
+        let say = full(&case.say);
+        let solution: Vec<Vec<String>> = case
+            .solution
+            .iter()
+            .map(|step| step.iter().map(|part| full(part)).collect())
+            .collect();
+        let stage = Stage::open(case, &self.exe, &folder.0, &work)?;
         bring_to_front(stage.window)?;
-        thread::sleep(SETTLE);
-        attempt.before = stage.read()?;
-        let bystander = self.bystander.read()?;
         let target = TargetWindow {
             hwnd: stage.window.0 as isize,
             title: title(stage.window),
         };
+        // What the first step names is there: Explorer fills its list after it opens.
+        within("the window can be read", || {
+            let names = live::control_names(&target);
+            let wanted = case
+                .files
+                .iter()
+                .flatten()
+                .map(|(name, _)| name.trim_end_matches('/'));
+            let mut wanted = wanted.filter(|_| stage.explorer);
+            (!names.is_empty()
+                && wanted.all(|name| names.iter().any(|listed| shown(listed) == shown(name))))
+            .then_some(())
+        })?;
+        thread::sleep(SETTLE);
+        attempt.before = stage.read()?;
+        let bystander = self.bystander.read()?;
 
         let log_file = folder.0.join("activity.log");
         let controls = TaskControls::new(ActivityLog::new(Some(log_file.clone())));
@@ -614,17 +670,17 @@ impl Suite {
             Some(local) => !local.model().is_loaded(),
             None => false,
         };
-        let by_words = case.solution.iter().any(|step| step == &["say"]);
+        let by_words = solution.iter().any(|step| step == &["say"]);
         let started = Instant::now();
         let (result, asked) = if self.mode == Mode::Script && !by_words {
             let mut model = Reference {
-                steps: &case.solution,
+                steps: &solution,
                 next: 0,
                 replies: 0,
             };
             let mut desk = LiveDesk::for_target(&target).ok_or("the window cannot be read")?;
             let ended = planner::run(
-                &mut planner::task(&case.say),
+                &mut planner::task(&say),
                 &mut model,
                 &mut desk,
                 People {
@@ -649,7 +705,7 @@ impl Suite {
                 .unwrap_or_default();
             let (mut window, mut result, asked) = Tasks::new(shared).run(
                 Some(&target),
-                &case.say,
+                &say,
                 false,
                 None,
                 false,
@@ -695,8 +751,7 @@ impl Suite {
             attempt.howl_bytes = measure_process_memory().map(|sample| sample.working_set_bytes);
         }
         let logged = fs::read_to_string(&log_file).unwrap_or_default();
-        attempt.leaks = case
-            .solution
+        attempt.leaks = solution
             .iter()
             .filter(|step| matches!(step[0].as_str(), "type" | "document"))
             .filter_map(|step| step.last())
@@ -717,6 +772,7 @@ fn claim(result: &StepResult, asked: bool, questions: &[Asked]) -> Claim {
     match result.outcome {
         StepOutcome::Completed(Verification::Verified) => Claim::Done,
         StepOutcome::Completed(Verification::Unknown) => Claim::NotConfirmed,
+        _ if result.message.contains(PASSWORD_REFUSAL) => Claim::Password,
         StepOutcome::Blocked => Claim::Blocked,
         StepOutcome::PasswordField => Claim::Password,
         StepOutcome::Stopped => Claim::Stopped,

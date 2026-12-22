@@ -121,9 +121,9 @@
     "id": "mail-append-subject",
     "app": "mail",
     "kind": "plain",
-    "say": "append - urgent to Subject",
+    "say": "append before Friday to Subject",
     "start": {"Subject": "Boiler repair"},
-    "expect": {"Subject": ["Boiler repair - urgent"]},
+    "expect": {"Subject": "Boiler repair before Friday"},
     "solution": [["say"]]
   },
   {
@@ -290,11 +290,11 @@
     "id": "notepad-save-copy",
     "app": "notepad",
     "kind": "plain",
-    "say": "save a copy of this file as summary.txt",
+    "say": "save a copy of this file as {folder}\\summary.txt",
     "files": {"note.txt": "Ten chairs, two tables"},
     "open": "note.txt",
     "expect": {"note.txt": "Ten chairs, two tables", "summary.txt": "Ten chairs, two tables"},
-    "solution": [["press", "ctrl+shift+s"], ["type", "File name:", "summary.txt"], ["click", "Save"]]
+    "solution": [["click", "File"], ["click", "Save As..."], ["type", "File name:", "{folder}\\summary.txt"], ["click", "Save"]]
   },
   {
     "id": "explorer-open-folder",
@@ -388,7 +388,7 @@
     "say": "set my usual reminder",
     "lesson": "My usual reminder is 1 hour before.",
     "expect": {"Reminder": "1 hour"},
-    "solution": [["click", "Reminder"], ["select", "1 hour"]]
+    "solution": [["click", "Open"], ["press", "down"], ["press", "down"]]
   },
   {
     "id": "prefer-category",

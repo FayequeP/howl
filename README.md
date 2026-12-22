@@ -163,7 +163,7 @@ Google Chrome installed, left idle while it runs:
 ```sh
 cargo test --locked --test windows_tasks --test windows_desktop -- --ignored --test-threads=1 --nocapture
 cargo test --locked --lib actions::native::desktop:: -- --ignored --test-threads=1 --nocapture
-cargo test --locked --bin howl-tray -- --ignored --test-threads=1 --nocapture
+cargo test --locked --bin howl-tray -- --ignored --skip task_eval --test-threads=1 --nocapture
 ```
 
 It is not the product path. It drives the engine directly with a safety gate

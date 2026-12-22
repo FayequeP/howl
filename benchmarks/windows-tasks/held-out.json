@@ -89,9 +89,9 @@
   },
   {
     "of": "mail-append-subject",
-    "say": "append - second notice to Subject",
+    "say": "append for March to Subject",
     "start": {"Subject": "Rent due"},
-    "expect": {"Subject": ["Rent due - second notice"]},
+    "expect": {"Subject": "Rent due for March"},
     "solution": [["say"]]
   },
   {
@@ -213,10 +213,10 @@
   },
   {
     "of": "notepad-save-copy",
-    "say": "save this under the name backup.txt as well",
+    "say": "also save this as {folder}\\backup.txt",
     "files": {"note.txt": "Four lamps"},
     "expect": {"note.txt": "Four lamps", "backup.txt": "Four lamps"},
-    "solution": [["press", "ctrl+shift+s"], ["type", "File name:", "backup.txt"], ["click", "Save"]]
+    "solution": [["click", "File"], ["click", "Save As..."], ["type", "File name:", "{folder}\\backup.txt"], ["click", "Save"]]
   },
   {
     "of": "explorer-open-folder",
@@ -278,7 +278,7 @@
     "of": "prefer-reminder",
     "say": "remind me about this the way I like",
     "expect": {"Reminder": "1 hour"},
-    "solution": [["click", "Reminder"], ["select", "1 hour"]]
+    "solution": [["click", "Open"], ["press", "down"], ["press", "down"]]
   },
   {
     "of": "prefer-category",

@@ -68,7 +68,7 @@ jobs:
           cargo test --locked --lib actions::native::desktop:: -- --ignored --test-threads=1 --nocapture 2>&1 |
             Tee-Object -FilePath windows-tasks.log -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --bin howl-tray -- --ignored --test-threads=1 --nocapture 2>&1 |
+          cargo test --locked --bin howl-tray -- --ignored --skip task_eval --test-threads=1 --nocapture 2>&1 |
             Tee-Object -FilePath windows-tasks.log -Append
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
@@ -114,6 +114,39 @@ jobs:
         with:
           name: overlay-guide-screenshots
           path: target/overlay-screenshots/*.png
+          if-no-files-found: warn
+
+  # 50 tasks scored from the app's own state (benchmarks/windows-tasks). `script` checks
+  # the harness and `rules` is Howl without a model; neither says what a model can do.
+  # `local` downloads the pinned model and takes hours, so it runs only when asked for.
+  windows-task-suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["script", "rules", "local"]' || '["script", "rules"]') }}
+    runs-on: windows-latest
+    timeout-minutes: ${{ matrix.mode == 'local' && 350 || 20 }}
+    env:
+      HOWL_EVAL_MODE: ${{ matrix.mode }}
+      HOWL_EVAL_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
+        with:
+          cache-bin: "false"
+      - name: Run the tasks
+        run: cargo test --locked --bin howl-tray task_eval -- --ignored --nocapture
+      - name: Report
+        if: always()
+        shell: pwsh
+        run: cargo run --locked --bin howl-bench -- tasks "target/windows-tasks/$env:HOWL_EVAL_MODE.jsonl" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-task-suite-${{ matrix.mode }}
+          path: target/windows-tasks/*.jsonl
           if-no-files-found: warn
 
   # Reports whether this runner can loop audio into Howl's microphone.
