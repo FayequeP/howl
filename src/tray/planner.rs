@@ -12699,6 +12699,75 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_at_the_loading_status_starts_no_server_and_the_next_task_does() {
+        let root = std::env::temp_dir().join(format!(
+            "howlpc-planner-stop-at-loading-{}",
+            std::process::id()
+        ));
+        let install = LocalInstall::new(&root);
+        let spec = ModelSpec {
+            bytes: 4,
+            ..QWEN3_5_4B
+        };
+        std::fs::create_dir_all(install.runtime_dir()).unwrap();
+        for name in howlpc::llm::catalog::RUNTIME_FILES {
+            std::fs::write(install.runtime_dir().join(name), b"stub").unwrap();
+        }
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(install.model_path(&spec), b"gguf").unwrap();
+        let launches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wanted = || {
+            let launches = launches.clone();
+            let missing = root.join("no-such-server");
+            LocalModel::with_hooks(
+                LocalModelConfig::new(install.clone(), spec.clone()),
+                Box::new(move |_, _, _| {
+                    launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::process::Command::new(&missing)
+                }),
+                Box::new(|| {
+                    Some(howlpc::llm::Memory {
+                        total: 16 << 30,
+                        available: 8 << 30,
+                    })
+                }),
+            )
+        };
+        let launched = || launches.load(std::sync::atomic::Ordering::SeqCst);
+        let shared = SharedModel::default();
+        let mut rig = Rig::new();
+        let stop = rig.stop.clone();
+        let shown = RefCell::new(Vec::new());
+        let status = |text: &str| {
+            shown.borrow_mut().push(text.to_owned());
+            stop.set(true);
+        };
+
+        let Ok(mut local) = ready_local(&shared, wanted(), &|| stop.get(), &status) else {
+            panic!("a stop is not a problem with the model");
+        };
+        let ended = rig.run(&mut task("fill the form"), &mut *local, true, usize::MAX);
+        drop(local);
+        assert_eq!(*shown.borrow(), [LOADING_MODEL]);
+        assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+        assert_eq!(launched(), 0, "no server starts after the stop");
+
+        let log = root.join("llama-server.log");
+        assert!(!log.exists(), "the early stop set nothing up");
+        let late = ready_local(&shared, wanted(), &|| log.exists(), &|_| {});
+        assert!(late.is_ok(), "a stop is not a problem with the model");
+        drop(late);
+        assert!(log.exists(), "this stop came once the log was there");
+        assert_eq!(launched(), 0, "nor after a stop while its log is set up");
+
+        let next = ready_local(&shared, wanted(), &|| false, &|_| {});
+        assert!(next.is_err(), "the test's server cannot run");
+        assert_eq!(launched(), 1, "the next task starts one");
+        drop(next);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_window_closed_before_a_stop_during_the_load_ends_the_task_as_stopped() {
         let mut rig = Rig::new();
         let mut planned = task("fill the form");

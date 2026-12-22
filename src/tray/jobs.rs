@@ -35,7 +35,7 @@ use std::{
     cell::Cell,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -780,6 +780,9 @@ const ROW_GOAL_LIMIT: usize = 40;
 #[derive(Default)]
 struct Shared {
     last: u64,
+    /// How often every job was stopped. A job that has ended still follows it, for what
+    /// its last action left running.
+    stops: Arc<AtomicU64>,
     slot: Option<Slot>,
 }
 
@@ -809,6 +812,8 @@ impl Jobs {
         shared.last += 1;
         let number = shared.last;
         let stop = Arc::new(AtomicBool::new(false));
+        let stops = shared.stops.clone();
+        let before = stops.load(Ordering::SeqCst);
         let progress = Arc::new(Progress::default());
         shared.slot = Some(Slot {
             number,
@@ -828,6 +833,10 @@ impl Jobs {
         let started = thread::Builder::new()
             .name("howl-jr-job".into())
             .spawn(move || {
+                let stop = context.stop();
+                howlpc::actions::stops::run_started(move || {
+                    stop.load(Ordering::SeqCst) || stops.load(Ordering::SeqCst) != before
+                });
                 let end = body(&context);
                 let end = jobs.finish(number, end, &log);
                 done(number, end);
@@ -842,11 +851,14 @@ impl Jobs {
     }
 
     /// Stop every job, from wherever the stop arrives. A running job ends at its next
-    /// check and reports its end; a paused job ends at [`Jobs::release_stopped`].
+    /// check and reports its end; a paused job ends at [`Jobs::release_stopped`]. Jobs
+    /// that already ended are stopped too, for what their last action left running.
     pub fn stop_all(&self) {
-        if let Some(slot) = &self.lock().slot {
+        let shared = self.lock();
+        if let Some(slot) = &shared.slot {
             slot.stop.store(true, Ordering::SeqCst);
         }
+        shared.stops.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Stop job `number` alone, as [`Jobs::stop_all`] stops it; the foreground command

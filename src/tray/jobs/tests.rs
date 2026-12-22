@@ -1431,3 +1431,126 @@ fn a_job_paused_for_the_screen_stops_alone_and_logs_how_it_ended() {
         "{log:#?}"
     );
 }
+
+/// Start a job that hands out the Stop its actions follow, then runs until it is stopped,
+/// or ends at once.
+fn job_that_acted(
+    controls: &crate::safety_controls::TaskControls,
+    ends_at_once: bool,
+) -> (u64, howlpc::actions::stops::Stopped, mpsc::Receiver<()>) {
+    let (acted, action) = mpsc::channel();
+    let (report, ended) = mpsc::channel();
+    let number = controls
+        .jobs
+        .start(
+            "tidy the inbox",
+            move |context| {
+                acted.send(howlpc::actions::stops::current()).unwrap();
+                while !ends_at_once && !context.stopped() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                JobEnd {
+                    kind: EndKind::StoppedByYou,
+                    message: "Stopped. 0 steps done.".into(),
+                }
+            },
+            |_| {},
+            move |_, _| report.send(()).unwrap(),
+        )
+        .unwrap();
+    (number, action.recv_timeout(WAIT).unwrap(), ended)
+}
+
+#[test]
+fn every_stop_reaches_what_the_jobs_last_action_left_running() {
+    type Stop = fn(&crate::safety_controls::TaskControls, u64);
+    let stops: [(&str, Stop); 3] = [
+        ("this job's Stop", |controls, number| {
+            assert!(controls.jobs.stop(number));
+        }),
+        ("the user's Stop", |controls, _| controls.request_stop()),
+        ("a preview nobody answered", |controls, _| {
+            controls.request_stop_from_preview_timeout();
+        }),
+    ];
+    for (name, stop) in stops {
+        let controls =
+            crate::safety_controls::TaskControls::new(crate::activity_log::ActivityLog::new(None));
+        let (number, stopped, ended) = job_that_acted(&controls, false);
+        assert!(!stopped(), "{name}: not before it");
+        stop(&controls, number);
+        assert!(stopped(), "{name}");
+        ended.recv_timeout(WAIT).unwrap();
+        assert!(stopped(), "{name}: still so once the job ended");
+    }
+}
+
+#[test]
+fn a_stop_just_after_a_job_ended_reaches_what_its_last_action_left_running() {
+    let controls =
+        crate::safety_controls::TaskControls::new(crate::activity_log::ActivityLog::new(None));
+    let (_, stopped, ended) = job_that_acted(&controls, true);
+    ended.recv_timeout(WAIT).unwrap();
+    assert!(!stopped());
+    controls.request_stop();
+    assert!(stopped());
+
+    let (_, next, ended) = job_that_acted(&controls, true);
+    ended.recv_timeout(WAIT).unwrap();
+    assert!(!next(), "the next job starts afresh");
+}
+
+#[test]
+fn stopping_one_job_leaves_the_foreground_commands_actions_alone() {
+    let controls =
+        crate::safety_controls::TaskControls::new(crate::activity_log::ActivityLog::new(None));
+    controls.active.store(7, Ordering::SeqCst);
+    let stop = controls.stop_check(7);
+    howlpc::actions::stops::run_started(move || stop.stopped());
+    let command = howlpc::actions::stops::current();
+    let (number, job, ended) = job_that_acted(&controls, false);
+    assert!(controls.jobs.stop(number));
+    ended.recv_timeout(WAIT).unwrap();
+    assert!(job());
+    assert!(!command(), "the command carries on");
+    controls.request_stop();
+    assert!(command());
+}
+
+#[test]
+fn a_stop_during_a_newer_job_reaches_what_earlier_jobs_left_running() {
+    type Stop = fn(&crate::safety_controls::TaskControls);
+    let stops: [(&str, Stop); 2] = [
+        ("the user's Stop", |controls| controls.request_stop()),
+        ("a preview nobody answered", |controls| {
+            controls.request_stop_from_preview_timeout();
+        }),
+    ];
+    for (name, stop) in stops {
+        let controls =
+            crate::safety_controls::TaskControls::new(crate::activity_log::ActivityLog::new(None));
+        let earlier = [(); 2].map(|()| {
+            let (_, stopped, ended) = job_that_acted(&controls, true);
+            ended.recv_timeout(WAIT).unwrap();
+            stopped
+        });
+        let (number, newer, ended) = job_that_acted(&controls, false);
+        assert!(controls.jobs.stop(number));
+        ended.recv_timeout(WAIT).unwrap();
+        assert!(newer());
+        assert!(
+            !earlier.iter().any(|stopped| stopped()),
+            "{name}: stopping one job leaves the earlier ones alone"
+        );
+
+        let (_, newest, ended) = job_that_acted(&controls, false);
+        stop(&controls);
+        ended.recv_timeout(WAIT).unwrap();
+        assert!(newest(), "{name}");
+        assert!(earlier.iter().all(|stopped| stopped()), "{name}");
+
+        let (_, next, ended) = job_that_acted(&controls, true);
+        ended.recv_timeout(WAIT).unwrap();
+        assert!(!next(), "{name}: the next job starts afresh");
+    }
+}

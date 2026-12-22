@@ -254,7 +254,7 @@ pub(super) fn handle(
             });
         }
     };
-    let command = parse_command(text, |name| session::is_saved(&store, name))?;
+    let command = session::read_command(text, &store)?;
     Some(Ran::from(finished(match command {
         SkillCommand::Save(name) => session::save(&mut store, journal, &name),
         SkillCommand::List => session::list(&store),

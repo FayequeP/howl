@@ -1,4 +1,4 @@
-use super::{ForegroundLease, key, user_input_held};
+use super::{ForegroundLease, front_guard::claim_front, key, user_input_held};
 use crate::actions::desktop::{
     AppSpec, Chord, DesktopAction, DesktopError, DesktopExecutor, DesktopReport, KeyStroke,
     LaunchGate, MAX_WAIT, OpenReport, PressReport, ShellWindow, SwitchReport, WaitCondition,
@@ -570,6 +570,7 @@ fn open(
     if !gate_passes(gate) {
         return Err(DesktopError::CalledOff);
     }
+    claim_front();
     let mut child = match Command::new(&program)
         .current_dir(program.parent().unwrap_or(Path::new(r"C:\")))
         .stdin(Stdio::null())
@@ -667,6 +668,7 @@ fn shell_open(
         if !gate_passes(gate) {
             return Err(DesktopError::CalledOff);
         }
+        claim_front();
         if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
             if let Some(gate) = gate {
                 gate.failed();
@@ -723,6 +725,7 @@ fn switch_to(
     if !gate_passes(gate) {
         return Err(DesktopError::CalledOff);
     }
+    claim_front();
     let hwnd = handle(window.window);
     let restored = unsafe { IsIconic(hwnd) }.as_bool();
     if restored {

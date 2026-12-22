@@ -43,6 +43,7 @@ use crate::{
 };
 use std::{
     fmt::Write as _,
+    iter::successors,
     time::{Duration, Instant},
 };
 
@@ -1250,4 +1251,488 @@ impl Operator for ReplayOperator<'_> {
 /// Whether a saved task has this name, ignoring case, spacing and punctuation.
 pub fn is_saved(store: &dyn TaskStore, name: &str) -> bool {
     !parameter_key(name).is_empty() && store.task(name).is_some()
+}
+
+/// Read `text` as a saved-task command for the tasks in `store`: as [`parse_command`]
+/// reads it, or else as a polite request to run one, such as "please run the weekly note
+/// again".
+pub fn read_command(text: &str, store: &dyn TaskStore) -> Option<SkillCommand> {
+    parse_command(text, |name| is_saved(store, name))
+        .or_else(|| polite_replay(text, store).map(SkillCommand::Replay))
+}
+
+const COURTESY_BEFORE: [&str; 7] = [
+    "please",
+    "hey",
+    "howl",
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+];
+const AFTER_NAME: [&str; 5] = ["please", "for me", "thanks", "thank you", "again"];
+const BEFORE_NAME: [&str; 3] = ["the", "my", "saved task"];
+
+/// The one saved task a polite request to run names. The name as said decides when the
+/// store knows it; otherwise the words around it that may not belong to it are dropped in
+/// every combination, and only one saved task may fit. Anything else in the request, such
+/// as a new value or a second step, fits none.
+fn polite_replay(text: &str, store: &dyn TaskStore) -> Option<String> {
+    let text = text.trim().trim_end_matches(['.', '?', '!']);
+    let request = successors(Some(text), |text| without_start(text, &COURTESY_BEFORE)).last()?;
+    let run = without_start(request, &["run", "replay"]);
+    let said = run.or_else(|| without_start(request, &["do"]))?;
+    let known = |name| {
+        let task = store.task(without_quotes(name))?;
+        Some((name, &task.name))
+    };
+    let (name, stored) = known(said).or_else(|| {
+        let mut fits = successors(Some(said), |name| without_end(name, &AFTER_NAME))
+            .flat_map(|name| successors(Some(name), |name| without_start(name, &BEFORE_NAME)))
+            .filter_map(known);
+        fits.next().filter(|_| fits.next().is_none())
+    })?;
+    if run.is_none() && starts_with_a_no(said) && !is_quoted(name) {
+        return None;
+    }
+    same_as_written(without_quotes(name), stored).then(|| stored.clone())
+}
+
+/// Whether what follows "do" begins with "not" or "never", whatever punctuation is around
+/// it: "do not: run X" is a no, not a request to do "not: run X".
+fn starts_with_a_no(said: &str) -> bool {
+    said.split(|c: char| !c.is_alphanumeric())
+        .find(|word| !word.is_empty())
+        .is_some_and(|word| word.eq_ignore_ascii_case("not") || word.eq_ignore_ascii_case("never"))
+}
+
+/// Whether one pair of quotation marks is around all of `name`, unlike the two pairs in
+/// `"not" run "X"`. An apostrophe between double marks is part of the name.
+fn is_quoted(name: &str) -> bool {
+    let inside = without_quotes(name);
+    let marks = if name.starts_with(['\'', '\u{2018}']) {
+        ['\'', '\u{2018}', '\u{2019}']
+    } else {
+        ['"', '\u{201c}', '\u{201d}']
+    };
+    inside != name && !inside.contains(marks)
+}
+
+/// Whether two names differ only in case, spacing and the end of a sentence. The store
+/// also ignores symbols, which would take "C#" for "C++" and "-100" for "+100".
+fn same_as_written(a: &str, b: &str) -> bool {
+    let written = |name: &str| {
+        let name = name.trim_end_matches(['.', '?', '!']).to_lowercase();
+        name.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    written(a) == written(b)
+}
+
+/// `text` without the quotation marks around all of it.
+fn without_quotes(text: &str) -> &str {
+    [
+        ('"', '"'),
+        ('\'', '\''),
+        ('\u{201c}', '\u{201d}'),
+        ('\u{2018}', '\u{2019}'),
+    ]
+    .into_iter()
+    .find_map(|(open, close)| text.strip_prefix(open)?.strip_suffix(close))
+    .unwrap_or(text)
+}
+
+fn between_words(c: char) -> bool {
+    c.is_whitespace() || c == ','
+}
+
+/// `text` after whichever of `phrases` starts it as whole words, in any case.
+fn without_start<'a>(text: &'a str, phrases: &[&str]) -> Option<&'a str> {
+    phrases.iter().find_map(|phrase| {
+        let (start, rest) = text.split_at_checked(phrase.len())?;
+        (start.eq_ignore_ascii_case(phrase) && rest.starts_with(between_words))
+            .then(|| rest.trim_start_matches(between_words))
+    })
+}
+
+/// `text` before whichever of `phrases` ends it as whole words, in any case.
+fn without_end<'a>(text: &'a str, phrases: &[&str]) -> Option<&'a str> {
+    phrases.iter().find_map(|phrase| {
+        let (rest, end) = text.split_at_checked(text.len().checked_sub(phrase.len())?)?;
+        (end.eq_ignore_ascii_case(phrase) && rest.ends_with(between_words))
+            .then(|| rest.trim_end_matches(between_words))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        skills::{
+            FileSkills,
+            replay::ReplayHost,
+            task::{TaskOperation, WindowMatch},
+        },
+        uia::contract::{Element, ElementRef, Role},
+    };
+
+    /// One window with a button for each saved task, noting the buttons pressed.
+    struct Buttons {
+        count: usize,
+        pressed: Vec<usize>,
+    }
+
+    impl ReplayHost for Buttons {
+        fn windows(&mut self) -> Vec<WindowView> {
+            vec![WindowView {
+                title: "Panel".into(),
+                class: "Panel".into(),
+                process: "panel.exe".into(),
+            }]
+        }
+
+        fn snapshot(&mut self) -> Snapshot {
+            Snapshot {
+                version: 1,
+                quality: TreeQuality::Usable,
+                elements: (0..self.count)
+                    .map(|index| Element {
+                        reference: ElementRef {
+                            snapshot: 1,
+                            id: index as _,
+                        },
+                        role: Role::Button,
+                        name: format!("Button {index}"),
+                    })
+                    .collect(),
+            }
+        }
+
+        fn act(&mut self, action: &Action) -> Result<Verification, String> {
+            self.pressed.push(action.target.id as usize);
+            Ok(Verification::Verified)
+        }
+
+        fn desktop(&mut self, _: &DesktopOperation) -> Result<Verification, String> {
+            panic!("the window is already in front")
+        }
+
+        fn replaces_existing(&mut self, _: &ExplorerCommand) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn confirm(&mut self, _: &Confirmation) -> bool {
+            panic!("pressing these buttons is routine")
+        }
+    }
+
+    /// Save a task for each of `names`, each pressing its own button, reopen the file,
+    /// and give `text` as the tray does. Returns the tasks whose buttons were pressed.
+    fn runs<'n>(text: &str, names: &[&'n str]) -> Vec<&'n str> {
+        static STORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "howl-read-command-{}-{}.txt",
+            std::process::id(),
+            STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut store = FileSkills::open(&path).unwrap();
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(name_problem(name), None, "{name}");
+            store
+                .save_task(Task {
+                    name: (*name).into(),
+                    home: Some(Place {
+                        app: None,
+                        window: WindowMatch::process("panel"),
+                    }),
+                    steps: vec![TaskStep::Control {
+                        anchor: Anchor {
+                            role: Role::Button,
+                            name: format!("Button {index}"),
+                        },
+                        operation: TaskOperation::Invoke,
+                        impact: Impact::Routine,
+                    }],
+                })
+                .unwrap();
+        }
+        let store = FileSkills::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(store.list().len(), names.len());
+        let Some(SkillCommand::Replay(name)) = read_command(text, &store) else {
+            return Vec::new();
+        };
+        let mut buttons = Buttons {
+            count: names.len(),
+            pressed: Vec::new(),
+        };
+        let outcome = replay_task(
+            store.task(&name).unwrap(),
+            &[],
+            &mut buttons,
+            Duration::ZERO,
+        );
+        assert_eq!(outcome, ReplayOutcome::Completed);
+        buttons
+            .pressed
+            .into_iter()
+            .map(|index| names[index])
+            .collect()
+    }
+
+    #[test]
+    fn a_saved_task_runs_however_politely_it_is_asked_for() {
+        for text in [
+            "run weekly note",
+            "please run weekly note",
+            "Run weekly note, please.",
+            "Hey Howl, run Weekly  Note",
+            "Could you please run weekly note for me?",
+            "Run weekly note. Thank you!",
+            "run the weekly note",
+            "Run my \"weekly note\" please",
+            "run the saved task weekly note",
+            "run weekly note again",
+            "run weekly note again please",
+            "please do the weekly note",
+            "please replay the weekly note again, thanks",
+        ] {
+            assert_eq!(runs(text, &["weekly note"]), ["weekly note"], "{text}");
+        }
+        assert_eq!(
+            runs("please run été à Zürich", &["été à Zürich"]),
+            ["été à Zürich"]
+        );
+    }
+
+    #[test]
+    fn a_request_that_says_anything_more_or_less_is_not_a_replay() {
+        for text in [
+            "please run weekly note for Tuesday",
+            "run the weekly note with Bob as the name",
+            "please run weekly note tomorrow",
+            "run weekly note again but skip the last step",
+            "please run weekly note and then send it",
+            "run the weekly note, then close Notepad",
+            "please don't run weekly note",
+            "please do not run weekly note",
+            "could you not run weekly note",
+            "please run monthly note",
+            "run weekly note no thanks",
+            "how do I run weekly note please",
+            "please type run weekly note",
+            "please runweekly note",
+            "please run weekly noteagain",
+            "please run",
+            "run the",
+            "run again",
+            "please run 日本語 please",
+            "é",
+        ] {
+            assert!(runs(text, &["weekly note"]).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_run_is_read_through_courtesy() {
+        for text in [
+            "weekly note please",
+            "the weekly note",
+            "weekly note again",
+            "please forget weekly note",
+            "please delete saved task weekly note",
+            "please remember this as weekly note",
+        ] {
+            assert!(runs(text, &["weekly note"]).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_whole_name_as_said_wins_over_a_shorter_one() {
+        let cards = ["birthday card", "birthday card thank you"];
+        for text in [
+            "run birthday card thank you",
+            "please run birthday card thank you",
+            "could you run birthday card thank you?",
+            "please run \"birthday card thank you\", thanks",
+        ] {
+            assert_eq!(runs(text, &cards), [cards[1]], "{text}");
+        }
+        assert_eq!(runs("please run birthday card", &cards), [cards[0]]);
+        assert_eq!(runs("please run birthday card please", &cards), [cards[0]]);
+        let notes = ["weekly note", "my weekly note", "weekly note again"];
+        assert_eq!(runs("please run my weekly note", &notes), [notes[1]]);
+        assert_eq!(runs("please run weekly note again", &notes), [notes[2]]);
+    }
+
+    #[test]
+    fn a_request_that_fits_two_saved_tasks_runs_neither() {
+        for (text, names) in [
+            (
+                "please run the saved task weekly note",
+                ["weekly note", "saved task weekly note"],
+            ),
+            (
+                "run my saved task weekly note",
+                ["weekly note", "saved task weekly note"],
+            ),
+            (
+                "run the birthday card thank you",
+                ["birthday card", "birthday card thank you"],
+            ),
+            (
+                "run the weekly note again",
+                ["weekly note", "weekly note again"],
+            ),
+            (
+                "please run weekly note please, thanks",
+                ["weekly note", "weekly note please"],
+            ),
+            (
+                "please run weekly note please",
+                ["weekly note", "weekly note + please"],
+            ),
+        ] {
+            assert!(runs(text, &names).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_polite_request_keeps_the_symbols_that_tell_names_apart() {
+        for (text, name) in [
+            ("please run adjustment -100", "adjustment +100"),
+            ("please run adjustment 100", "adjustment +100"),
+            ("please run adjustment +100", "adjustment 100"),
+            ("please run C# build", "C++ build"),
+            ("run the C# build", "C++ build"),
+            ("please run C build", "C++ build"),
+            ("run balances < 100 please", "balances > 100"),
+            ("please run release 25", "release 2.5"),
+            ("please run release 2 5", "release 2.5"),
+            ("please run pipe 5\"", "pipe 5"),
+        ] {
+            assert!(runs(text, &[name]).is_empty(), "{text}");
+        }
+        for (text, name) in [
+            ("please run C++ build!", "C++ build"),
+            ("could you run the c++ build?", "C++ build"),
+            ("please run adjustment -100.", "adjustment -100"),
+            ("run balances < 100 please", "balances < 100"),
+        ] {
+            assert_eq!(runs(text, &[name]), [name], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_negated_request_never_runs_a_task_named_like_it() {
+        let name = "not run weekly note";
+        for text in [
+            "please do not run weekly note",
+            "could you do not run weekly note",
+            "Please DO NOT run weekly note, thanks",
+        ] {
+            assert!(runs(text, &[name]).is_empty(), "{text}");
+        }
+        for (text, name) in [
+            ("please do not: run weekly note", "not: run weekly note"),
+            (
+                "please do not\u{2014}run weekly note",
+                "not\u{2014}run weekly note",
+            ),
+            ("please do *not* run weekly note", "*not* run weekly note"),
+            (
+                "please do \u{2014} not run weekly note",
+                "\u{2014} not run weekly note",
+            ),
+            ("please do NEVER; run weekly note", "never; run weekly note"),
+            (
+                "please do \"not\" run \"weekly note\"",
+                "not\" run \"weekly note",
+            ),
+        ] {
+            assert!(runs(text, &[name]).is_empty(), "{text}");
+        }
+        for (text, name) in [
+            ("please run not: run weekly note", "not: run weekly note"),
+            ("please do \"not: run weekly note\"", "not: run weekly note"),
+            (
+                "please do \"*not* run weekly note\", thanks",
+                "*not* run weekly note",
+            ),
+            ("please do notes: weekly", "notes: weekly"),
+            ("please do nothing new", "nothing new"),
+            ("do not: run weekly note", "not: run weekly note"),
+        ] {
+            assert_eq!(runs(text, &[name]), [name], "{text}");
+        }
+        assert!(runs("please do never mind", &["never mind"]).is_empty());
+        assert_eq!(runs("please run not run weekly note", &[name]), [name]);
+        assert_eq!(runs("please do \"not run weekly note\"", &[name]), [name]);
+    }
+
+    /// The name kept in the file after `text` saves one key press.
+    fn saved_name(text: &str) -> String {
+        let path = std::env::temp_dir().join(format!("howl-saved-name-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = FileSkills::open(&path).unwrap();
+        let mut journal = Journal::default();
+        journal.note_step(
+            Some(WindowView {
+                title: "Panel".into(),
+                class: "Panel".into(),
+                process: "panel.exe".into(),
+            }),
+            Executed::Press("ctrl+f".into()),
+            &StepOutcome::Completed(Verification::Verified),
+            Impact::Routine,
+            Instant::now(),
+        );
+        let Some(SkillCommand::Save(name)) = read_command(text, &store) else {
+            panic!("{text} saves a task");
+        };
+        let reply = save(&mut store, &mut journal, &name);
+        assert!(reply.done, "{}", reply.message);
+        let store = FileSkills::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        store.list()[0].name.clone()
+    }
+
+    #[test]
+    fn quoting_only_part_of_a_refusal_never_runs_a_task() {
+        let nested = saved_name("remember this as ' \" \"not\" run weekly note \" '");
+        assert_eq!(nested, "\"not\" run weekly note");
+        for (text, name) in [
+            ("please do \"not\" run weekly note", nested.as_str()),
+            ("please do \"not\" run weekly note, thanks", &nested),
+            ("please do 'not' run weekly note", "'not' run weekly note"),
+            (
+                "please do \u{201c}never\u{201d} run weekly note",
+                "\u{201c}never\u{201d} run weekly note",
+            ),
+            ("please do \"not\" again", "\"not\" again"),
+            (
+                "please do \"not\u{201d} run \u{201c}weekly note\"",
+                "not\u{201d} run \u{201c}weekly note",
+            ),
+        ] {
+            assert!(runs(text, &[name]).is_empty(), "{text}");
+        }
+        for (text, name) in [
+            ("please run \"not\" run weekly note", nested.as_str()),
+            ("please do '\"not\" run weekly note'", &nested),
+            (
+                "please do \"not run weekly note\" again, please",
+                "not run weekly note",
+            ),
+            (
+                "please do \"not John's weekly note\"",
+                "not John's weekly note",
+            ),
+            (
+                "please do \u{201c}not John\u{2019}s weekly note\u{201d}",
+                "not John\u{2019}s weekly note",
+            ),
+        ] {
+            assert_eq!(runs(text, &[name]), [name], "{text}");
+        }
+    }
 }
