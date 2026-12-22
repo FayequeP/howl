@@ -748,6 +748,9 @@ fn an_open_combo_lists_only_its_own_current_items() {
     assert_eq!(changed, ["Medium", "Large", "Huge"]);
 }
 
+#[cfg(test)]
+mod menu_tests;
+
 const AUTOMATION_EVENTS: [UIA_EVENT_ID; 4] = [
     UIA_Invoke_InvokedEventId,
     UIA_SelectionItem_ElementSelectedEventId,
@@ -1214,8 +1217,8 @@ impl Session {
     /// names (accelerator text after a tab dropped): visible items of a menu inside the
     /// window (a Win32 menu bar's drop-down) or of a top-level popup menu. With an opener,
     /// its own menu or list items count too, including hidden ones when \`hidden\` is set.
-    /// A combo box's or list's own items are the whole answer once it has some, so the
-    /// rest of the window, which takes far longer to search, is then left out.
+    /// A combo box or list answers only for its own items, even when it has none: any other
+    /// menu open in the window or its process is not its.
     pub(crate) fn menu_items(
         &self,
         opener: Option<&IUIAutomationElement>,
@@ -1225,10 +1228,9 @@ impl Session {
             self.automation
                 .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
         };
-        let (Ok(menu_item), Ok(list_item), Ok(list), Ok(menu), Ok(cache)) = (
+        let (Ok(menu_item), Ok(list_item), Ok(menu), Ok(cache)) = (
             control(UIA_MenuItemControlTypeId),
             control(UIA_ListItemControlTypeId),
-            control(UIA_ListControlTypeId),
             control(UIA_MenuControlTypeId),
             unsafe { self.automation.CreateCacheRequest() },
         ) else {
@@ -1236,12 +1238,13 @@ impl Session {
         };
         if unsafe { cache.AddProperty(UIA_NamePropertyId) }.is_err()
             || unsafe { cache.AddProperty(UIA_IsOffscreenPropertyId) }.is_err()
+            || unsafe { cache.AddProperty(UIA_ControlTypePropertyId) }.is_err()
         {
             return Vec::new();
         }
         let mut found: Vec<IUIAutomationElement> = Vec::new();
-        let mut add = |list: Result<IUIAutomationElementArray>, hidden: bool| {
-            for item in elements(list) {
+        let mut add = |items: Vec<IUIAutomationElement>, hidden: bool| {
+            for item in items {
                 let shown = !unsafe { item.CachedIsOffscreen() }
                     .map(|offscreen| offscreen.as_bool())
                     .unwrap_or(true);
@@ -1254,42 +1257,33 @@ impl Session {
                     found.push(item);
                 }
             }
-            !found.is_empty()
         };
         let kind = opener.and_then(|opener| unsafe { opener.CurrentControlType() }.ok());
-        let mut complete = false;
-        // The descendants of an open Win32 combo box lead back to its window and that
-        // window's other menus, so its items are read from its own list.
+        let own_items = kind
+            .is_some_and(|kind| [UIA_ComboBoxControlTypeId, UIA_ListControlTypeId].contains(&kind));
         if let Some(combo) = opener.filter(|_| kind == Some(UIA_ComboBoxControlTypeId)) {
-            complete = add(
-                unsafe { combo.FindAllBuildCache(TreeScope_Children, &list_item, &cache) },
-                hidden,
-            );
-            for list in elements(unsafe { combo.FindAll(TreeScope_Children, &list) }) {
-                complete = add(
-                    unsafe { list.FindAllBuildCache(TreeScope_Children, &list_item, &cache) },
-                    hidden,
-                );
-            }
-        }
-        if !complete
-            && let Some(opener) = opener
+            add(self.combo_items(combo, &cache).unwrap_or_default(), hidden);
+        } else if let Some(opener) = opener
             && let Ok(items) = unsafe { self.automation.CreateOrCondition(&menu_item, &list_item) }
         {
-            complete = add(
-                unsafe { opener.FindAllBuildCache(TreeScope_Descendants, &items, &cache) },
+            add(
+                elements(unsafe {
+                    opener.FindAllBuildCache(TreeScope_Descendants, &items, &cache)
+                }),
                 hidden,
-            ) && kind == Some(UIA_ListControlTypeId);
+            );
         }
-        if !complete {
+        if !own_items {
             for popup in elements(unsafe { self.root.FindAll(TreeScope_Descendants, &menu) }) {
                 add(
-                    unsafe { popup.FindAllBuildCache(TreeScope_Children, &menu_item, &cache) },
+                    elements(unsafe {
+                        popup.FindAllBuildCache(TreeScope_Children, &menu_item, &cache)
+                    }),
                     false,
                 );
             }
         }
-        if !complete
+        if !own_items
             && let Some(pid) = self.process_id()
             && let Ok(process) = unsafe {
                 self.automation
@@ -1300,7 +1294,9 @@ impl Session {
         {
             for popup in elements(unsafe { desktop.FindAll(TreeScope_Children, &popups) }) {
                 add(
-                    unsafe { popup.FindAllBuildCache(TreeScope_Children, &menu_item, &cache) },
+                    elements(unsafe {
+                        popup.FindAllBuildCache(TreeScope_Children, &menu_item, &cache)
+                    }),
                     false,
                 );
             }
@@ -1318,6 +1314,62 @@ impl Session {
                 Some((item, name))
             })
             .collect()
+    }
+
+    /// The items of a combo box in tree order, from its list and any groups. Its other
+    /// children are left alone: an open Win32 combo box's lead back to its window and
+    /// that window's menus. None when a part cannot be read, since an item missing from
+    /// the answer could make another of the same name look like the only one.
+    fn combo_items(
+        &self,
+        combo: &IUIAutomationElement,
+        cache: &IUIAutomationCacheRequest,
+    ) -> Option<Vec<IUIAutomationElement>> {
+        let kind = |id: UIA_CONTROLTYPE_ID| {
+            unsafe {
+                self.automation
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
+            }
+            .ok()
+        };
+        let parts = unsafe {
+            let holders = self
+                .automation
+                .CreateOrCondition(
+                    &kind(UIA_ListControlTypeId)?,
+                    &kind(UIA_GroupControlTypeId)?,
+                )
+                .ok()?;
+            self.automation
+                .CreateOrCondition(&kind(UIA_ListItemControlTypeId)?, &holders)
+                .ok()?
+        };
+        let children = |holder: &IUIAutomationElement| {
+            let mut found =
+                match unsafe { holder.FindAllBuildCache(TreeScope_Children, &parts, cache) } {
+                    // No match is a null array, which reads as an error that succeeded.
+                    Err(error) if error.code().is_err() => return None,
+                    found => elements(found),
+                };
+            found.reverse();
+            Some(found)
+        };
+        let mut items = Vec::new();
+        let mut holders = 0;
+        let mut pending = children(combo)?;
+        while let Some(part) = pending.pop() {
+            if unsafe { part.CachedControlType() }.ok()? == UIA_ListItemControlTypeId {
+                items.push(part);
+                continue;
+            }
+            holders += 1;
+            if holders > MAX_MENU_ITEMS {
+                return None;
+            }
+            pending.extend(children(&part)?);
+        }
+        items.truncate(MAX_MENU_ITEMS as usize);
+        Some(items)
     }
 
     /// Make an open menu's items the current snapshot, so actions can name them.
