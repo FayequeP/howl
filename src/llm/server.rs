@@ -387,8 +387,8 @@ impl LocalModel {
     }
 
     /// [`LocalModel::start`], asking `may_start` before a new server's checks
-    /// and again after them, as reading a pair's files can take seconds. A no
-    /// starts nothing and gives `false`.
+    /// and again right before it starts, as reading a pair's files or opening
+    /// the log can take a while. A no starts nothing and gives `false`.
     fn start_if(&mut self, may_start: &mut dyn FnMut() -> bool) -> Result<bool, LocalModelError> {
         if let Some(server) = &mut self.server {
             match server.exited() {
@@ -406,9 +406,6 @@ impl LocalModel {
         let installed = self.config.install.check(&self.config.model)?;
         check_memory(&self.config.model, (self.memory)())?;
         self.config.install.verify_pair(&self.config.model)?;
-        if !may_start() {
-            return Ok(false);
-        }
 
         let port = free_port().map_err(|err| LocalModelError::StartFailed(err.to_string()))?;
         let api_key = new_api_key()?;
@@ -419,6 +416,9 @@ impl LocalModel {
         let log_err = log_file
             .try_clone()
             .map_err(|err| LocalModelError::Disk(err.to_string()))?;
+        if !may_start() {
+            return Ok(false);
+        }
         let mut command = (self.launch)(&installed, &self.config, Endpoint { port });
         command
             .env(API_KEY_ENV, &api_key)

@@ -12752,6 +12752,14 @@ mod tests {
         assert_eq!(ended.result.outcome, StepOutcome::Stopped);
         assert_eq!(launched(), 0, "no server starts after the stop");
 
+        let log = root.join("llama-server.log");
+        assert!(!log.exists(), "the early stop set nothing up");
+        let late = ready_local(&shared, wanted(), &|| log.exists(), &|_| {});
+        assert!(late.is_ok(), "a stop is not a problem with the model");
+        drop(late);
+        assert!(log.exists(), "this stop came once the log was there");
+        assert_eq!(launched(), 0, "nor after a stop while its log is set up");
+
         let next = ready_local(&shared, wanted(), &|| false, &|_| {});
         assert!(next.is_err(), "the test's server cannot run");
         assert_eq!(launched(), 1, "the next task starts one");

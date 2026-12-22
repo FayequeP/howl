@@ -853,6 +853,38 @@ fn a_stop_while_the_files_are_checked_starts_no_server() {
 }
 
 #[test]
+fn a_stop_while_the_log_is_set_up_starts_no_server() {
+    let idle = Duration::from_millis(500);
+    let rig = Rig::new("stop-log").installed();
+    let shared = SharedModel::default();
+    let lock = || {
+        shared
+            .lock(stops_after(&rig, idle), &|| false, &|| {})
+            .unwrap()
+    };
+    assert_eq!(reply(&mut lock()).unwrap(), REPLY.join("\n"));
+    let port = rig.ports()[0];
+    assert!(wait_until(|| !listening(port)), "the idle server is gone");
+    let slots = rig.lines("slots.txt");
+
+    let log = rig.record("llama-server.log");
+    fs::remove_file(&log).unwrap();
+    assert_eq!(lock().warm(&mut || !log.exists()), Ok(false));
+    assert!(log.exists(), "the stop came once the log was there");
+    assert_eq!(rig.ports().len(), 1, "no server starts");
+    fs::remove_file(&log).unwrap();
+    let stopped: Vec<_> = lock().reply_if(&prompt(), &mut || !log.exists()).collect();
+    assert_eq!(stopped, [Err(ModelError::not_sent())]);
+    assert!(log.exists(), "the stop came once the log was there");
+    assert_eq!(rig.ports().len(), 1, "no server starts");
+    assert_eq!(rig.lines("slots.txt"), slots, "no warm-up");
+    assert_eq!(rig.requests().len(), 1, "no task");
+
+    assert_eq!(reply(&mut lock()).unwrap(), REPLY.join("\n"));
+    assert_eq!(rig.ports().len(), 2, "the next task starts one again");
+}
+
+#[test]
 fn a_shared_model_in_use_keeps_its_server() {
     let idle = Duration::from_millis(1500);
     let rig = Rig::new("shared-busy").installed();
