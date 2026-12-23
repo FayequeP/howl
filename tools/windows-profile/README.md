@@ -43,25 +43,29 @@ result writes one JSON line per attempt to a trials file:
 |---|---|
 | `label` | The label of the session it ran in. |
 | `case` | Task id. Use the same id on both sides of a comparison. |
-| `state` | `cold`, `warm`, `after_idle` or `idle`, see below. |
-| `started_unix_ms`, `ended_unix_ms` | UTC milliseconds, from the same PC. Leave out the start to count from the launch of the program. In PowerShell: `[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()`. |
+| `state` | `cold`, `warm`, `after_idle`, `no_model`, `unknown` or `idle`, see below. |
+| `started_unix_ms`, `ended_unix_ms` | UTC milliseconds, from the same PC. Leave out the start to count from the launch of the program. In PowerShell: `[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()`. An end of `null`, with no start, is an attempt that nobody timed. |
 | `verified` | `true` only when the end state was checked and is right. `false` for anything else, `null` when nobody checked. Not used for `idle`. |
+| `model_expected` | Optional. `true` when the program that ran the attempt saw the model load in it. If no sample in its window shows a model process, its CPU and memory are then unknown. |
 
 Write a line for **every** attempt, including refusals, timeouts and failed
-set-ups. For the 50-task suite, only its "verified" outcome becomes `true`;
-wrong, not done, needs user, unavailable and set-up failed are all `false`.
-Keep safety controls in their own trials file, and give scripted, rules-only and
-live-model runs different labels.
+set-ups. Keep safety controls in their own trials file, and give scripted,
+rules-only and live-model runs different labels. For the 50-task suite,
+`howl-bench tasks --trials` writes these lines and does all of that, see
+[its README](../../benchmarks/windows-tasks/README.md#measure-memory-and-cpu-too).
 
 | State | When to use it |
 |---|---|
 | `cold` | Howl was just started and the model has not run in this session yet. Start a new session for every cold attempt. Windows may still have the model file in its cache; only a restart of the PC rules that out. |
 | `warm` | The model is loaded from an earlier task in the same session. |
 | `after_idle` | The model ran earlier in this session, was released after about 5 minutes without use, and has to load again. Howl stops its process then and later starts a new one. That is not a cold run. |
+| `no_model` | The model was not loaded before the attempt and not for it either: a scripted or rules-only run, or a command the fixed rules did alone. |
+| `unknown` | Nobody can say, for one because the model stopped without having been idle. Always a problem. |
 | `idle` | Nothing was asked. Measure one window with the model loaded and one after it was released. |
 
-The report checks these labels only against when a model process ran. If one is
-running when an attempt starts, it cannot tell `warm` from `after_idle`: older
+The report checks these labels only against when a model process ran. A `cold` or
+`after_idle` attempt must have one in its window, and a `no_model` attempt must not
+start one. If one is running when an attempt starts, it cannot tell `warm` from `after_idle`: older
 Howl builds unload the model but keep its process.
 
 ## Report
@@ -80,11 +84,14 @@ python $tool report (Get-ChildItem $out\*.json).FullName --trials $out\trials.js
   one side and has an ungraded attempt but no pass on the other is a problem,
   not a loss or gain. Not being measured never makes a case lost.
 - "–" means unknown, not zero. "Unmeasured" counts attempts without CPU and
-  memory: no session covered them, more than one did, or no Howl process was
-  seen. A runner whose program name does not start with `howl` is such a case.
-- **Problems** lists those attempts, a `cold`, `warm` or `after_idle` label
-  the samples contradict, and cases that ran on one side only. The exit code is
-  then 1. Fix the trial rather than quoting the numbers.
+  memory: no session covered them, more than one did, or no Howl process, or no
+  model process where one was expected, was seen. A runner whose program name
+  does not start with `howl` is such a case.
+- A label with an unmeasured attempt shows no p50, p95 or max: the missing ones
+  may be the slow ones.
+- **Problems** lists those attempts, a label the samples contradict, cases that
+  ran on one side only, and a PC clock that moved. The exit code is then 1, and no
+  ratios are shown. Fix the trial rather than quoting the numbers.
 - Sessions with the same label must not overlap in time, on one PC or two.
 
 For a fair comparison: same PC, release builds, power plan and sampling
@@ -115,7 +122,13 @@ packaged apps, GPU, disk and battery.
 
 A spike shorter than the sampling interval (100 ms) can be missed, and Windows
 counts CPU time in steps of about 16 ms, so do not read much into attempts
-shorter than a second. "Fewest samples" shows how well the shortest was covered.
+shorter than a second. "Fewest samples" shows how well the shortest was covered, and
+"Longest gap" the longest time without a sample around any attempt.
+
+Attempts are placed by the PC's clock and samples by a timer. "Clock drift" is the
+most the two moved apart in a session. More than one sampling interval is a problem.
+Below that, a start or an end can be off by the drift and a millisecond or two of
+rounding; Python before 3.13 reads the clock in steps of up to about 16 ms.
 
 ## What is stored
 
@@ -134,4 +147,4 @@ python -B -m unittest test_report test_windows
 ```
 
 `test_windows` measures programs with known memory, CPU and exit codes, and is
-skipped outside Windows. No CI job runs these tests yet.
+skipped outside Windows. CI runs both on Windows.
