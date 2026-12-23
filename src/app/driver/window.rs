@@ -72,16 +72,36 @@ fn is_dialog_of(hwnd: HWND, window: HWND, owner_pid: u32) -> bool {
     }
 }
 
-/// Wait up to `wait` for a dialog of `window` that was not in `before`, and return it
-/// with its title.
+/// True when the nearest visible owner of `dialog` is neither `window` nor a window that
+/// owns it, and `window` is not further up either. No visible owner says nothing: a dialog
+/// may have none, or only a window its app keeps hidden.
+fn is_of_another_document(dialog: HWND, window: HWND) -> bool {
+    let owners = owners_of(dialog);
+    !owners.contains(&window)
+        && owners
+            .into_iter()
+            .find(|owner| is_shown(*owner))
+            .is_some_and(|owner| !owners_of(window).contains(&owner))
+}
+
+/// The window that owns `window`, the one that owns that, and so on.
+#[allow(unsafe_code)]
+fn owners_of(window: HWND) -> Vec<HWND> {
+    let owner = |window: &HWND| unsafe { GetWindow(*window, GW_OWNER) }.ok();
+    std::iter::successors(owner(&window), owner).collect()
+}
+
+/// Wait up to `wait` for a dialog of `window` that was not in `before` and is no other
+/// document's, and return it with its title.
 pub fn opened_dialog(window: HWND, before: &[isize], wait: Duration) -> Option<(HWND, String)> {
     let deadline = Instant::now() + wait;
     loop {
         if let Some(hwnd) = dialogs_of(window)
             .into_iter()
-            .find(|hwnd| !before.contains(hwnd))
+            .filter(|hwnd| !before.contains(hwnd))
+            .map(|hwnd| HWND(hwnd as *mut _))
+            .find(|hwnd| !is_of_another_document(*hwnd, window))
         {
-            let hwnd = HWND(hwnd as *mut _);
             let title = window_title(hwnd).unwrap_or_else(|| "Dialog".into());
             return Some((hwnd, title));
         }
