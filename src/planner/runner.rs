@@ -381,9 +381,13 @@ pub struct Task {
     /// What was sent to the app, for the whole task: a new instruction takes none back.
     deliveries: Deliveries,
     /// The text the user approved as a file name that is not where they asked to save,
-    /// since the latest instruction: saving under it asks nothing more.
-    approved_name: Option<String>,
+    /// and the file-name box they approved it for, since the latest instruction: saving
+    /// under it asks nothing more.
+    approved_name: Option<(ControlId, String)>,
 }
+
+/// The file-name box of the Save As dialog on screen and what it holds, if there is one.
+type SaveName = Option<(ControlId, Option<String>)>;
 
 /// The entry in [`Task::looked_for`] for a done.
 const DONE: &str = "done";
@@ -977,13 +981,14 @@ impl Task {
     }
 
     /// What is wrong with `action` as to where the user asked to save, by what the real
-    /// Save As dialog on the screen `now` shows holds. Nothing when they named no place.
+    /// Save As dialog on the screen `now` shows holds, and that dialog's file-name box.
+    /// Nothing when they named no place.
     fn misplaced(
         &self,
         action: &Action,
         now: &Snapshot,
         observer: &mut dyn Observer,
-    ) -> Option<Misplaced> {
+    ) -> Option<(Option<Misplaced>, SaveName)> {
         let saves = || {
             let named = |name: &str| commands::same_name(name, "Save");
             match &action.op {
@@ -1005,7 +1010,7 @@ impl Task {
         let said = self.user_instructions();
         let destination = Destination::asked(said)?;
         let name = observer.save_name();
-        match &action.op {
+        let wrong = match &action.op {
             Op::Type { control, text } if name.as_ref().is_some_and(|(id, _)| id == control) => {
                 destination.typed_as_name(text)
             }
@@ -1015,13 +1020,16 @@ impl Task {
                 destination.typed_elsewhere(text, labelled, said)
             }
             _ => {
-                let (_, held) = name?;
-                let approved = held.is_some() && held == self.approved_name;
-                destination
-                    .saved_as(&held.unwrap_or_default())
-                    .filter(|_| !approved)
+                let (control, held) = name.clone()?;
+                let held = held.unwrap_or_default();
+                let approved = self
+                    .approved_name
+                    .as_ref()
+                    .is_some_and(|(at, name)| *at == control && *name == held);
+                destination.saved_as(&held).filter(|_| !approved)
             }
-        }
+        };
+        Some((wrong, name))
     }
 
     /// Whether a screenshot showing `shown`, a window and part of its client area, shows
@@ -1234,7 +1242,9 @@ impl Task {
             return Ok(());
         }
 
-        let misplaced = self.misplaced(&action, &before, hands.observer);
+        let (misplaced, save_name) = self
+            .misplaced(&action, &before, hands.observer)
+            .unwrap_or_default();
         if let Some(advice) = misplaced.and_then(Misplaced::advice)
             && self.looked_for.insert(advice.to_owned())
         {
@@ -1288,10 +1298,11 @@ impl Task {
                 self.stop_for_new_plan(act);
                 return Ok(());
             }
-            if let Op::Type { text, .. } = &action.op
+            if let Op::Type { control, text } = &action.op
                 && request.misplaced
+                && save_name.as_ref().is_some_and(|(id, _)| id == control)
             {
-                self.approved_name = Some(text.clone());
+                self.approved_name = Some((*control, text.clone()));
             }
             before = now;
             if let Some(seen) = Self::already_set(&action.op, &before) {
@@ -1306,6 +1317,9 @@ impl Task {
         // Opening a menu again does nothing twice.
         let opens_menu =
             matches!(&action.op, Op::Click { control } if hands.observer.opens_menu(*control));
+        let typed = matches!(action.op, Op::Type { .. });
+        let held = save_name.filter(|_| !typed).map(|(_, held)| held);
+        hands.executor.saves_under(held);
         let execution = hands.executor.execute(&action, &before);
         // A correction given while the action was outlined wins: it does not run on
         // the old plan, and the next turn drops it as it takes the correction.

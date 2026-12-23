@@ -217,7 +217,9 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   `C:\...` or `\\server\...`, the latest order names the one place. That whole path may
   go only into the file-name box of the standard Save As dialog, by what Windows
   says of the box and not by its label; no other field may take it as text, and Save
-  may run only while the box holds it. The first action of each kind that breaks
+  may run only while the box holds it. The box is read again right before Save is sent:
+  if its name changed since the check, as during a preview, nothing is sent and the model
+  plans again. A yes to another name counts for that box only. The first action of each kind that breaks
   this is not sent and goes back with what is wrong, naming no path; the next one
   asks the user. Howl never fills in the path. Words that leave the place open ask
   at once: two paths, a new name without its folder, or a later instruction Howl

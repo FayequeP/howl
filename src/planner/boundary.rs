@@ -252,6 +252,11 @@ pub trait Executor {
     /// `table` is the snapshot the action was checked against.
     fn execute(&mut self, action: &Action, table: &Snapshot) -> Execution;
 
+    /// Called before [`Executor::execute`] with what the Save As dialog's file-name box held
+    /// when the action, which saves under it, was checked: unless the box still holds that
+    /// when the action is about to be sent, nothing may be sent. `None` for any other action.
+    fn saves_under(&mut self, _held: Option<Option<String>>) {}
+
     /// Called just before an action of plan step `number` (1-based) runs, after
     /// any approval, so the host can show progress. `steps` is the plan's length,
     /// or `None` while the model is still writing the plan. `goal` is the model's

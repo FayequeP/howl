@@ -286,6 +286,13 @@ pub trait Operator {
         false
     }
 
+    /// Whether what the action was checked against, read again from `scope` once nothing
+    /// more waits for the user, is no longer so: then nothing is sent. `screen` is the
+    /// latest snapshot.
+    fn outdated(&mut self, _screen: &Snapshot, _scope: &mut dyn Scope) -> bool {
+        false
+    }
+
     /// The command is paused because the user touched the mouse or keyboard. A drag in
     /// progress cancels on it, as on a stop.
     fn paused(&self) -> bool {

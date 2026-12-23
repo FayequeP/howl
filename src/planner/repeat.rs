@@ -484,6 +484,8 @@ pub(super) struct Clause {
     pub(super) asks: bool,
     /// A refusal, an "if" or what the user is going to do governs it.
     pub(super) governed: bool,
+    /// It comes after an "or".
+    pub(super) or: bool,
 }
 
 pub(super) fn clauses(instruction: &str) -> Vec<Clause> {
@@ -493,6 +495,7 @@ pub(super) fn clauses(instruction: &str) -> Vec<Clause> {
         let requests = sentence[0].is(&["can", "could", "would", "will"]);
         let asks = sentence.last() == Some(&Said::End { asks: true }) && !requests;
         let mut governed = false;
+        let mut or = false;
         let mut clause = vec![];
         for (at, part) in sentence.iter().enumerate() {
             let joins = part.is(&["and", "or", "then", "but", "so"]);
@@ -525,12 +528,15 @@ pub(super) fn clauses(instruction: &str) -> Vec<Clause> {
                 said: ended,
                 asks,
                 governed,
+                or,
             });
+            or = part.is(&["or"]);
         }
         clauses.push(Clause {
             said: clause,
             asks,
             governed,
+            or,
         });
     }
     clauses

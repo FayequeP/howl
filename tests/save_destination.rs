@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 const NOTE: u32 = 3;
 const NAME: u32 = 5;
 const SAVE: u32 = 6;
+const SEARCH: u32 = 7;
 const SAVE_JUNE: &str = r"save this note to C:\w\june.txt";
 const SAVE_PLAN: &str = r"save this note to C:\w\garden plan.txt";
 const JUNE: &str = r"C:\w\june.txt";
@@ -115,6 +116,7 @@ fn run_on(
         (NOTE, "document", "Text editor"),
         (NAME, "edit", "File name:"),
         (SAVE, "button", "Save"),
+        (SEARCH, "edit", "Search"),
     ];
     let screen = screen(FakeScreen::new(&trace, "Save As", &rows));
     let mut approver = ScriptedApprover::new(&trace, &[answer; 8]);
@@ -255,6 +257,68 @@ fn a_name_the_user_approved_is_not_asked_about_again_at_save() {
 }
 
 #[test]
+fn approving_a_text_for_another_box_does_not_approve_it_as_the_file_name() {
+    let search = Type(SEARCH, "plan.txt");
+    let ran = run_on(
+        SAVE_PLAN,
+        &[],
+        &[search, search, Save, Save],
+        Approval::Approved,
+        |screen| screen.save_name(NAME).holding(NAME, "plan.txt"),
+    );
+    // Once for the search, sent back once at Save, then asked for the name itself.
+    let asked: Vec<&str> = ran
+        .questions
+        .iter()
+        .map(|(what, _)| what.as_str())
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("Search") && asked[1].contains("Save"));
+    assert_eq!(ran.questions[1].1, ran.questions[0].1);
+    assert_eq!(ran.screen.value(SEARCH), "plan.txt");
+}
+
+#[test]
+fn a_correction_asked_politely_replaces_the_name_already_typed() {
+    for (said, saves) in [
+        (r"no, can you save it to C:\w\july.txt instead?", 0),
+        (r"could you save it as C:\w\july.txt?", 0),
+        (r"no, save the open document as C:\w\july.txt instead", 0),
+        ("did it save?", 1),
+        (r"did you save it to C:\w\july.txt?", 1),
+    ] {
+        let ran = run(SAVE_JUNE, &[(4, said)], &[Type(NAME, JUNE), Save, Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", JUNE, saves), 0),
+            "{said}"
+        );
+    }
+    let said = r"no, can you save it to C:\w\july.txt instead?";
+    let acts = [Type(NAME, JUNE), Save, Type(NAME, JULY), Save];
+    let ran = run(SAVE_JUNE, &[(4, said)], &acts);
+    assert_eq!((ran.left(), ran.asked()), (left("", JULY, 1), 0));
+}
+
+#[test]
+fn a_path_given_instead_is_saved_and_the_first_one_is_not() {
+    for said in [
+        r"go with C:\w\july.txt instead",
+        r"switch it to C:\w\july.txt instead",
+        r"type C:\w\july.txt instead",
+    ] {
+        let ran = run(SAVE_JUNE, &[(1, said)], &[Type(NAME, JULY), Save]);
+        assert_eq!((ran.left(), ran.asked()), (left("", JULY, 1), 0), "{said}");
+        let ran = run(
+            SAVE_JUNE,
+            &[(1, said)],
+            &[Type(NAME, JUNE), Type(NAME, JUNE)],
+        );
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{said}");
+    }
+}
+
+#[test]
 fn a_box_only_labelled_file_name_asks_even_for_the_whole_path() {
     let ran = run_on(
         SAVE_JUNE,
@@ -284,6 +348,21 @@ fn what_is_not_a_place_to_save_types_as_before() {
     for (request, control, text) in [
         (r"type C:\w\june.txt into the note", NOTE, JUNE),
         (r"write C:\w\june.txt in the note", NOTE, JUNE),
+        (
+            r"type save to C:\w\june.txt into the note",
+            NOTE,
+            r"save to C:\w\june.txt",
+        ),
+        (
+            r"type the file name C:\w\june.txt into the note",
+            NOTE,
+            JUNE,
+        ),
+        (
+            r"type The report is saved in C:\w\june.txt",
+            NOTE,
+            r"The report is saved in C:\w\june.txt",
+        ),
         (r"put the path C:\w\june.txt in the note", NOTE, JUNE),
         (
             r"type C:\w\june.txt here and save it to C:\w\july.txt",
