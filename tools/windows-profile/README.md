@@ -55,10 +55,14 @@ live-model runs different labels.
 
 | State | When to use it |
 |---|---|
-| `cold` | Howl was just started and the model process is not running. Windows may still have the model file in its cache; only a restart of the PC rules that out. |
+| `cold` | Howl was just started and the model has not run in this session yet. Start a new session for every cold attempt. Windows may still have the model file in its cache; only a restart of the PC rules that out. |
 | `warm` | The model is loaded from an earlier task in the same session. |
-| `after_idle` | The model unloaded itself (5 minutes without a request) and has to load again. Its process is still there, so the report cannot check this for you. |
-| `idle` | Nothing was asked. Measure one window with the model loaded and one after it unloaded. |
+| `after_idle` | The model ran earlier in this session, was released after about 5 minutes without use, and has to load again. Howl stops its process then and later starts a new one. That is not a cold run. |
+| `idle` | Nothing was asked. Measure one window with the model loaded and one after it was released. |
+
+The report checks these labels only against when a model process ran. If one is
+running when an attempt starts, it cannot tell `warm` from `after_idle`: older
+Howl builds unload the model but keep its process.
 
 ## Report
 
@@ -78,9 +82,9 @@ python $tool report (Get-ChildItem $out\*.json).FullName --trials $out\trials.js
 - "–" means unknown, not zero. "Unmeasured" counts attempts without CPU and
   memory: no session covered them, more than one did, or no Howl process was
   seen. A runner whose program name does not start with `howl` is such a case.
-- **Problems** lists those attempts, a `cold` or `warm` label the samples
-  contradict, and cases that ran on one side only. The exit code is then 1. Fix
-  the trial rather than quoting the numbers.
+- **Problems** lists those attempts, a `cold`, `warm` or `after_idle` label
+  the samples contradict, and cases that ran on one side only. The exit code is
+  then 1. Fix the trial rather than quoting the numbers.
 - Sessions with the same label must not overlap in time, on one PC or two.
 
 For a fair comparison: same PC, release builds, power plan and sampling

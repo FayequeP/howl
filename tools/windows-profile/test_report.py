@@ -150,6 +150,58 @@ class Trials(unittest.TestCase):
         self.assertAlmostEqual(got["cpu_percent_of_one_core"], 110)
 
 
+def released_and_restarted():
+    """The model runs from 0.5 to 4 s, its process is gone until 6.5 s, and a new one takes over."""
+    measured = session()
+    for sample in measured["samples"]:
+        at = sample["at_ms"]
+        running = 500 <= at < 4000 or at >= 6500
+        used = min(max(0, at - 500), 3500) + max(0, at - 6500)
+        sample["roles"]["model"] = role(1000 * running, used, processes=int(running))
+    return measured
+
+
+class Restarts(unittest.TestCase):
+    """An idle model server is stopped and later replaced by a new process."""
+
+    def problems(self, *rows, measured=None):
+        return summarize([measured or released_and_restarted()], list(rows))["problems"]
+
+    def test_first_warm_and_after_idle_runs_are_each_measured_as_labelled(self):
+        summary = summarize([released_and_restarted()], [
+            trial(0, 2000, state="cold"), trial(2000, 3000), trial(4500, 5500, state="idle", case="released"),
+            trial(6000, 8000, state="after_idle"), trial(8000, 9000),
+        ])
+        self.assertEqual(summary["problems"], [])
+        self.assertEqual(
+            {state: (g["attempts"], g["elapsed_ms"]["p50"]) for (_, state), g in summary["groups"].items()},
+            {"cold": (1, 2000), "warm": (2, 1000), "after_idle": (1, 2000)},
+        )
+        self.assertAlmostEqual(group(summary, state="cold")["cpu_ms_per_verified"], 1700)
+        self.assertAlmostEqual(group(summary, state="after_idle")["cpu_ms_per_verified"], 1700)
+        self.assertEqual(group(summary, state="after_idle")["peak_working_set"], 1050 * MIB)
+        self.assertEqual(summary["idle"]["base", "released"]["working_set"], 50 * MIB)
+
+    def test_cold_after_the_model_already_ran_and_stopped_is_a_problem(self):
+        problems = self.problems(trial(0, 2000, state="cold"), trial(6000, 8000, state="cold"))
+        self.assertEqual(problems, ["trial 2: marked cold, but the model already ran earlier in the session"])
+
+    def test_after_idle_before_the_model_ever_ran_is_a_problem(self):
+        problems = self.problems(trial(0, 2000, state="after_idle"), trial(6000, 8000, state="after_idle"))
+        self.assertEqual(problems, ["trial 1: marked after_idle, but the model had not run yet"])
+
+    def test_warm_while_the_model_is_stopped_is_a_problem(self):
+        problems = self.problems(trial(6000, 8000))
+        self.assertEqual(problems, ["trial 1: marked warm, but the model was not running"])
+
+    def test_after_idle_with_the_process_still_there_is_not_contradicted(self):
+        self.assertEqual(self.problems(trial(6000, 8000, state="after_idle"), measured=session()), [])
+
+    def test_after_idle_without_any_model_in_the_session_is_fine(self):
+        measured = session(model_from=99_999)
+        self.assertEqual(self.problems(trial(6000, 8000, state="after_idle"), measured=measured), [])
+
+
 def without_howl(measured):
     for sample in measured["samples"]:
         sample["roles"] = {"other": role(400, sample["at_ms"])}

@@ -228,10 +228,12 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 - **Ask.** `ask` pauses the task and shows the question. Queued steps stay
   queued, and the user's answer arrives as a new instruction.
 - **Corrections.** When the user speaks while the task runs ("actually, use
-  the other address"), Howl stops reading the current reply, keeps done steps
-  and queued steps, and starts a new turn with the correction. Nothing plays
-  until that reply has ended, so the model can replace or cancel queued steps
-  first.
+  the other address"), Howl stops reading the current reply, keeps done steps,
+  drops every action that has not played, and starts a new turn with the
+  correction. The steps those actions belonged to stay in the plan, so the
+  model plans each again or cancels it. A step that had begun counts as not
+  finished, and what it already did stays done. Nothing plays until that reply
+  has ended.
 - **Safety, in trusted code.** Every action passes Howl's classifier before
   it plays. Anything that sends, deletes, pays, installs or changes
   permissions asks the user, whatever the reply says. `confirm` only adds a

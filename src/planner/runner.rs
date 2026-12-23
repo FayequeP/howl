@@ -407,6 +407,12 @@ impl Task {
         self.add_instruction(text.into());
     }
 
+    /// Take what the user said while the task runs. Nothing planned before it plays.
+    fn correct(&mut self, text: String) {
+        self.queue.supersede();
+        self.add_instruction(text);
+    }
+
     /// Every new instruction, including a correction mid-task, starts the
     /// limits again and lets an action that changed nothing be tried again.
     fn add_instruction(&mut self, text: String) {
@@ -461,7 +467,7 @@ impl Task {
                 return outcome;
             }
             if let Some(text) = hands.inbox.poll() {
-                self.add_instruction(text);
+                self.correct(text);
             }
             self.cancel_guesses();
             let table = hands.observer.snapshot();
@@ -729,7 +735,7 @@ impl Task {
                 // A correction given during the reply is kept as an instruction, so
                 // the turn after the answer carries it: it never answers the question.
                 if let Some(text) = hands.inbox.poll() {
-                    self.add_instruction(text);
+                    self.correct(text);
                 }
                 return Outcome::Asked(question);
             }
@@ -745,7 +751,7 @@ impl Task {
                 // A correction given during the reply gets the model one more turn
                 // with it before the task can finish.
                 if let Some(text) = hands.inbox.poll() {
-                    self.add_instruction(text);
+                    self.correct(text);
                     continue;
                 }
                 match self.queue.done_refusal().or_else(|| self.unseen_result()) {
@@ -775,7 +781,7 @@ impl Task {
                 return Err(Interrupt::Stop(Outcome::Stopped));
             }
             if let Some(text) = hands.inbox.poll() {
-                self.add_instruction(text);
+                self.correct(text);
                 return Err(Interrupt::Correction);
             }
             self.check_time(hands.clock)?;
@@ -964,7 +970,7 @@ impl Task {
         self.reply_seen = Some((act, before.clone()));
         let execution = hands.executor.execute(&action, &before);
         // A correction given while the action was outlined wins: it does not run on
-        // the old plan, and stays queued for the model's next turn.
+        // the old plan, and the next turn drops it as it takes the correction.
         if hands.executor.corrected() {
             return Err(Interrupt::Correction);
         }
