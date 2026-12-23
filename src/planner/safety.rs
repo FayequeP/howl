@@ -47,6 +47,29 @@ impl Impact {
             Impact::Unrequested => "You did not give this text; the model chose it.",
         }
     }
+
+    /// [`Impact::reason`] for an action Howl already did for the same request.
+    pub fn repeat_reason(self) -> &'static str {
+        macro_rules! again {
+            ($risk:literal) => {
+                concat!($risk, " ", again!())
+            };
+            () => {
+                "Howl already did this for your request and cannot tell what came of it."
+            };
+        }
+        match self {
+            Impact::Routine => again!(),
+            Impact::Send => again!("This may send something."),
+            Impact::Delete => again!("This may delete something."),
+            Impact::Pay => again!("This may spend money."),
+            Impact::Install => again!("This may install or remove software."),
+            Impact::Permissions => again!("This may change permissions or system settings."),
+            Impact::Move => again!("This may move something, such as a file into another folder."),
+            Impact::Unknown => again!("Howl cannot tell what this control does."),
+            Impact::Unrequested => again!("You did not give this text; the model chose it."),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,8 +83,20 @@ pub struct ApprovalRequest {
     pub description: String,
     /// The model's own question, shown as a note. Untrusted.
     pub model_note: Option<String>,
+    /// Whether Howl already did this for the same request, with nothing to show what came
+    /// of it.
+    pub repeats: bool,
     /// The action asked about, so a record of the answer can leave out text it types.
     pub op: Op,
+}
+
+impl ApprovalRequest {
+    pub fn reason(&self) -> &'static str {
+        match self.repeats {
+            true => self.impact.repeat_reason(),
+            false => self.impact.reason(),
+        }
+    }
 }
 
 const INSTALL: &[&str] = &[
@@ -794,15 +829,21 @@ pub fn approval_for(
         (Impact::Routine, _) => floor,
         (impact, _) => impact,
     };
-    (impact.needs_approval() || action.confirm.is_some()).then(|| ApprovalRequest {
+    (impact.needs_approval() || action.confirm.is_some()).then(|| request(action, snapshot, impact))
+}
+
+/// The question about `action`, of this `impact`.
+pub fn request(action: &Action, snapshot: &Snapshot, impact: Impact) -> ApprovalRequest {
+    ApprovalRequest {
         act: action.id,
         step: action.step,
         impact,
         control: action.op.control(),
         description: describe(action, snapshot),
         model_note: action.confirm.clone(),
+        repeats: false,
         op: action.op.clone(),
-    })
+    }
 }
 
 /// Whether `text` is the user's own words: blank, or, without the quotes and

@@ -8,6 +8,7 @@ use super::{
     notes::Context,
     prompt::{self, TurnInput},
     queue::{Act, ActState, Next, StepQueue, StepState},
+    repeat::Deliveries,
     reply::{LineError, Record, ReplyParser},
     safety::{self, ApprovalRequest, Impact},
 };
@@ -375,6 +376,8 @@ pub struct Task {
     /// What already went back to the model once for a look at a result nothing showed
     /// yet, since the latest instruction: an action's signature, or `DONE`.
     looked_for: HashSet<String>,
+    /// What was sent to the app, for the whole task: a new instruction takes none back.
+    deliveries: Deliveries,
 }
 
 /// The entry in [`Task::looked_for`] for a done.
@@ -412,6 +415,7 @@ impl Task {
             replies: 0,
             sent_in: HashMap::new(),
             looked_for: HashSet::new(),
+            deliveries: Deliveries::default(),
         }
     }
 
@@ -533,6 +537,7 @@ impl Task {
             let table = hands.observer.snapshot();
             self.attempts.show(Screen::of(&table));
             self.queue.read(&table);
+            self.deliveries.saw(&table);
             let windows = hands.observer.windows();
             let notes = self
                 .context
@@ -945,16 +950,23 @@ impl Task {
     /// control, repeats or whose window it leaves, while nothing shows what that one led
     /// to, whether the app was seen to take it or not. None for actions planned together,
     /// for a key that moves one step further, and for one the model planned again after a
-    /// look.
-    fn too_soon(&self, action: &Action) -> Option<ActId> {
-        let pending = self.pending()?;
+    /// look. `repeated` is the action it does over again whatever was sent in between.
+    fn too_soon(&self, action: &Action, repeated: Option<ActId>) -> Option<ActId> {
         let signature = action.op.signature();
-        let (reply, _) = self.sent_in.get(&pending.action.id)?;
-        let repeats = pending.action.op.signature() == signature && !action.op.steps();
-        ((leaves(&action.op) || repeats)
-            && *reply != self.replies
-            && !self.looked_for.contains(&signature))
-        .then_some(pending.action.id)
+        let earlier = repeated.or_else(|| {
+            let pending = self.pending()?;
+            let repeats = pending.action.op.signature() == signature && !action.op.steps();
+            (leaves(&action.op) || repeats).then_some(pending.action.id)
+        })?;
+        let (reply, _) = self.sent_in.get(&earlier)?;
+        (*reply != self.replies && !self.looked_for.contains(&signature)).then_some(earlier)
+    }
+
+    /// The action `action` would do over again on the screen `now` shows, more often than
+    /// the user asked for.
+    fn repeated(&self, action: &Action, now: &Snapshot) -> Option<ActId> {
+        self.deliveries
+            .repeats(action, now, self.user_instructions())
     }
 
     /// Whether a screenshot showing `shown`, a window and part of its client area, shows
@@ -1055,8 +1067,9 @@ impl Task {
         if let Some(Ok(control)) = named {
             action.op.aim(control);
         }
+        self.deliveries.saw(&before);
         if hands.observer.can_pause()
-            && let Some(pending) = self.too_soon(&action)
+            && let Some(pending) = self.too_soon(&action, self.repeated(&action, &before))
         {
             let changed = self.watch(pending, hands);
             if hands.inbox.stopped() {
@@ -1166,9 +1179,14 @@ impl Task {
             return Ok(());
         }
 
-        if let Some(request) =
-            safety::approval_for(&action, &before, self.user_instructions(), self.floor)
-        {
+        let mut request =
+            safety::approval_for(&action, &before, self.user_instructions(), self.floor);
+        if self.repeated(&action, &before).is_some() {
+            request
+                .get_or_insert_with(|| safety::request(&action, &before, Impact::Routine))
+                .repeats = true;
+        }
+        if let Some(request) = request {
             if hands.approver.approve(&request) == Approval::Declined {
                 self.queue.record(act, ActState::Declined);
                 return Err(Interrupt::Stop(Outcome::Declined(request)));
@@ -1204,6 +1222,9 @@ impl Task {
         let (number, steps, goal) = self.progress(action.step);
         hands.executor.progress(number, steps, &goal);
         self.reply_seen = Some((act, before.clone()));
+        // Opening a menu again does nothing twice.
+        let opens_menu =
+            matches!(&action.op, Op::Click { control } if hands.observer.opens_menu(*control));
         let execution = hands.executor.execute(&action, &before);
         // A correction given while the action was outlined wins: it does not run on
         // the old plan, and the next turn drops it as it takes the correction.
@@ -1213,6 +1234,10 @@ impl Task {
         if !matches!(execution, Execution::AlreadySet(_) | Execution::Failed(_)) {
             self.queue.send(act);
             self.sent_in.insert(act, (self.replies, hands.clock.now()));
+            let given = self.user_instructions().len();
+            if !opens_menu {
+                self.deliveries.sent(&action, &before, given);
+            }
             if !matches!(action.op, Op::Type { .. }) {
                 self.reply_moved = Some(act);
             }
@@ -1233,11 +1258,15 @@ impl Task {
                 Evidence::Changed(seen) => self.came_to(&action, seen, hands.observer),
                 Evidence::Opened(seen) => {
                     self.queue.open_dialog(act);
+                    self.deliveries.opened(&before);
                     self.came_to(&action, seen, hands.observer)
                 }
                 Evidence::NoChange | Evidence::Unknown => ActState::Unverified,
             },
         };
+        if let ActState::Verified(seen) = &state {
+            self.deliveries.changed(&action, seen, &before);
+        }
         if !matches!(state, ActState::Verified(_)) {
             self.attempts.tried.push((signature, screen));
         } else if let Op::Toggle {

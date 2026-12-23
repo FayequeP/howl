@@ -437,6 +437,10 @@ impl NativeUi {
         self.shared.window
     }
 
+    pub(crate) fn element(&self, reference: ElementRef) -> Option<IUIAutomationElement> {
+        self.shared.element(reference)
+    }
+
     /// UI Automation's runtime id of an element of the latest snapshot. It names the
     /// same control in every snapshot while the control exists.
     pub fn runtime_id(&self, reference: ElementRef) -> Option<Vec<i32>> {

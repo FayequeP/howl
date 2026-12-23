@@ -533,6 +533,34 @@ pub fn saved_reply(reply: &SkillReply) -> &'static str {
 /// The question for a task step that waits for yes or no, from the planner's fixed
 /// reason for it. An unknown reason still asks, in words that claim nothing.
 pub fn step_question(reason: &str) -> &'static str {
+    if let Some(risk) =
+        reason.strip_suffix(howlpc::planner::safety::Impact::Routine.repeat_reason())
+    {
+        return match risk.trim_end() {
+            "This may send something." => {
+                "This may send something, and I already did this, so may I do it again?"
+            }
+            "This may delete something." => {
+                "This may delete something, and I already did this, so may I do it again?"
+            }
+            "This may spend money." => {
+                "This may spend money, and I already did this, so may I do it again?"
+            }
+            "This may install or remove software." => {
+                "This may install or remove software, and I already did this, so may I do it again?"
+            }
+            "This may change permissions or system settings." => {
+                "This may change permissions or settings, and I already did this, so may I do it again?"
+            }
+            "This may move something, such as a file into another folder." => {
+                "This may move something, and I already did this, so may I do it again?"
+            }
+            "Howl cannot tell what this control does." => {
+                "I can't tell what this control does, and I already did this, so may I do it again?"
+            }
+            _ => "I already did this and can't tell what came of it, so may I do it again?",
+        };
+    }
     match reason {
         "The model asked to check with you first." => {
             "The model wants to check with you, so may I go ahead?"
@@ -1456,6 +1484,16 @@ mod tests {
             let said = step_question(impact.reason());
             assert_ne!(said, "May I go ahead?", "{impact:?} keeps its reason");
             assert!(said.ends_with("may I go ahead?"), "{impact:?}: {said}");
+            // A repeat keeps the risk in what is shown and in what is said.
+            let again = impact.repeat_reason();
+            assert!(again.ends_with(Planned::Routine.repeat_reason()));
+            if !matches!(impact, Planned::Routine | Planned::Unrequested) {
+                assert!(again.starts_with(impact.reason()));
+                let risk = said.strip_suffix(", so may I go ahead?").unwrap();
+                assert!(step_question(again).starts_with(risk), "{impact:?}");
+            }
+            assert!(step_question(again).contains("already did this"));
+            assert!(step_question(again).ends_with("may I do it again?"));
         }
         assert_eq!(step_question(""), "May I go ahead?");
     }

@@ -330,6 +330,11 @@ pub trait Observer {
         None
     }
 
+    /// Whether `control` of the latest snapshot is a menu, or a menu item that opens one.
+    fn opens_menu(&mut self, _control: ControlId) -> bool {
+        false
+    }
+
     /// Wait a bounded time for the change `action` should cause, compared
     /// with `before`.
     fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence;

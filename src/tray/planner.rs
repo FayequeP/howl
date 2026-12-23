@@ -426,7 +426,7 @@ impl Question {
     fn from_request(request: &ApprovalRequest) -> Self {
         Self {
             description: request.description.clone(),
-            reason: request.impact.reason(),
+            reason: request.reason(),
             model_note: request.model_note.clone(),
             kind: Kind::of(request.impact),
         }
@@ -474,6 +474,8 @@ enum Halt {
     Declined(String),
     /// Nobody answered the question about this step in time.
     NoAnswer(String),
+    /// The same, of a question about doing again what Howl already sent.
+    NoAnswerToRepeat(String),
     /// An administrator control, by its name and as the activity log names it.
     Blocked {
         name: String,
@@ -2347,6 +2349,23 @@ impl Observer for Bridge<'_, '_, '_> {
         self.0.borrow_mut().program()
     }
 
+    fn opens_menu(&mut self, control: howlpc::planner::action::ControlId) -> bool {
+        let state = &mut *self.0.borrow_mut();
+        let Some(read) = &state.last else {
+            return false;
+        };
+        read.refs
+            .get(&control)
+            .and_then(|at| {
+                read.snapshot
+                    .elements
+                    .iter()
+                    .find(|row| row.reference == *at)
+            })
+            // A button that can open a menu may do something else as well.
+            .is_some_and(|row| row.role == Role::Other && state.desk.scope().opens_menu(row))
+    }
+
     fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
         // Only the change the action should cause counts: an event from the acted
         // control, a dialog it opened, or a window it opened. Anything else on the
@@ -2408,7 +2427,10 @@ impl Approver for Bridge<'_, '_, '_> {
                 Approval::Approved
             }
             Some(Answer::TimedOut) => {
-                state.halt = Some(Halt::NoAnswer(kept));
+                state.halt = Some(match request.repeats {
+                    true => Halt::NoAnswerToRepeat(kept),
+                    false => Halt::NoAnswer(kept),
+                });
                 Approval::Declined
             }
             Some(Answer::Declined) => {
@@ -3651,6 +3673,15 @@ fn kept_description(op: &Op, table: &Table) -> String {
     })
 }
 
+/// Why a task stopped when nobody answered whether to repeat `action`: it was sent before,
+/// and only the repeat was not.
+fn repeat_unanswered(action: &str) -> String {
+    format!(
+        "No answer in {} s, so Howl did not do this again: {action}. It was already sent for your request, and what came of it is not known.",
+        CONFIRM_TIMEOUT.as_secs()
+    )
+}
+
 /// Whether the task opened a mail draft: its request and words may be a recipient
 /// and a message Howl never keeps.
 fn drafted(planned: &PlanTask) -> bool {
@@ -3715,6 +3746,9 @@ fn stop_note(
             CONFIRM_TIMEOUT.as_secs(),
             action(latest()).unwrap_or_else(|| "run the action".to_owned())
         ),
+        (_, Some(Halt::NoAnswerToRepeat(_))) => {
+            repeat_unanswered(&action(latest()).unwrap_or_else(|| "run the action".to_owned()))
+        }
         (Outcome::Declined(request), None) => declined(Some(request.act)),
         (Outcome::Stuck(Stuck::InvalidReplies(problem)), None) => format!(
             "The model's reply could not be used twice in a row: {}.",
@@ -3895,6 +3929,16 @@ fn ended(
             ),
             Some(reply_speech::NO_ANSWER_STOP),
         ),
+        (_, Some(Halt::NoAnswerToRepeat(description))) => {
+            let action = shell::brief(&lowercase_first(&mask(&description)), SUMMARY_LIMIT);
+            stop(
+                format!(
+                    "Stopped: {} {progress}",
+                    lowercase_first(&repeat_unanswered(&action))
+                ),
+                Some(reply_speech::NO_ANSWER_STOP),
+            )
+        }
         (_, Some(Halt::Declined(description))) => stop(
             format!(
                 "Stopped: you declined to {}. {progress}",
@@ -4659,6 +4703,8 @@ mod tests {
         remove_first_after_action: bool,
         /// Clicking the named control shows these, as opening a menu does.
         menu: Option<(&'static str, &'static [(Role, &'static str)])>,
+        /// The control with this name is a menu, as its expand pattern tells.
+        opens_menu: Option<&'static str>,
         /// The first reads show no controls at this quality, as a browser's lazily built
         /// tree does.
         cold: Vec<TreeQuality>,
@@ -4732,6 +4778,7 @@ mod tests {
                 clock: None,
                 remove_first_after_action: false,
                 menu: None,
+                opens_menu: None,
                 cold: Vec::new(),
                 texts: Vec::new(),
                 toggled: Vec::new(),
@@ -4868,6 +4915,10 @@ mod tests {
     impl Scope for Window {
         fn window_id(&mut self) -> Option<u64> {
             self.handle
+        }
+
+        fn opens_menu(&mut self, element: &Element) -> bool {
+            self.opens_menu == Some(element.name.as_str())
         }
 
         fn execute(&mut self, action: &UiAction, route: Route) -> Result<Receipt, ActionError> {
@@ -5412,6 +5463,8 @@ mod tests {
         /// The text is pushed into this line when a step question is asked, as the
         /// user saying "yes" while the question is open.
         correct_on_ask: Option<CorrectionLine>,
+        /// The user says no to doing something over again, whatever they answer otherwise.
+        declines_repeats: bool,
     }
 
     impl Rig {
@@ -5458,6 +5511,7 @@ mod tests {
                 correction: None,
                 correct_at_notice: None,
                 correct_on_ask: None,
+                declines_repeats: false,
             }
         }
 
@@ -5533,6 +5587,7 @@ mod tests {
             let closes = self.close_while_asked;
             let closed = self.desk.closed.clone();
             let correct_on_ask = self.correct_on_ask.clone();
+            let declines_repeats = self.declines_repeats;
             let mut ask = |question: &Question| {
                 questions.push(question.clone());
                 if let Some(line) = &correct_on_ask {
@@ -5540,7 +5595,10 @@ mod tests {
                 }
                 closed.borrow_mut().extend(closes.map(str::to_owned));
                 stopped_while_asked.set(stop_while_asked);
-                Some(answer)
+                match declines_repeats && question.reason.ends_with(REPEATS_ASK) {
+                    true => Some(Answer::Declined),
+                    false => Some(answer),
+                }
             };
             let logged = &self.logged;
             run(
@@ -17777,6 +17835,565 @@ mod tests {
         rig.run(&mut task("export twice"), &mut model, true, usize::MAX);
         assert_eq!(rig.actions(), ["click Export", "click Export"]);
         assert_eq!(model.prompts.len(), 2);
+    }
+
+    const REPEATS_ASK: &str =
+        "Howl already did this for your request and cannot tell what came of it.";
+
+    /// A model that writes these actions one per reply, whatever it is told, then done.
+    struct Insists {
+        acts: Vec<String>,
+        next: usize,
+    }
+
+    impl Model for Insists {
+        fn reply<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            let line = |start: &str| {
+                prompt
+                    .user
+                    .lines()
+                    .find_map(|line| line.strip_prefix(start))
+            };
+            let mut reply = String::new();
+            if let Some((held, _)) = line("Step ").and_then(|line| line.split_once(" did not")) {
+                reply = format!("{{\"cancel\":{held}}}\n");
+            }
+            let ids = line("Next ids: step ").unwrap().split_once(", act ");
+            let (step, act) = ids.unwrap();
+            reply += &match self.acts.get(self.next) {
+                Some(what) => format!(
+                    "{{\"step\":{step},\"goal\":\"Go on\"}}\n{{\"act\":{act},\"step\":{step},{what}}}\n"
+                ),
+                None => "{\"done\":\"Finished.\"}\n".into(),
+            };
+            self.next += 1;
+            Box::new(std::iter::once(Ok(reply)))
+        }
+    }
+
+    const SAVE: &str = r#""do":"click","name":"Save shift""#;
+    const REFRESH: &str = r#""do":"click","name":"Refresh""#;
+
+    fn write(note: &str) -> String {
+        format!(r#""do":"type","name":"Note","text":"{note}""#)
+    }
+
+    /// How the app shows that it took a click.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Shows {
+        /// It raises the event only.
+        Event,
+        /// It raises the event, and its status says something new each time.
+        Status,
+        Nothing,
+    }
+
+    /// Runs a model that insists on `acts` in a small shift planner, for a user who gives
+    /// `answer` to doing something over again and says yes to anything else. Returns what reached
+    /// the app's own handlers, with the questions and how the task ended.
+    fn shifts(
+        instructions: &[&str],
+        acts: &[&str],
+        shows: Shows,
+        answer: Answer,
+    ) -> (Vec<String>, Vec<Question>, Ended) {
+        let mut rig = Rig::new();
+        rig.declines_repeats = answer == Answer::Declined;
+        let answer = match answer {
+            Answer::Declined => Answer::Approved,
+            answer => answer,
+        };
+        let controls = &[
+            (Role::Other, "Not saved"),
+            (Role::Button, "Save shift"),
+            (Role::Button, "Refresh"),
+            (Role::Button, "Save copy"),
+            (Role::Button, "Next"),
+            (Role::Edit, "Note"),
+            (Role::Other, "File"),
+            (Role::Checkbox, "Night"),
+        ];
+        rig.desk.windows[0] = Window::new("Shifts", controls, &rig.log);
+        let window = &mut rig.desk.windows[0];
+        window.toggled = vec![(window.controls[7].0, Toggled::Off)];
+        window.silent_clicks = shows == Shows::Nothing;
+        if shows == Shows::Status {
+            let status = Rc::new(RefCell::new(None));
+            window.live = Some((window.controls[0].0, status.clone()));
+            let log = rig.log.clone();
+            window.at_action = Some(Rc::new(move || {
+                let label = format!("Status {}", log.borrow().len());
+                *status.borrow_mut() = Some(Live::Renamed(label));
+            }));
+        }
+        let mut model = Insists {
+            acts: acts.iter().map(|act| (*act).to_owned()).collect(),
+            next: 0,
+        };
+        let mut planned = task(instructions[0]);
+        let mut ended = rig.run_answering(&mut planned, &mut model, answer, usize::MAX);
+        for instruction in &instructions[1..] {
+            planned.task.instruct(*instruction);
+            model.next = 0;
+            ended = rig.run_answering(&mut planned, &mut model, answer, usize::MAX);
+        }
+        let actions = rig.actions();
+        (actions, rig.questions, ended)
+    }
+
+    fn saves(actions: &[String]) -> usize {
+        let saves = actions.iter().filter(|act| act.contains("Save shift"));
+        saves.count()
+    }
+
+    #[test]
+    fn one_requested_save_reaches_the_app_once_however_often_the_model_writes_it() {
+        let note = write("Late");
+        let wait = r#""do":"wait","ms":1"#;
+        let by_enter = r#""do":"press","control":2,"keys":"enter""#;
+        let double = r#""do":"double","name":"Save shift""#;
+        for shows in [Shows::Event, Shows::Status, Shows::Nothing] {
+            for acts in [
+                vec![SAVE; 12],
+                [SAVE, wait].repeat(6),
+                [SAVE, REFRESH].repeat(6),
+                [note.as_str(), SAVE].repeat(6),
+                vec![SAVE, double, double, double],
+                vec![SAVE, by_enter, by_enter],
+            ] {
+                let (actions, questions, ended) =
+                    shifts(&["save the shift"], &acts, shows, Answer::Declined);
+                assert_eq!(saves(&actions), 1, "{shows:?} {acts:?}: {actions:?}");
+                assert_eq!(asked_to_repeat(&questions), 1, "{shows:?} {acts:?}");
+                assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+                assert!(ended.result.message.contains("you declined"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_written_twice_in_one_reply_asks_before_the_second() {
+        let (mut rig, _) = exporting();
+        let twice = [
+            EXPORT,
+            &[
+                r#"{"step":2,"goal":"Exported"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":1}"#,
+            ],
+        ]
+        .concat();
+        let mut model = model(&[&twice]);
+        rig.run(
+            &mut task("export the report"),
+            &mut model,
+            false,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions(), ["click Export"]);
+        assert_eq!(rig.questions.len(), 1);
+    }
+
+    #[test]
+    fn a_yes_to_one_repeat_sends_one_and_the_next_asks_again() {
+        let (actions, questions, _) = shifts(
+            &["save the shift"],
+            &[SAVE; 6],
+            Shows::Status,
+            Answer::Approved,
+        );
+        assert_eq!(saves(&actions), 1 + questions.len());
+        assert_eq!(
+            questions.len(),
+            4,
+            "the second write is sent back to the model"
+        );
+        let (actions, questions, _) = shifts(
+            &["save the shift"],
+            &[SAVE; 6],
+            Shows::Status,
+            Answer::TimedOut,
+        );
+        assert_eq!(
+            (saves(&actions), questions.len()),
+            (1, 1),
+            "no answer is no"
+        );
+    }
+
+    #[test]
+    fn work_that_is_not_the_same_save_again_is_not_asked_about() {
+        let (early, late) = (write("Early"), write("Late"));
+        let copy = r#""do":"click","name":"Save copy""#;
+        let tick = r#""do":"toggle","name":"Night","to":"on""#;
+        let untick = r#""do":"toggle","name":"Night","to":"off""#;
+        let next = r#""do":"click","name":"Next""#;
+        let (ctrl_s, down) = (
+            r#""do":"press","keys":"ctrl+s""#,
+            r#""do":"press","keys":"down""#,
+        );
+        for (instruction, acts, shows, sent) in [
+            // Saved again after a change Howl confirmed. The repeat in between goes back
+            // to the model once, as before.
+            (
+                "note Early, save, note Late, save",
+                vec![early.as_str(), SAVE, &late, SAVE, SAVE],
+                Shows::Event,
+                4,
+            ),
+            // Unticking goes back to the model once, as it undoes the first tick.
+            (
+                "tick Night, save, untick Night, save",
+                vec![tick, SAVE, untick, untick, SAVE, SAVE],
+                Shows::Event,
+                4,
+            ),
+            ("save it and save a copy", vec![SAVE, copy], Shows::Event, 2),
+            ("save the shift twice", vec![SAVE; 3], Shows::Event, 2),
+            ("press ctrl+s two times", vec![ctrl_s; 3], Shows::Event, 2),
+            ("go to the last page", vec![next; 5], Shows::Status, 4),
+            ("move down the list", vec![down; 2], Shows::Event, 2),
+        ] {
+            let (actions, questions, ended) =
+                shifts(&[instruction], &acts, shows, Answer::Declined);
+            assert_eq!(
+                asked_to_repeat(&questions),
+                0,
+                "{instruction}: {questions:?}"
+            );
+            assert_eq!(
+                actions.len(),
+                sent,
+                "{instruction}: {actions:?} {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_new_instruction_that_names_the_save_is_a_request_for_another() {
+        for (second, sent) in [
+            ("save it again", 2),
+            ("I am not sure", 1),
+            ("also tidy the list", 1),
+            ("no, do not save it again", 1),
+        ] {
+            let instructions = ["save the shift", second];
+            let (actions, questions, _) =
+                shifts(&instructions, &[SAVE], Shows::Event, Answer::Declined);
+            assert_eq!(saves(&actions), sent, "{second}");
+            assert_eq!(questions.len(), 2 - sent, "{second}");
+        }
+    }
+
+    /// How many of `questions` say that Howl already did it.
+    fn asked_to_repeat(questions: &[Question]) -> usize {
+        let repeats = |asked: &&Question| asked.reason.ends_with(REPEATS_ASK);
+        questions.iter().filter(repeats).count()
+    }
+
+    #[test]
+    fn a_count_is_for_the_action_it_is_said_of() {
+        for (instruction, sent) in [
+            ("Save the shift once; refresh three times", 1),
+            ("Save the shift once, refresh twice", 1),
+            ("Press Refresh twice. Save the shift.", 1),
+            ("save the shift once refresh three times", 1),
+            ("Check twice before you save the shift once", 1),
+            ("Save the shift once after checking the preview twice", 1),
+            ("Set Note to call twice, save the shift", 1),
+            ("Save the shift titled \"Twice\"", 1),
+            ("Save the shift called 'three times'", 1),
+            ("Save the shift twice", 2),
+            ("Save the shift, twice please", 2),
+            ("Refresh once, then click \"Save shift\" three times", 3),
+            ("Save the shift twice after checking the preview", 2),
+            ("Press twice on Save. Refresh once.", 2),
+        ] {
+            let (actions, questions, _) =
+                shifts(&[instruction], &[SAVE; 6], Shows::Event, Answer::Declined);
+            assert_eq!(saves(&actions), sent, "{instruction}: {actions:?}");
+            assert_eq!(asked_to_repeat(&questions), 1, "{instruction}");
+        }
+    }
+
+    #[test]
+    fn only_words_that_ask_for_the_save_again_send_it_again() {
+        for (second, sent) in [
+            ("did it save?", 1),
+            ("Did you save the shift?", 1),
+            ("save it again?", 1),
+            ("I said save once", 1),
+            ("just save once", 1),
+            ("no more save clicks", 1),
+            ("stop, one save is enough", 1),
+            ("avoid clicking Save again", 1),
+            ("do not refresh or save it again", 1),
+            ("ask me before you save it again", 1),
+            ("if it failed, save it again", 1),
+            ("Save was already pressed", 1),
+            ("I wonder whether the save worked", 1),
+            ("check the save status", 1),
+            ("save a copy instead", 1),
+            ("save the copy", 1),
+            ("write \"save it again\" in Note", 1),
+            ("save it again", 2),
+            ("no, save it again", 2),
+            ("Can you save the shift again, please?", 2),
+            ("press Save once more", 2),
+            ("Did it work? Save it again.", 2),
+            ("don't refresh, just save again", 2),
+        ] {
+            let (actions, questions, _) = shifts(
+                &["save the shift", second],
+                &[SAVE],
+                Shows::Event,
+                Answer::Declined,
+            );
+            assert_eq!(saves(&actions), sent, "{second}");
+            assert_eq!(asked_to_repeat(&questions), 2 - sent, "{second}");
+        }
+    }
+
+    #[test]
+    fn a_save_the_user_will_do_is_no_order_for_howl_to_save() {
+        for (correction, sent) in [
+            ("Do not save it again, I will save it.", 1),
+            ("Do not save it again, I'll check it and save it.", 1),
+            ("Do not save it again. Let me check it, then save it.", 1),
+            ("Do not save it again, will save it later today", 1),
+            ("Do not save it again, will save it.", 1),
+            ("Do not save it again, I can save it", 1),
+            ("Do not save it again, I want to save it", 1),
+            ("I will save it. Just press Refresh.", 1),
+            ("Can you save it again, please?", 2),
+            ("I'd like you to save it again", 2),
+            ("I want you to save it again", 2),
+            ("don't refresh, just save again", 2),
+            ("I changed my mind, save it again", 2),
+        ] {
+            let (mut rig, line) = (Rig::new(), CorrectionLine::default());
+            let controls = &[(Role::Button, "Save shift"), (Role::Button, "Refresh")];
+            rig.desk.windows[0] = Window::new("Shifts", controls, &rig.log);
+            // Given while Howl shows the click on Refresh.
+            rig.correction = Some((line.clone(), 2, correction.into()));
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"Saved"}"#,
+                    r#"{"act":1,"step":1,"do":"click","control":1}"#,
+                ],
+                &[
+                    r#"{"step":2,"goal":"Refreshed"}"#,
+                    r#"{"act":2,"step":2,"do":"click","control":2}"#,
+                ],
+                &[
+                    r#"{"cancel":2}"#,
+                    r#"{"step":3,"goal":"Saved"}"#,
+                    r#"{"act":3,"step":3,"do":"click","control":1}"#,
+                ],
+                &[r#"{"done":"Finished."}"#],
+            ]);
+            rig.run_inbox(
+                &mut task("Save the shift once, then refresh"),
+                &mut model,
+                Answer::Declined,
+                usize::MAX,
+                &mut line.clone(),
+                &line,
+            );
+            assert_eq!(saves(&rig.actions()), sent, "{correction}");
+            assert_eq!(asked_to_repeat(&rig.questions), 2 - sent, "{correction}");
+        }
+    }
+
+    #[test]
+    fn an_edit_in_another_window_is_no_reason_to_save_this_one_again() {
+        let to = |window: &str| format!(r#""do":"switch","window":"{window}""#);
+        let (away, back) = (to("Notes pad"), to("Shifts"));
+        let elsewhere = r#""do":"type","name":"Body","text":"Early""#;
+        let here = write("Late");
+        for (handles, acts, sent) in [
+            (true, vec![SAVE, &away, elsewhere, &back, SAVE, SAVE], 1),
+            (false, vec![SAVE, &away, elsewhere, &back, SAVE, SAVE], 1),
+            (true, vec![SAVE, &away, &back, &here, SAVE, SAVE], 2),
+            (
+                true,
+                vec![SAVE, &away, elsewhere, &back, &here, SAVE, SAVE],
+                2,
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.declines_repeats = true;
+            let mut shifts = Window::new(
+                "Shifts",
+                &[(Role::Button, "Save shift"), (Role::Edit, "Note")],
+                &rig.log,
+            );
+            let mut notes = Window::new("Notes pad", &[(Role::Edit, "Body")], &rig.log);
+            (shifts.handle, notes.handle) = (handles.then_some(1), handles.then_some(2));
+            rig.desk.windows = vec![shifts, notes];
+            let mut model = Insists {
+                acts: acts.iter().map(|act| (*act).to_owned()).collect(),
+                next: 0,
+            };
+            let mut planned = task("save the shift and write Early in Notes pad");
+            rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+            assert_eq!(saves(&rig.actions()), sent, "{acts:?}: {:?}", rig.actions());
+        }
+    }
+
+    /// Insists, while what the first action showed goes before the third reply.
+    struct Fades {
+        inner: Insists,
+        note: Rc<RefCell<Option<Live>>>,
+    }
+
+    impl Model for Fades {
+        fn reply<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            if self.inner.next == 1 {
+                *self.note.borrow_mut() = Some(Live::Gone);
+            }
+            self.inner.reply(prompt)
+        }
+    }
+
+    #[test]
+    fn a_note_that_fades_after_a_save_is_not_a_menu_that_closed() {
+        for role in [Role::Button, Role::Other] {
+            let mut rig = Rig::new();
+            rig.declines_repeats = true;
+            rig.desk.windows[0] = Window::new("Shifts", &[(role, "Save shift")], &rig.log);
+            let stored = Rc::new(RefCell::new(None));
+            let window = &mut rig.desk.windows[0];
+            window.menu = Some(("Save shift", &[(Role::Other, "Your changes were stored")]));
+            window.live = Some((9001, stored.clone()));
+            let mut model = Fades {
+                inner: Insists {
+                    acts: vec![SAVE.into(); 6],
+                    next: 0,
+                },
+                note: stored,
+            };
+            let mut planned = task("save the shift");
+            rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+            assert_eq!(rig.actions(), ["click Save shift"], "{role:?}");
+            assert_eq!(asked_to_repeat(&rig.questions), 1);
+        }
+    }
+
+    #[test]
+    fn a_menu_may_be_opened_again_but_the_save_in_it_not_chosen_again() {
+        let mut rig = Rig::new();
+        rig.declines_repeats = true;
+        let controls = &[(Role::Other, "File"), (Role::Other, "Save shift")];
+        rig.desk.windows[0] = Window::new("Shifts", controls, &rig.log);
+        rig.desk.windows[0].opens_menu = Some("File");
+        let file = r#""do":"click","name":"File""#;
+        let mut model = Insists {
+            acts: [file, SAVE]
+                .repeat(4)
+                .iter()
+                .map(|act| (*act).into())
+                .collect(),
+            next: 0,
+        };
+        let mut planned = task("save the shift");
+        rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+        assert_eq!(
+            rig.actions(),
+            ["click File", "click Save shift", "click File"]
+        );
+        assert_eq!(asked_to_repeat(&rig.questions), 1);
+    }
+
+    #[test]
+    fn a_repeat_of_something_risky_shows_and_says_the_risk_and_the_repeat() {
+        for (name, title, yes, risk, said) in [
+            (
+                "Pay now",
+                "Spend money?",
+                "Pay",
+                "This may spend money.",
+                "spend money",
+            ),
+            (
+                "Delete row",
+                "Delete this?",
+                "Delete",
+                "This may delete something.",
+                "delete something",
+            ),
+            (
+                "Send message",
+                "Send this message?",
+                "Send",
+                "This may send something.",
+                "send something",
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new("Shifts", &[(Role::Button, name)], &rig.log);
+            let click = format!(r#""do":"click","name":"{name}""#);
+            let mut model = Insists {
+                acts: vec![click; 3],
+                next: 0,
+            };
+            rig.run(&mut task("do it"), &mut model, true, usize::MAX);
+            let [first, again] = &rig.questions[..] else {
+                panic!("{name}: {:?}", rig.questions);
+            };
+            assert_eq!(first.dialog().reason.as_deref(), Some(risk));
+            let again = again.dialog();
+            assert_eq!((again.title.as_str(), again.kind.yes()), (title, yes));
+            let reason = again.reason.unwrap();
+            assert_eq!(reason, format!("{risk} {REPEATS_ASK}"));
+            let speech = crate::reply_speech::step_question(&reason);
+            assert!(speech.contains(said), "{name}: {speech}");
+            assert!(speech.contains("already did this"), "{name}: {speech}");
+        }
+    }
+
+    #[test]
+    fn no_answer_to_a_repeat_says_the_first_was_sent_and_only_the_repeat_was_not() {
+        for shows in [Shows::Event, Shows::Nothing] {
+            let (actions, questions, ended) = shifts(
+                &["save the shift"],
+                &[SAVE, SAVE, SAVE, REFRESH],
+                shows,
+                Answer::TimedOut,
+            );
+            assert_eq!(actions, ["click Save shift"]);
+            assert_eq!(questions.len(), 1);
+            assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+            for said in [&ended.result.message, &ended.note.unwrap()] {
+                assert!(!said.contains("did not click"), "{said}");
+                assert!(said.contains("did not do this again"), "{said}");
+                assert!(said.contains("already sent"), "{said}");
+                assert!(said.contains("not known"), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_that_was_refused_before_it_was_sent_is_not_one_howl_did() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Shifts", &[(Role::Button, "Save shift")], &rig.log);
+        rig.desk.windows[0].refuses = Some("Save shift");
+        let tries = Rc::new(Cell::new(0));
+        let counted = tries.clone();
+        rig.desk.windows[0].at_action = Some(Rc::new(move || counted.set(counted.get() + 1)));
+        let mut model = Insists {
+            acts: vec![SAVE.into(); 2],
+            next: 0,
+        };
+        rig.run(&mut task("save the shift"), &mut model, false, usize::MAX);
+        assert_eq!(tries.get(), 2);
+        assert!(rig.actions().is_empty() && rig.questions.is_empty());
     }
 
     #[test]
