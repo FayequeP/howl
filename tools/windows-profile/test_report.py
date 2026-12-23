@@ -223,6 +223,7 @@ class RealLoads(unittest.TestCase):
         )
         self.assertEqual(self.problems(4500, 5500, "no_model"), [])
         self.assertEqual(self.problems(1000, 2000, "no_model", session(model_from=99_999)), [])
+        self.assertEqual(self.problems(1000, 2000, "no_model"), [], "it may have released the model and stayed")
 
     def test_an_attempt_whose_model_state_is_unknown_is_measured_and_a_problem(self):
         summary = summarize([session()], [trial(1000, 3000, state="unknown")])

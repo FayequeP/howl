@@ -100,8 +100,7 @@ pub fn trials(
             for case in load() {
                 let made = attempts.iter().any(|attempt| {
                     (attempt.split, &attempt.id) == (case.split, &case.id)
-                        // A second go at a known solution is numbered after every repeat.
-                        && attempt.repeat % plan.repeats == repeat % plan.repeats
+                        && attempt.repeat == repeat
                 });
                 if wanted(case.split) && case.id.contains(&plan.only) && !made {
                     rows.push(json!({

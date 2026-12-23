@@ -1097,7 +1097,11 @@ fn an_attempt_without_a_time_stays_as_one_with_no_window() {
     let mut never_ran = timed("contact-save", 20, false, false, 0);
     never_ran.setup_error = Some("no window".into());
     (never_ran.ended_unix_ms, never_ran.loaded, never_ran.run_ms) = (None, None, 0);
-    for row in exported(&run("local", "off"), &[old, never_ran]) {
+    let mut too_short = timed("contact-save", 30, false, true, 1);
+    too_short.run_ms = 0;
+    let rows = exported(&run("local", "off"), &[old, never_ran, too_short]);
+    assert_eq!(rows[2]["ended_unix_ms"], Value::Null, "nothing to measure");
+    for row in &rows[..2] {
         assert_eq!(row["ended_unix_ms"], Value::Null);
         assert_eq!(row.get("started_unix_ms"), None);
         assert_eq!(row["state"], "unknown");
