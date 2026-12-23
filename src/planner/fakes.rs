@@ -180,6 +180,10 @@ struct Screen {
     /// Controls whose actions the executor reports as performed but which
     /// never change.
     ignored: Vec<ControlId>,
+    /// Checkboxes that go on, indeterminate, off.
+    three_state: Vec<ControlId>,
+    /// Checkboxes the observer sees change but cannot read.
+    unreadable: Vec<ControlId>,
     /// What each act really changed, as the observer would see it.
     changes: Vec<(u32, String)>,
     cost: Duration,
@@ -218,6 +222,8 @@ impl FakeScreen {
                 window: window.into(),
                 controls: rows(controls),
                 ignored: Vec::new(),
+                three_state: Vec::new(),
+                unreadable: Vec::new(),
                 changes: Vec::new(),
                 cost: Duration::ZERO,
                 focus: None,
@@ -238,6 +244,28 @@ impl FakeScreen {
     pub fn ignore(self, control: ControlId) -> Self {
         self.screen.borrow_mut().ignored.push(control);
         self
+    }
+
+    /// This control reads as `value`.
+    pub fn holding(self, control: ControlId, value: &str) -> Self {
+        let mut screen = self.screen.borrow_mut();
+        let rows = &mut screen.controls;
+        let row = rows.iter_mut().find(|row| row.id == control);
+        row.expect("the control is on screen").value = value.into();
+        drop(screen);
+        self
+    }
+
+    /// Each toggle of this checkbox takes it from off to on to indeterminate and back.
+    pub fn three_state(self, control: ControlId) -> Self {
+        self.screen.borrow_mut().three_state.push(control);
+        self
+    }
+
+    /// This checkbox always reads as unknown, though a toggle is seen to change it.
+    pub fn unreadable(self, control: ControlId) -> Self {
+        self.screen.borrow_mut().unreadable.push(control);
+        self.holding(control, "unknown")
     }
 
     /// The observer offers a screenshot of this size every turn, and point actions
@@ -331,6 +359,10 @@ impl FakeScreen {
             format!("exec act {}: {}", action.id, action.op.signature()),
         );
         let mut screen = self.screen.borrow_mut();
+        let listed =
+            |boxes: &[ControlId]| action.op.control().is_some_and(|id| boxes.contains(&id));
+        let three_state = listed(&screen.three_state);
+        let unreadable = listed(&screen.unreadable);
         if let Some(clock) = &self.clock {
             clock.advance(screen.cost);
         }
@@ -380,7 +412,13 @@ impl FakeScreen {
                 format!("{} is {option:?}", row.name)
             }
             (Op::Toggle { .. }, Some(row)) => {
-                row.value = if row.value == "on" { "off" } else { "on" }.into();
+                row.value = match row.value.as_str() {
+                    _ if unreadable => "unknown",
+                    "on" if three_state => "indeterminate",
+                    "on" | "indeterminate" => "off",
+                    _ => "on",
+                }
+                .into();
                 format!("{} is {}", row.name, row.value)
             }
             (Op::Click { .. }, Some(row)) => format!("{} was invoked", row.name),

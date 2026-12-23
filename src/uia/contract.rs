@@ -16,6 +16,30 @@ pub enum Role {
     Other,
 }
 
+/// What a checkbox or switch reads as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toggled {
+    Off,
+    On,
+    Indeterminate,
+}
+
+impl Toggled {
+    pub const ALL: [Self; 3] = [Self::On, Self::Off, Self::Indeterminate];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.name() == name)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeQuality {
     Usable,
@@ -78,6 +102,12 @@ pub trait UiReader {
     /// has no value, it cannot be confirmed not to be a password field, or the read
     /// fails.
     fn value(&mut self, _element: ElementRef) -> Option<String> {
+        None
+    }
+
+    /// Whether a checkbox or switch of the latest snapshot is on right now. `None` when
+    /// the reference is stale, the element has no such state, or the read fails.
+    fn toggled(&mut self, _element: ElementRef) -> Option<Toggled> {
         None
     }
 

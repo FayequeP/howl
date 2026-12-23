@@ -51,7 +51,7 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
   click, with "control": press a button, link, tab, menu, menu item or list item.
   double, with "control": double-click an item, such as a file or a list item, to open it.
   type, with "control" and "text": set a text field to that text.
-  toggle, with "control": flip a checkbox or switch.
+  toggle, with "control" and "to": set a checkbox to "on", "off" or "indeterminate". Without "to" it flips a switch.
   select, with "control" and "option": choose an option in a combo box or list.
   press, with "keys" such as "ctrl+a" or "delete": press keys where the keyboard focus is.
   scroll, with "control" and "lines": scroll; negative lines scroll up.
@@ -69,6 +69,7 @@ Rules:
 - Write a step line, then its one action, then the next step. Keep each step small: one field or one click.
 - A click, double, toggle, select, press, scroll, open, switch, drag or wait ends your reply; the next turn shows the new screen. Only typing can be followed by another step.
 - Use only control ids from the Controls table. A row leaves out an empty value and enabled yes. Role "other" covers menus, menu items, links, tabs and labels.
+- A checkbox's value is what it reads as now: on, off, indeterminate, or unknown when Howl cannot read it.
 - A menu's items are not in the table until the menu is open. To choose one, click the menu; the next turn shows its items to click.
 - A key press goes where the keyboard focus is, such as ctrl+a to select all text in the focused field and delete to delete the selection. Howl sees it work when the window, or the focused text or selection, changes.
 - Use the next ids given. Act ids are never reused.

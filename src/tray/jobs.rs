@@ -27,7 +27,7 @@ use howlpc::{
     core::contract::{Planned, Proceed, Report, Scope, StepOutcome},
     planner::{Clock, Limits, Model, Point, Pointer},
     skills::task::WindowView,
-    uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
+    uia::contract::{Bounds, Element, ElementRef, Snapshot, Toggled, UiEvent, UiEvents, UiReader},
     vision::Frame,
 };
 use serde::{Deserialize, Serialize};
@@ -142,6 +142,10 @@ impl UiReader for Background<'_> {
 
     fn value(&mut self, element: ElementRef) -> Option<String> {
         self.desk.scope().value(element)
+    }
+
+    fn toggled(&mut self, element: ElementRef) -> Option<Toggled> {
+        self.desk.scope().toggled(element)
     }
 
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {

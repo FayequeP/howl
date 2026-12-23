@@ -190,7 +190,22 @@ impl NativeExecutor {
                 is_notepad_save_dialog(self.session.window),
             );
         }
-        let invoke_evidence = if !watch_close
+        // A click on a check box is there to change it, as a toggle is.
+        let toggles = match action.operation {
+            Operation::Toggle => true,
+            Operation::Invoke => unsafe { element.CurrentControlType() }
+                .is_ok_and(|control| control == UIA_CheckBoxControlTypeId),
+            _ => false,
+        };
+        let toggle_evidence = toggles
+            .then(|| {
+                self.session
+                    .prepare_toggle_evidence(&element, receipt.expected)
+            })
+            .flatten();
+        let evidence = if toggle_evidence.is_some() {
+            toggle_evidence
+        } else if !watch_close
             && matches!(action.operation, Operation::Invoke | Operation::DoubleClick)
         {
             self.session
@@ -232,21 +247,21 @@ impl NativeExecutor {
             Ok(false) => false,
             Err(error) => return Err(error),
         };
-        if acted {
-            if let Some(evidence) = invoke_evidence {
-                self.session.watch_invoke(evidence);
+        if !acted {
+            if !route.allows_foreground() {
+                // Nothing focus-safe could carry the action, and the background route may
+                // never take the focus, move the pointer or send keys.
+                return Err(ActionError::NoFocusSafeWay);
             }
-        } else if route.allows_foreground() {
             self.foreground(
                 &element,
                 &action.operation,
                 receipt.expected,
                 route == Route::Drive,
             )?;
-        } else {
-            // Nothing focus-safe could carry the action, and the background route may
-            // never take the focus, move the pointer or send keys.
-            return Err(ActionError::NoFocusSafeWay);
+        }
+        if let Some(evidence) = evidence.filter(|evidence| acted || evidence.is_toggle_state()) {
+            self.session.watch_invoke(evidence);
         }
         Ok(receipt)
     }

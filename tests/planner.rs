@@ -1,6 +1,6 @@
 use howlpc::planner::{
-    ActState, Action, Approval, Boundaries, Clock, Evidence, Impact, Inbox, Limits, ModelError,
-    Observer, Outcome, Snapshot, StepState, Stuck, Task,
+    ActState, Action, Approval, ApprovalRequest, Approver, Boundaries, Clock, Evidence, Impact,
+    Inbox, Limits, ModelError, Observer, Outcome, Snapshot, StepState, Stuck, Task,
     fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, Trace, trace},
     grammar::GRAMMAR,
     notes::{Context, Notes, Recent},
@@ -2834,10 +2834,10 @@ fn notes_leave_the_local_models_system_message_byte_for_byte_as_it_was_before_no
         "I am Fay.",
         &["\"rename report-1.txt\" (done)"],
     )));
-    // The local model's terse system message, without notes: 4,466 bytes.
+    // The local model's terse system message, without notes: 4,637 bytes.
     assert_eq!(
         (plain.system.len(), fingerprint(&plain.system)),
-        (4466, 0x024a_f9e1_96e7_8bfc)
+        (4637, 0x956e_fc98_de7d_12d6)
     );
     assert_eq!(with_notes.system, plain.system);
     assert!(plain.user.starts_with("Instruction 1: Reply to Ravi\n"));
@@ -2846,4 +2846,341 @@ fn notes_leave_the_local_models_system_message_byte_for_byte_as_it_was_before_no
             .user
             .contains("Note for this app (outlook): Sign emails as Fay")
     );
+}
+
+/// A window with one checkbox, control 1, reading as `state`.
+fn one_box(rig: &Rig, state: &str) -> FakeScreen {
+    FakeScreen::new(&rig.trace, "Settings", &[(1, "checkbox", "Dark mode")]).holding(1, state)
+}
+
+/// One reply: step `id`, which sets control 1 to `to`.
+fn set_box(id: u32, to: &str) -> [String; 2] {
+    [
+        format!(r#"{{"step":{id},"goal":"Dark mode is {to}"}}"#),
+        format!(r#"{{"act":{id},"step":{id},"do":"toggle","control":1,"to":"{to}"}}"#),
+    ]
+}
+
+/// A model that sets control 1 to each of `states`, one per reply, then says done.
+fn setting(states: &[&str]) -> impl FnOnce(ScriptedModel) -> ScriptedModel {
+    let replies: Vec<_> = (1..).zip(states).map(|(id, to)| set_box(id, to)).collect();
+    move |model| {
+        replies
+            .iter()
+            .fold(model, |model, [step, act]| model.lines(&[step, act]))
+            .lines(&[r#"{"done":"Dark mode is set."}"#])
+    }
+}
+
+#[test]
+fn a_repeat_of_a_confirmed_checkbox_change_does_not_undo_it() {
+    let mut rig = Rig::new(setting(&["on", "on"]));
+    rig.screen = one_box(&rig, "off");
+    assert_eq!(
+        rig.run(&mut task("Turn on dark mode")),
+        Outcome::Done("Dark mode is set.".into())
+    );
+    assert_eq!(rig.executed().len(), 1);
+    assert_eq!(rig.screen.value(1), "on");
+    assert!(
+        rig.prompt(2)
+            .contains(r#"step 1 done ("Dark mode" is now on)"#),
+        "the plan says what the change came to: {}",
+        rig.prompt(2)
+    );
+    assert!(
+        rig.prompt(3).contains("already on"),
+        "the model is told why nothing was sent: {}",
+        rig.prompt(3)
+    );
+}
+
+#[test]
+fn a_model_that_only_repeats_a_finished_checkbox_change_stops_with_the_box_right() {
+    let mut rig = Rig::new(setting(&["on"; 12]));
+    rig.screen = one_box(&rig, "off");
+    assert!(matches!(
+        rig.run(&mut task("Turn on dark mode")),
+        Outcome::Stuck(Stuck::Repeated { act: 4, .. })
+    ));
+    assert_eq!(rig.executed().len(), 1);
+    assert_eq!(rig.screen.value(1), "on");
+}
+
+#[test]
+fn a_checkbox_already_as_wanted_is_neither_sent_nor_asked_about() {
+    let mut rig = Rig::new(|model| {
+        model.lines(&[
+            r#"{"step":1,"goal":"Dark mode is on"}"#,
+            r#"{"act":1,"step":1,"do":"toggle","control":1,"to":"on","confirm":"Turn it on?"}"#,
+            r#"{"done":"Dark mode is on."}"#,
+        ])
+    });
+    rig.screen = one_box(&rig, "on");
+    assert_eq!(
+        rig.run(&mut task("Turn on dark mode")),
+        Outcome::Done("Dark mode is on.".into())
+    );
+    assert!(rig.executed().is_empty());
+    assert!(
+        !rig.trace
+            .borrow()
+            .iter()
+            .any(|line| line.starts_with("approval")),
+        "{:#?}",
+        rig.trace.borrow()
+    );
+}
+
+#[test]
+fn undoing_a_confirmed_checkbox_change_plays_only_when_the_model_writes_it_again() {
+    let mut rig = Rig::new(setting(&["on", "off"]));
+    rig.screen = one_box(&rig, "off");
+    assert_eq!(
+        rig.run(&mut task("Turn on dark mode")),
+        Outcome::Done("Dark mode is set.".into())
+    );
+    assert_eq!(rig.executed().len(), 1);
+    assert_eq!(rig.screen.value(1), "on");
+    assert!(
+        rig.prompt(3).contains("would undo step 1"),
+        "{}",
+        rig.prompt(3)
+    );
+
+    let mut rig = Rig::new(setting(&["on", "off", "off"]));
+    rig.screen = one_box(&rig, "off");
+    rig.run(&mut task("Leave dark mode off"));
+    assert_eq!(rig.executed().len(), 2, "a deliberate correction");
+    assert_eq!(rig.screen.value(1), "off");
+}
+
+#[test]
+fn a_done_written_with_an_undo_that_was_not_sent_is_not_believed() {
+    let [step, on] = set_box(1, "on");
+    let [next, off] = set_box(2, "off");
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[&step, &on])
+            .lines(&[&next, &off, r#"{"done":"Dark mode is off."}"#])
+            .lines(&[r#"{"done":"Dark mode is on."}"#])
+    });
+    rig.screen = one_box(&rig, "off");
+    assert_eq!(
+        rig.run(&mut task("Turn on dark mode")),
+        Outcome::Done("Dark mode is on.".into())
+    );
+}
+
+#[test]
+fn a_new_instruction_may_change_a_checkbox_back_at_once() {
+    let mut rig = Rig::new(|model| {
+        let [step, on] = set_box(1, "on");
+        let [next, off] = set_box(2, "off");
+        model
+            .lines(&[&step, &on])
+            .lines(&[r#"{"ask":"Anything else?"}"#])
+            .lines(&[&next, &off])
+            .lines(&[r#"{"done":"Dark mode is off."}"#])
+    });
+    rig.screen = one_box(&rig, "off");
+    let mut task = task("Turn on dark mode");
+    rig.run(&mut task);
+    task.instruct("No, turn it off again");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Dark mode is off.".into())
+    );
+    assert_eq!(rig.executed().len(), 2);
+    assert_eq!(rig.screen.value(1), "off");
+}
+
+#[test]
+fn a_three_state_checkbox_is_cycled_to_the_wanted_state() {
+    let [step, first] = set_box(1, "indeterminate");
+    let second = first.replace(r#""act":1"#, r#""act":2"#);
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[&step, &first])
+            .lines(&[&second])
+            .lines(&[r#"{"done":"Some folders are chosen."}"#])
+    });
+    rig.screen = one_box(&rig, "off").three_state(1);
+    assert_eq!(
+        rig.run(&mut task("Set it to partly on")),
+        Outcome::Done("Some folders are chosen.".into())
+    );
+    assert_eq!(rig.executed().len(), 2);
+    assert_eq!(rig.screen.value(1), "indeterminate");
+    assert!(
+        rig.prompt(2).contains("is now on, not indeterminate"),
+        "a change to another state does not finish the step: {}",
+        rig.prompt(2)
+    );
+}
+
+#[test]
+fn a_two_state_checkbox_asked_for_a_third_state_does_not_flip_for_ever() {
+    let mut rig = Rig::new(|model| {
+        (1..=12).fold(model, |model, act| {
+            let [step, line] = set_box(1, "indeterminate");
+            model.lines(&[
+                &step,
+                &line.replace(r#""act":1"#, &format!(r#""act":{act}"#)),
+            ])
+        })
+    });
+    rig.screen = one_box(&rig, "off").hide_focus();
+    assert!(matches!(
+        rig.run(&mut task("Set it to partly on")),
+        Outcome::Stuck(Stuck::Repeated { .. })
+    ));
+    assert_eq!(rig.executed().len(), 4, "twice from each state");
+}
+
+#[test]
+fn an_unreadable_checkbox_is_not_changed_again_unless_another_state_is_wanted() {
+    let mut rig = Rig::new(setting(&["on", "on", "off", "off"]));
+    rig.screen = one_box(&rig, "off").unreadable(1);
+    rig.run(&mut task("Turn on dark mode"));
+    let sent = rig.executed();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains("act 4"), "{sent:?}");
+}
+
+#[test]
+fn an_unreadable_checkbox_is_not_flipped_again_after_other_actions() {
+    let mut rig = Rig::new(|model| {
+        let [step, on] = set_box(1, "on");
+        let [last, again] = set_box(3, "on");
+        model
+            .lines(&[&step, &on])
+            .lines(&[
+                r#"{"step":2,"goal":"Alerts are on"}"#,
+                r#"{"act":2,"step":2,"do":"toggle","control":2,"to":"on"}"#,
+            ])
+            .lines(&[&last, &again])
+            .lines(&[r#"{"done":"Both are on."}"#])
+    });
+    rig.screen = FakeScreen::new(
+        &rig.trace,
+        "Settings",
+        &[(1, "checkbox", "Dark mode"), (2, "checkbox", "Alerts")],
+    )
+    .unreadable(1)
+    .holding(2, "off");
+    rig.run(&mut task("Turn on dark mode and alerts"));
+    assert_eq!(rig.executed().len(), 2, "{:?}", rig.executed());
+    let told = rig.prompt(4);
+    assert!(
+        told.contains(r#"Howl cannot read "Dark mode""#) && !told.contains("already on"),
+        "{told}"
+    );
+    assert!(told.contains("result not checked"), "{told}");
+}
+
+#[test]
+fn a_plain_flip_of_an_unreadable_checkbox_does_not_settle_the_state_asked_for() {
+    let mut rig = Rig::new(|model| {
+        let [step, on] = set_box(1, "on");
+        model
+            .lines(&[&step, &on])
+            .lines(&[
+                r#"{"step":2,"goal":"Dark mode is flipped"}"#,
+                r#"{"act":2,"step":2,"do":"toggle","control":1}"#,
+            ])
+            .lines(&[r#"{"done":"Dark mode is on."}"#])
+    });
+    rig.screen = one_box(&rig, "off").unreadable(1);
+    let mut task = task("Turn on dark mode");
+    rig.run(&mut task);
+    assert_eq!(task.queue().unresolved().count(), 1);
+}
+
+#[test]
+fn a_checkbox_that_can_be_read_again_settles_what_the_change_came_to() {
+    for (reads, settled) in [("on", true), ("off", false)] {
+        let mut rig = Rig::new(|model| {
+            let [step, on] = set_box(1, "on");
+            model
+                .lines(&[&step, &on])
+                .lines(&[r#"{"ask":"Anything else?"}"#])
+                .lines(&[r#"{"done":"Dark mode is on."}"#])
+        });
+        rig.screen = one_box(&rig, "off").unreadable(1);
+        let mut task = task("Turn on dark mode");
+        rig.run(&mut task);
+        assert_eq!(task.queue().unresolved().count(), 1);
+        rig.screen = rig.screen.clone().holding(1, reads);
+        task.instruct("No, that is all");
+        rig.run(&mut task);
+        assert_eq!(task.queue().unresolved().count() == 0, settled, "{reads}");
+        assert_eq!(rig.executed().len(), 1);
+    }
+}
+
+#[test]
+fn a_click_on_a_readable_checkbox_is_turned_into_a_choice_of_state() {
+    let click = r#"{"act":1,"step":1,"do":"click","control":1}"#;
+    let step = r#"{"step":1,"goal":"Dark mode is on"}"#;
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[step, click])
+            .lines(&[r#"{"ask":"Which state?"}"#])
+    });
+    rig.screen = one_box(&rig, "off");
+    rig.run(&mut task("Turn on dark mode"));
+    assert!(rig.executed().is_empty());
+    assert!(
+        rig.prompt(2).contains(r#"use toggle with "to""#),
+        "{}",
+        rig.prompt(2)
+    );
+
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[step, click])
+            .lines(&[r#"{"done":"Clicked."}"#])
+    });
+    rig.screen = one_box(&rig, "off").unreadable(1);
+    rig.run(&mut task("Turn on dark mode"));
+    assert_eq!(
+        rig.executed().len(),
+        1,
+        "one Howl cannot read may be clicked"
+    );
+}
+
+/// Approves, once the user has turned control 1 on by hand.
+struct TurnsItOnFirst(FakeScreen);
+
+impl Approver for TurnsItOnFirst {
+    fn approve(&mut self, _: &ApprovalRequest) -> Approval {
+        self.0 = self.0.clone().holding(1, "on");
+        Approval::Approved
+    }
+}
+
+#[test]
+fn a_checkbox_the_user_sets_while_asked_is_left_as_it_is() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Dark mode is on"}"#,
+                r#"{"act":1,"step":1,"do":"toggle","control":1,"to":"on","confirm":"Turn it on?"}"#,
+            ])
+            .lines(&[r#"{"done":"Dark mode is on."}"#])
+    });
+    rig.screen = one_box(&rig, "off");
+    let outcome = task("Turn on dark mode").run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut rig.screen.clone(),
+        observer: &mut rig.screen.clone(),
+        approver: &mut TurnsItOnFirst(rig.screen.clone()),
+        inbox: rig.inbox.as_mut(),
+        clock: &rig.clock,
+    });
+    assert_eq!(outcome, Outcome::Done("Dark mode is on.".into()));
+    assert!(rig.executed().is_empty(), "{:?}", rig.executed());
+    assert_eq!(rig.screen.value(1), "on");
 }

@@ -10,7 +10,7 @@ use crate::{
     core::contract::Scope,
     uia::{
         NativeUi, NativeUiEvents,
-        contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
+        contract::{Bounds, Element, ElementRef, Snapshot, Toggled, UiEvent, UiEvents, UiReader},
     },
 };
 use std::{
@@ -293,6 +293,10 @@ impl UiReader for WindowScope {
 
     fn value(&mut self, element: ElementRef) -> Option<String> {
         self.reader.value(element)
+    }
+
+    fn toggled(&mut self, element: ElementRef) -> Option<Toggled> {
+        self.reader.toggled(element)
     }
 
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {

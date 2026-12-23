@@ -59,6 +59,9 @@ pub struct Act {
     pub aim: Option<Aim>,
     /// Whether it was seen to open a dialog.
     pub opened: bool,
+    /// Whether it changed a checkbox whose state could not be read afterwards, so nothing
+    /// shows that it came to the state it asked for.
+    pub unread: bool,
 }
 
 /// What may happen next.
@@ -233,6 +236,15 @@ impl StepQueue {
                 {
                     return Err(format!("control {control} is not in the controls table"));
                 }
+                if let Op::Click { control } | Op::Double { control } = action.op
+                    && table
+                        .control(control)
+                        .is_some_and(|row| row.toggled().is_some())
+                {
+                    return Err(format!(
+                        "control {control} is a checkbox; use toggle with \"to\" to say which state it should be in"
+                    ));
+                }
                 match self.step(step).map(|step| step.state.clone()) {
                     None => self.steps.push(Step {
                         id: step,
@@ -272,6 +284,7 @@ impl StepQueue {
                     state: ActState::Queued,
                     aim: None,
                     opened: false,
+                    unread: false,
                 });
                 Ok(())
             }
@@ -396,9 +409,16 @@ impl StepQueue {
             .filter(|act| !matches!(act.state, ActState::Verified(_)))
     }
 
-    /// The clicks and key presses Howl sent whose result nothing shows, in the order they
-    /// were sent, whether they were seen to respond or not. Cancelling or rewriting their
-    /// step does not take them back, and only what [`settles`] says makes one good.
+    /// Whether any action was handed to the executor, whatever came of it: a toggle whose
+    /// checkbox already reads as wanted is confirmed without it.
+    pub fn sent_any(&self) -> bool {
+        !self.sent.is_empty()
+    }
+
+    /// The clicks, key presses and checkbox changes Howl sent whose result nothing shows,
+    /// in the order they were sent, whether they were seen to respond or not. Cancelling or
+    /// rewriting their step does not take them back, and only what [`settles`] says makes
+    /// one good.
     pub fn unresolved(&self) -> impl DoubleEndedIterator<Item = &Act> {
         self.sent.iter().enumerate().filter_map(|(at, id)| {
             let act = self.act(*id)?;
@@ -406,7 +426,7 @@ impl StepQueue {
                 .iter()
                 .filter_map(|id| self.act(*id))
                 .any(|later| settles(act, later));
-            (act.action.op.only_seen_to_respond() && !settled).then_some(act)
+            ((act.action.op.only_seen_to_respond() || act.unread) && !settled).then_some(act)
         })
     }
 
@@ -477,6 +497,30 @@ impl StepQueue {
         }
     }
 
+    /// Note that nothing could read what the checkbox changed by action `id` came to.
+    pub fn leave_unread(&mut self, id: ActId) {
+        if let Some(act) = self.act_mut(id) {
+            act.unread = true;
+        }
+    }
+
+    /// Confirm the checkbox changes that `screen` shows came to the state they asked for,
+    /// now that it can be read.
+    pub fn read(&mut self, screen: &Snapshot) {
+        for act in self.acts.iter_mut().filter(|act| act.unread) {
+            if let Op::Toggle {
+                control,
+                to: Some(to),
+            } = act.action.op
+                && let Some(row) = screen.control(control)
+                && row.toggled() == Some(to)
+            {
+                act.unread = false;
+                act.state = ActState::Verified(format!("\"{}\" is now {}", row.name, to.name()));
+            }
+        }
+    }
+
     /// Confirm an action Howl could see only later, such as an inspect once its
     /// screenshot was shown: its step continues as if it had been confirmed at once. When
     /// the actions after it were dropped meanwhile, the step is held for them instead.
@@ -529,7 +573,8 @@ impl StepQueue {
         }
     }
 
-    /// Drop a queued action planned for a screen that did not come. A step left with
+    /// Drop a queued action planned for a screen that did not come, or that would undo
+    /// what the task just did. A step left with
     /// no actions is cancelled.
     pub fn drop_guess(&mut self, id: ActId) {
         let Some(act) = self.act_mut(id).filter(|act| act.state == ActState::Queued) else {
@@ -716,7 +761,9 @@ const RETRY_REACH: u32 = 16;
 /// neighbour a few pixels further is a different target.
 const CONTAINER_REACH: u32 = 4;
 
-/// Whether `later` shows what `act`, a click or key press, was for, or speaks for it.
+/// Whether `later` shows what `act`, a click, key press or checkbox change, was for, or
+/// speaks for it. A later change of the same checkbox to a state speaks for the earlier
+/// ones.
 /// Text read back from the very field a click was on does, and so does a focus or text
 /// seen after a key that only moves the focus or selection. The same action done again
 /// and seen to respond speaks for one that showed nothing: it is unresolved itself. A
@@ -732,6 +779,13 @@ fn settles(act: &Act, later: &Act) -> bool {
                 control: typed_in, ..
             },
         ) => control == typed_in,
+        (
+            Op::Toggle { control, .. },
+            Op::Toggle {
+                control: again,
+                to: Some(_),
+            },
+        ) => control == again,
         (press, Op::Type { .. } | Op::Focus { .. }) if press.only_navigates() => true,
         (sent, again) => {
             !matches!(act.state, ActState::Verified(_)) && sent.signature() == again.signature()

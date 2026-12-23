@@ -56,7 +56,8 @@ use howlpc::{
         task::{AppRef, WindowView, process_stem},
     },
     uia::contract::{
-        Bounds, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader,
+        Bounds, Element, ElementRef, Role, Snapshot, Toggled, TreeQuality, UiEvent, UiEvents,
+        UiReader,
     },
     verification::{EventVerifier, contract::Verification},
     vision::{self, Area, Frame, View},
@@ -1106,9 +1107,15 @@ impl State<'_, '_> {
         let window_id = scope.window_id();
         self.saw_windows([&window]);
         let desk = &mut *self.desk;
-        let rows = self
+        let mut rows = self
             .ids
             .assign(&snapshot, &mut |element| desk.identity(element));
+        for (reference, control) in &mut rows {
+            if control.role == role_name(Role::Checkbox) {
+                let state = desk.scope().toggled(*reference);
+                control.value = state.map_or("unknown", Toggled::name).into();
+            }
+        }
         self.version += 1;
         let refs = rows
             .iter()
@@ -1905,6 +1912,7 @@ impl State<'_, '_> {
             log_control: log_control.clone(),
             model_note: action.confirm.clone(),
             halt: None,
+            already: None,
             waited_at: None,
             last,
             typed,
@@ -1963,6 +1971,7 @@ impl State<'_, '_> {
         if let Some(halt) = operator.halt {
             self.halt = Some(halt);
         }
+        let already = operator.already;
         // Named in the log's masked words: the end notice must not echo typed text.
         let step_name = operator.log_description;
         self.typed = before;
@@ -1971,6 +1980,14 @@ impl State<'_, '_> {
         if report.outcome == StepOutcome::ActionFailed(ActionError::NoFocusSafeWay) {
             self.halt = Some(Halt::NeedsScreen(step_name));
             return Execution::Failed(NEEDS_SCREEN.into());
+        }
+        if let Some(state) = already {
+            let name = report.target.map(|element| element.name);
+            return Execution::AlreadySet(format!(
+                "\"{}\" is already {}",
+                name.unwrap_or_default(),
+                state.name()
+            ));
         }
         let typed_text = match &action.op {
             Op::Type { text, .. } => Some(text.as_str()),
@@ -2063,6 +2080,8 @@ struct TaskOperator<'a, 'p> {
     model_note: Option<String>,
     /// Why the task stops after the user did not say yes.
     halt: Option<Halt>,
+    /// What the checkbox read as when it was left alone because that is what was asked.
+    already: Option<Toggled>,
     /// How many times the command had waited for the user when this step's first
     /// outline started: only a wait after that means the screen may have changed under
     /// it. Taken once, because a drag outlines twice and a pause during the first
@@ -2268,6 +2287,12 @@ impl Operator for TaskOperator<'_, '_> {
             Some(Answer::Approved) => AfterWait::Approved,
             _ => AfterWait::Stop,
         }
+    }
+
+    fn already_set(&mut self, reads: Toggled) -> bool {
+        let set = matches!(self.action.op, Op::Toggle { to: Some(to), .. } if to == reads);
+        self.already = set.then_some(reads);
+        set
     }
 }
 
@@ -3754,10 +3779,7 @@ fn ended(
         .iter()
         .filter(|step| step.state == StepState::Done)
         .count();
-    let executed_any = queue
-        .acts()
-        .iter()
-        .any(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified));
+    let executed_any = queue.sent_any();
     // A point action sent with no change seen, or held and never sent, stays unconfirmed,
     // even if its step was cancelled afterwards, unless a later action of its step had a
     // confirmed effect. So does the last action sent, of any kind, when it showed no change
@@ -4588,7 +4610,7 @@ mod tests {
             SystemClock,
             fakes::{ScriptedModel, trace},
         },
-        uia::contract::{ChangeKind, Element, UiEvent, UiEvents, UiReader},
+        uia::contract::{ChangeKind, Element, Toggled, UiEvent, UiEvents, UiReader},
     };
     use std::{
         cell::{Cell, RefCell},
@@ -4642,6 +4664,16 @@ mod tests {
         cold: Vec<TreeQuality>,
         /// Text a control already holds, by identity; every other control is empty.
         texts: Vec<(i32, String)>,
+        /// What each checkbox reads as, by identity; the state of every other control
+        /// is unreadable.
+        toggled: Vec<(i32, Toggled)>,
+        /// The states a toggle goes through, in order.
+        cycle: &'static [Toggled],
+        /// How many more toggles the state of `toggled` can be read for: none left, and
+        /// it is unreadable though it still changes.
+        reads_for: usize,
+        /// The state the user gives the first control by hand, read at once.
+        by_hand: Option<Rc<Cell<Option<Toggled>>>>,
         /// What every control holds now, read at each look, and unreadable when `None`;
         /// unset, `texts` decides.
         live_value: Option<Rc<RefCell<Option<String>>>>,
@@ -4675,6 +4707,8 @@ mod tests {
     enum Live {
         Renamed(String),
         Gone,
+        /// The user sets the checkbox by hand.
+        Set(Toggled),
     }
 
     impl Window {
@@ -4700,6 +4734,10 @@ mod tests {
                 menu: None,
                 cold: Vec::new(),
                 texts: Vec::new(),
+                toggled: Vec::new(),
+                cycle: &[Toggled::Off, Toggled::On],
+                reads_for: usize::MAX,
+                by_hand: None,
                 live_value: None,
                 focus: None,
                 typing_fails_after_delivery: false,
@@ -4711,6 +4749,12 @@ mod tests {
                 pixels: None,
                 live: None,
                 at_action: None,
+            }
+        }
+
+        fn apply_by_hand(&mut self) {
+            if let Some(state) = self.by_hand.as_ref().and_then(|hand| hand.take()) {
+                self.toggled[0].1 = state;
             }
         }
 
@@ -4736,6 +4780,7 @@ mod tests {
                         }
                     }
                     Live::Gone => self.controls.retain(|(id, ..)| *id != *at),
+                    Live::Set(state) => self.toggled = vec![(*at, state)],
                 }
             }
             if self.version > 1
@@ -4791,6 +4836,16 @@ mod tests {
             )
         }
 
+        fn toggled(&mut self, element: ElementRef) -> Option<Toggled> {
+            self.apply_by_hand();
+            if self.reads_for == 0 {
+                return None;
+            }
+            let (id, ..) = self.at(element)?;
+            let (_, state) = self.toggled.iter().find(|(box_id, _)| box_id == id)?;
+            Some(*state)
+        }
+
         fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
             self.at(element).map(|(id, ..)| vec![*id])
         }
@@ -4817,6 +4872,7 @@ mod tests {
 
         fn execute(&mut self, action: &UiAction, route: Route) -> Result<Receipt, ActionError> {
             self.routes.push(route);
+            self.apply_by_hand();
             if let Some(at_action) = &self.at_action {
                 at_action();
             }
@@ -4845,6 +4901,14 @@ mod tests {
                 let id = *id;
                 self.texts.retain(|(holder, _)| *holder != id);
                 self.texts.push((id, text.clone()));
+            }
+            if matches!(action.operation, Operation::Toggle | Operation::Invoke)
+                && let Some(&(id, ..)) = self.at(action.target)
+                && let Some((_, state)) = self.toggled.iter_mut().find(|(at, _)| *at == id)
+            {
+                let at = self.cycle.iter().position(|at| at == state);
+                *state = self.cycle[at.map_or(0, |at| (at + 1) % self.cycle.len())];
+                self.reads_for = self.reads_for.saturating_sub(1);
             }
             self.log.borrow_mut().push(format!("{verb} {name}"));
             if self.typing_fails_after_delivery
@@ -18397,6 +18461,423 @@ mod tests {
         assert_eq!(rig.questions.len(), 1);
         assert_eq!(rig.questions[0].reason, Impact::Permissions.reason());
         assert!(rig.actions().is_empty());
+    }
+
+    #[test]
+    fn the_model_sees_what_each_checkbox_reads_as() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Settings",
+            &[
+                (Role::Checkbox, "Dark mode"),
+                (Role::Checkbox, "Notifications"),
+                (Role::Checkbox, "All folders"),
+                (Role::Checkbox, "Sync"),
+                (Role::Button, "Save"),
+            ],
+            &rig.log,
+        );
+        let first = rig.desk.windows[0].controls[0].0;
+        rig.desk.windows[0].toggled = vec![
+            (first, Toggled::On),
+            (first + 1, Toggled::Off),
+            (first + 2, Toggled::Indeterminate),
+        ];
+        let mut model = model(&[&[r#"{"ask":"Which one?"}"#]]);
+        rig.run(&mut task("change a setting"), &mut model, true, usize::MAX);
+        assert!(
+            model.prompts[0].user.contains(
+                "1|checkbox|Dark mode|on\n\
+                 2|checkbox|Notifications|off\n\
+                 3|checkbox|All folders|indeterminate\n\
+                 4|checkbox|Sync|unknown\n\
+                 5|button|Save\n"
+            ),
+            "{}",
+            model.prompts[0].user
+        );
+    }
+
+    #[test]
+    fn a_checkbox_is_changed_once_and_a_repeat_leaves_it_as_wanted() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Settings", &[(Role::Checkbox, "Dark mode")], &rig.log);
+        let id = rig.desk.windows[0].controls[0].0;
+        rig.desk.windows[0].toggled = vec![(id, Toggled::Off)];
+        let mut first = model(&[
+            &[r#"{"act":1,"step":1,"do":"toggle","control":1,"to":"on"}"#],
+            &[r#"{"act":2,"step":2,"do":"toggle","control":1,"to":"on"}"#],
+            &[r#"{"done":"Dark mode is on."}"#],
+        ]);
+        let ended = rig.run(&mut task("turn on dark mode"), &mut first, true, usize::MAX);
+        assert_eq!(rig.actions(), ["Toggle Dark mode"]);
+        assert_eq!(rig.desk.windows[0].toggled, [(id, Toggled::On)]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+
+        let mut again = model(&[&[
+            r#"{"act":1,"step":1,"do":"toggle","control":1,"to":"on"}"#,
+            r#"{"ask":"Anything else?"}"#,
+        ]]);
+        let ended = rig.run(&mut task("turn on dark mode"), &mut again, true, usize::MAX);
+        assert_eq!(rig.actions().len(), 1, "it was on already");
+        assert!(!ended.result.executed_any, "this task sent nothing");
+    }
+
+    /// A window whose first control, "Dark mode", is a `role` in this `state`.
+    fn switch_rig(role: Role, state: Toggled) -> Rig {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Settings",
+            &[(role, "Dark mode"), (Role::Button, "Apply")],
+            &rig.log,
+        );
+        let id = rig.desk.windows[0].controls[0].0;
+        rig.desk.windows[0].toggled = vec![(id, state)];
+        rig
+    }
+
+    const SET_ON: &str = r#"{"act":1,"step":1,"do":"toggle","control":1,"to":"on"}"#;
+    const SET_ON_AGAIN: &str = r#"{"act":2,"step":2,"do":"toggle","control":1,"to":"on"}"#;
+    const IS_ON: &str = r#"{"done":"Dark mode is on."}"#;
+
+    #[test]
+    fn a_checkbox_whose_new_state_cannot_be_read_is_changed_once_and_not_called_done() {
+        use Toggled::{Indeterminate, Off, On};
+        type Setup = fn(&mut Window);
+        let cases: [(&str, Toggled, Setup, Toggled); 3] = [
+            ("never readable", On, |window| window.reads_for = 0, Off),
+            (
+                "mixed, then unreadable",
+                Off,
+                |window| {
+                    window.cycle = &[Off, Indeterminate, On];
+                    window.reads_for = 1;
+                },
+                Indeterminate,
+            ),
+            (
+                "gone",
+                Off,
+                |window| window.remove_first_after_action = true,
+                On,
+            ),
+        ];
+        for (name, state, set_up, left) in cases {
+            let mut rig = switch_rig(Role::Checkbox, state);
+            set_up(&mut rig.desk.windows[0]);
+            let mut model = if name == "gone" {
+                model(&[&[SET_ON], &[IS_ON]])
+            } else {
+                model(&[&[SET_ON], &[SET_ON_AGAIN], &[IS_ON]])
+            };
+            let ended = rig.run(&mut task("turn on dark mode"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions(), ["Toggle Dark mode"], "{name}");
+            assert_eq!(rig.desk.windows[0].toggled[0].1, left, "{name}");
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(Verification::Unknown),
+                "{name}: {}",
+                ended.result.message
+            );
+            for prompt in &model.prompts {
+                assert!(
+                    !prompt.user.contains("is already on") && !prompt.user.contains("step 1 done"),
+                    "{name}: {}",
+                    prompt.user
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_readable_checkbox_that_goes_through_mixed_is_taken_on_to_the_wanted_state() {
+        let mut rig = switch_rig(Role::Checkbox, Toggled::Off);
+        rig.desk.windows[0].cycle = &[Toggled::Off, Toggled::Indeterminate, Toggled::On];
+        let mut model = model(&[
+            &[SET_ON],
+            &[r#"{"act":2,"step":1,"do":"toggle","control":1,"to":"on"}"#],
+            &[IS_ON],
+        ]);
+        let ended = rig.run(&mut task("turn on dark mode"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions().len(), 2);
+        assert_eq!(rig.desk.windows[0].toggled[0].1, Toggled::On);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified),
+            "{}",
+            ended.result.message
+        );
+    }
+
+    #[test]
+    fn a_switch_shown_as_a_button_is_not_turned_off_by_asking_for_on() {
+        for (state, sent, confirmed) in [
+            (Toggled::On, 0, Verification::Verified),
+            (Toggled::Off, 1, Verification::Unknown),
+        ] {
+            let mut rig = switch_rig(Role::Button, state);
+            let mut model = model(&[&[SET_ON], &[SET_ON_AGAIN], &[IS_ON]]);
+            let ended = rig.run(&mut task("turn on dark mode"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions().len(), sent, "{state:?}");
+            assert_eq!(rig.desk.windows[0].toggled[0].1, Toggled::On, "{state:?}");
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(confirmed),
+                "{state:?}: {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkbox_the_user_sets_during_preview_is_left_as_it_is() {
+        for set in [true, false] {
+            let mut rig = switch_rig(Role::Checkbox, Toggled::Off);
+            let live = changes_while_waiting(&mut rig, 0);
+            let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+            let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let lines = logged.clone();
+            controls
+                .log
+                .watch(std::sync::Arc::new(move |entry: &Entry| {
+                    lines.lock().unwrap().push(entry.line());
+                }));
+            let (ended, questions, _) = preview_run(
+                &mut rig,
+                &mut task("turn on dark mode"),
+                &mut model(&[&[SET_ON], &[IS_ON]]),
+                Answer::Declined,
+                &controls,
+                go_after(|| {
+                    if set {
+                        *live.borrow_mut() = Some(Live::Set(Toggled::On));
+                    }
+                }),
+            );
+            assert_eq!(rig.actions().len(), usize::from(!set), "set: {set}");
+            assert_eq!(rig.desk.windows[0].toggled[0].1, Toggled::On, "set: {set}");
+            assert!(questions.is_empty(), "{questions:?}");
+            assert_eq!(ended.result.executed_any, !set);
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(Verification::Verified),
+                "{}",
+                ended.result.message
+            );
+            assert_eq!(
+                logged
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line.contains("stopped before acting")),
+                set,
+                "{logged:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkbox_set_while_the_question_after_go_is_open_is_left_as_it_is() {
+        for set in [true, false] {
+            let mut rig = switch_rig(Role::Checkbox, Toggled::Off);
+            let live = changes_while_waiting(&mut rig, 0);
+            let hand = Rc::new(Cell::new(None));
+            rig.desk.windows[0].by_hand = Some(hand.clone());
+            let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
+            let (ended, questions, _) = preview_run_asking(
+                &mut rig,
+                &mut task("turn on dark mode"),
+                &mut model(&[&[SET_ON], &[r#"{"ask":"Anything else?"}"#]]),
+                &controls,
+                go_on_every(1, || {
+                    *live.borrow_mut() = Some(Live::Renamed("Camera".into()));
+                }),
+                |_| {
+                    hand.set(set.then_some(Toggled::On));
+                    Some(Answer::Approved)
+                },
+            );
+            assert_eq!(questions.len(), 1, "a switch that became one that asks");
+            assert_eq!(rig.actions().len(), usize::from(!set), "set: {set}");
+            assert_eq!(rig.desk.windows[0].toggled[0].1, Toggled::On, "set: {set}");
+            assert_eq!(ended.result.executed_any, !set);
+        }
+    }
+
+    #[test]
+    fn a_checkbox_set_while_howl_says_it_needs_the_screen_is_left_as_it_is() {
+        for set in [true, false] {
+            let mut rig = switch_rig(Role::Checkbox, Toggled::Off);
+            let hand = Rc::new(Cell::new(None));
+            rig.desk.windows[0].by_hand = Some(hand.clone());
+            rig.desk.windows[0].refuses_background = true;
+            let ended = run(
+                &mut task("turn on dark mode"),
+                &mut model(&[&[SET_ON], &[IS_ON]]),
+                &mut rig.desk,
+                People {
+                    presenter: &mut SetsItAtNotice(set.then_some(hand)),
+                    ask: &mut |_| Some(Answer::Declined),
+                    log: &|_| {},
+                    stopped: &|| false,
+                    model_on: &|| true,
+                },
+                &mut (),
+                &CorrectionLine::default(),
+                &SystemClock::default(),
+                Duration::from_millis(50),
+            );
+            assert_eq!(rig.actions().len(), usize::from(!set), "set: {set}");
+            assert_eq!(rig.desk.windows[0].toggled[0].1, Toggled::On, "set: {set}");
+            assert_eq!(ended.result.executed_any, !set);
+        }
+    }
+
+    /// Lets every action run; the user sets the checkbox while the notice that Howl needs
+    /// the screen is up.
+    struct SetsItAtNotice(Option<Rc<Cell<Option<Toggled>>>>);
+
+    impl Presenter for SetsItAtNotice {
+        fn waits(&self) -> u64 {
+            0
+        }
+        fn needs_screen(
+            &mut self,
+            _planned: &Planned<'_>,
+            _window: Option<&str>,
+            _typed: &Typed,
+        ) -> Proceed {
+            if let Some(hand) = &self.0 {
+                hand.set(Some(Toggled::On));
+            }
+            Proceed::Act
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn paused(&self) -> bool {
+            false
+        }
+        fn about_to_act(&mut self, _: &Preview) -> Proceed {
+            Proceed::Act
+        }
+    }
+
+    #[test]
+    fn a_checkbox_change_that_missed_the_wanted_state_still_counts_as_run() {
+        for (to, sent) in [("indeterminate", 1), ("off", 0)] {
+            let mut rig = switch_rig(Role::Checkbox, Toggled::Off);
+            let set = SET_ON.replace(r#""to":"on""#, &format!(r#""to":"{to}""#));
+            let ended = rig.run(
+                &mut task("set dark mode"),
+                &mut model(&[&[&set]]),
+                true,
+                usize::MAX,
+            );
+            assert_eq!(rig.actions().len(), sent, "{to}");
+            assert_eq!(ended.result.executed_any, sent == 1, "{to}");
+            assert_eq!(
+                ended.result.message.contains(NOTHING_RUN),
+                sent == 0,
+                "{to}: {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_instruction_after_the_user_switched_it_back_is_carried_out() {
+        for (name, role, reads_for, confirmed) in [
+            ("unreadable", Role::Checkbox, 0, Verification::Unknown),
+            ("button", Role::Button, usize::MAX, Verification::Unknown),
+            (
+                "readable",
+                Role::Checkbox,
+                usize::MAX,
+                Verification::Verified,
+            ),
+        ] {
+            let mut rig = switch_rig(role, Toggled::Off);
+            rig.desk.windows[0].reads_for = reads_for;
+            let mut plan = task("turn on dark mode");
+            let mut first = model(&[&[SET_ON], &[r#"{"ask":"What next?"}"#]]);
+            assert!(rig.run(&mut plan, &mut first, true, usize::MAX).asked);
+            rig.desk.windows[0].toggled[0].1 = Toggled::Off;
+            plan.instruct("I switched it off. Turn it back on.");
+            let mut second = model(&[
+                &[SET_ON_AGAIN],
+                &[r#"{"act":3,"step":3,"do":"toggle","control":1,"to":"on"}"#],
+                &[IS_ON],
+            ]);
+            let ended = rig.run(&mut plan, &mut second, true, usize::MAX);
+            assert_eq!(rig.actions().len(), 2, "{name}: once for each instruction");
+            assert_eq!(rig.desk.windows[0].toggled[0].1, Toggled::On, "{name}");
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(confirmed),
+                "{name}: {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkbox_that_is_already_set_leaves_the_look_after_a_click_as_it_was() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Settings",
+            &[(Role::Checkbox, "Dark mode"), (Role::Button, "Apply")],
+            &rig.log,
+        );
+        let id = rig.desk.windows[0].controls[0].0;
+        rig.desk.windows[0].toggled = vec![(id, Toggled::Off)];
+        let mut model = model(&[
+            &[r#"{"act":1,"step":1,"do":"click","control":2}"#],
+            &[r#"{"act":2,"step":2,"do":"toggle","control":1,"to":"on"}"#],
+            &[r#"{"act":3,"step":3,"do":"toggle","control":1,"to":"on"}"#],
+            &[r#"{"act":4,"step":4,"do":"click","control":2}"#],
+            &[r#"{"cancel":4}"#, r#"{"done":"Dark mode is applied."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("turn on dark mode and apply"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions(), ["click Apply", "Toggle Dark mode"]);
+        assert!(
+            model.prompts[4]
+                .user
+                .contains("act 1 was sent and its result is not known yet"),
+            "the second click still waits for a look: {}",
+            model.prompts[4].user
+        );
+        assert_eq!(rig.desk.windows[0].toggled, [(id, Toggled::On)]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "a set checkbox does not vouch for the click"
+        );
+    }
+
+    #[test]
+    fn a_repeated_click_on_a_checkbox_howl_cannot_read_waits_for_a_look() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Settings", &[(Role::Checkbox, "Sync")], &rig.log);
+        let mut model = model(&[
+            &[r#"{"act":1,"step":1,"do":"click","control":1}"#],
+            &[r#"{"act":2,"step":2,"do":"click","control":1}"#],
+            &[r#"{"cancel":2}"#, r#"{"done":"Sync is on."}"#],
+        ]);
+        let ended = rig.run(&mut task("turn on sync"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["click Sync"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
     }
 
     #[test]

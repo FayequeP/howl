@@ -13,7 +13,7 @@ use crate::{
         typing_impact, with_typing,
     },
     skills::contract::{ReplayResolution, Skill, SkillReplayer, SkillStep},
-    uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
+    uia::contract::{Bounds, Element, ElementRef, Snapshot, Toggled, UiEvent, UiEvents, UiReader},
     verification::contract::Verification,
 };
 use contract::{
@@ -370,6 +370,12 @@ impl InstructionLoop<'_> {
             return report;
         }
 
+        if self.already_set(&proposal.action) {
+            report.bounds = bounds;
+            report.outcome = StepOutcome::Stopped;
+            return report;
+        }
+
         self.scope.before_action(&proposal.action, element);
         self.scope.discard_pending();
         let planned = planned(element, &proposal, bounds, report.approved);
@@ -399,6 +405,12 @@ impl InstructionLoop<'_> {
             None => {
                 let window = self.scope.window_process();
                 match self.operator.needs_screen(&planned, window.as_deref()) {
+                    // The user may have set it while the notice was up.
+                    Proceed::Act if self.already_set(&proposal.action) => {
+                        report.bounds = bounds;
+                        report.outcome = StepOutcome::Stopped;
+                        return report;
+                    }
                     Proceed::Act => self
                         .scope
                         .execute(&proposal.action, Route::ForegroundAllowed),
@@ -458,6 +470,15 @@ impl InstructionLoop<'_> {
         self.operator.stage(Stage::Verified(verification));
         report.outcome = StepOutcome::Completed(verification);
         report
+    }
+
+    /// Whether `action` is a toggle whose control reads as the operator wants it now.
+    fn already_set(&mut self, action: &Action) -> bool {
+        action.operation == Operation::Toggle
+            && self
+                .scope
+                .toggled(action.target)
+                .is_some_and(|reads| self.operator.already_set(reads))
     }
 }
 
@@ -803,6 +824,10 @@ impl UiReader for SplitScope<'_> {
 
     fn value(&mut self, element: ElementRef) -> Option<String> {
         self.reader.value(element)
+    }
+
+    fn toggled(&mut self, element: ElementRef) -> Option<Toggled> {
+        self.reader.toggled(element)
     }
 
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {

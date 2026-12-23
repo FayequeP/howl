@@ -456,8 +456,12 @@ showing minutes, is not left out, and its change after the action can be taken
 as the action's effect. If the two readings do not list the same number of
 controls, the other controls' text is not used as evidence. A typed value
 also counts when the field reads back as exactly that text and did not hold it
-before. With no matching event or observed change the result stays
-`Unverified (Unknown)`, even if the change is visible.
+before. A toggle, or a click on a check box, counts only when that control's own
+state reads differently than just before; events are used only when the state
+cannot be read first. The planner sees each check box as on, off,
+indeterminate or unknown and names the state it wants, so asking again for a
+state the box already has sends nothing. With no matching event or observed
+change the result stays `Unverified (Unknown)`, even if the change is visible.
 
 On an interactive Windows desktop, `cargo run --locked --example drive_notepad`
 opens a new Notepad process and tries to write into its editor, through UI
