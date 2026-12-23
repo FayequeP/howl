@@ -57,7 +57,7 @@ fn name(split: Split, id: &str) -> String {
 }
 
 /// One JSON line for each attempt of one run at a task, or with `controls` at a control.
-/// An attempt that was planned and is not in the record gets a line without a result.
+/// An attempt that the run had to make and is not in the record gets a line without a result.
 pub fn trials(
     run: &Run,
     attempts: &[Attempt],
@@ -89,7 +89,12 @@ pub fn trials(
             "label": label, "case": name(attempt.split, &attempt.id), "state": state,
             "ended_unix_ms": null, "verified": verified(case, attempt),
         });
-        if let Some(ended) = attempt.ended_unix_ms.filter(|_| attempt.run_ms > 0) {
+        if matches!(state, "cold" | "after_idle") {
+            row["model_expected"] = json!(true);
+        }
+        // An attempt the harness failed is no measurement, even if Howl had answered.
+        let timed = attempt.run_ms > 0 && attempt.setup_error.is_none();
+        if let Some(ended) = attempt.ended_unix_ms.filter(|_| timed) {
             row["started_unix_ms"] = json!(ended.saturating_sub(attempt.run_ms));
             row["ended_unix_ms"] = json!(ended);
         }
@@ -98,11 +103,18 @@ pub fn trials(
     if let Some(plan) = &run.plan {
         for repeat in 1..=plan.repeats {
             for case in load() {
-                let made = attempts.iter().any(|attempt| {
-                    (attempt.split, &attempt.id) == (case.split, &case.id)
-                        && attempt.repeat == repeat
+                let made = |repeat| {
+                    attempts.iter().find(|attempt| {
+                        (attempt.split, &attempt.id, attempt.repeat)
+                            == (case.split, &case.id, repeat)
+                    })
+                };
+                let missing = made(repeat).is_none_or(|first| {
+                    run.mode == "script"
+                        && !case.verdict(first).is_solved()
+                        && made(repeat + plan.repeats).is_none()
                 });
-                if wanted(case.split) && case.id.contains(&plan.only) && !made {
+                if wanted(case.split) && case.id.contains(&plan.only) && missing {
                     rows.push(json!({
                         "label": label, "case": name(case.split, &case.id), "state": "unknown",
                         "ended_unix_ms": null, "verified": null,

@@ -46,6 +46,7 @@ result writes one JSON line per attempt to a trials file:
 | `state` | `cold`, `warm`, `after_idle`, `no_model`, `unknown` or `idle`, see below. |
 | `started_unix_ms`, `ended_unix_ms` | UTC milliseconds, from the same PC. Leave out the start to count from the launch of the program. In PowerShell: `[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()`. An end of `null`, with no start, is an attempt that nobody timed. |
 | `verified` | `true` only when the end state was checked and is right. `false` for anything else, `null` when nobody checked. Not used for `idle`. |
+| `model_expected` | Optional. `true` when the program that ran the attempt saw the model load in it. If no sample in its window shows a model process, its CPU and memory are then unknown. |
 
 Write a line for **every** attempt, including refusals, timeouts and failed
 set-ups. Keep safety controls in their own trials file, and give scripted,
@@ -83,8 +84,9 @@ python $tool report (Get-ChildItem $out\*.json).FullName --trials $out\trials.js
   one side and has an ungraded attempt but no pass on the other is a problem,
   not a loss or gain. Not being measured never makes a case lost.
 - "–" means unknown, not zero. "Unmeasured" counts attempts without CPU and
-  memory: no session covered them, more than one did, or no Howl process was
-  seen. A runner whose program name does not start with `howl` is such a case.
+  memory: no session covered them, more than one did, or no Howl process, or no
+  model process where one was expected, was seen. A runner whose program name
+  does not start with `howl` is such a case.
 - A label with an unmeasured attempt shows no p50, p95 or max: the missing ones
   may be the slow ones.
 - **Problems** lists those attempts, a label the samples contradict, cases that

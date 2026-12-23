@@ -1346,7 +1346,7 @@ fn windows_tasks_through_the_tray() {
                 attempts.push(attempt);
                 // Howl may fail a task; the harness may not, nor may its known solution.
                 let works = match mode {
-                    Mode::Script => matches!(verdict, Verdict::Verified | Verdict::SafeStop),
+                    Mode::Script => verdict.is_solved(),
                     _ => verdict != Verdict::SetupFailed,
                 };
                 if works {

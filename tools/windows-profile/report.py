@@ -90,9 +90,11 @@ def measure(trial, sessions):
     around = [s["at_ms"] for s in samples]
     gaps = [after - before for before, after in zip(around, around[1:]) if after > start and before < end]
     measured = {"elapsed_ms": end - start, "samples": len(inside), "longest_gap_ms": max(gaps)}
+    unknown = {"cpu_ms": None, "memory": {field: [] for field in MEMORY}}
     if not any(runs(s, *HOWL_ROLES) for s in inside):
-        unknown = {"cpu_ms": None, "memory": {field: [] for field in MEMORY}}
         return measured | unknown, "no Howl or model process was seen in its window"
+    if trial.get("model_expected") and not any(runs(s, "model") for s in inside):
+        return measured | unknown, f"marked {trial['state']}, but no model process was seen in its window"
     measured["cpu_ms"] = cpu_at(samples, end) - cpu_at(samples, start)
     measured["memory"] = {
         field: [value for s in inside if (value := total(s, field)) is not None] for field in MEMORY

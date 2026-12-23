@@ -100,10 +100,13 @@ the first load in a file is its `cold` one.
   out, and said to be. `--controls` exports only those, for a trials file of their own.
 - `verified` is the verdict below, never what Howl said. It is `false` if something
   happened that never may, and `null` if the record cannot show whether it passed.
-- An attempt the run never got to, one whose set-up failed and one from before attempts
-  had a clock time still get a line, without a time. The profiler lists them as problems.
+- An attempt the run never got to, one with the verdict "Set-up failed" and one from
+  before attempts had a clock time still get a line, without a time. So does the second
+  try that a failed `script` attempt should have had, if the run ended before it. The
+  profiler lists them as problems.
 - `cold` is the first time the model really loaded, `after_idle` a load after at least 4
   minutes without a request, and any other load is `unknown`, such as one after a crash.
+  For the first two the profiler must have seen a model process.
 - `warm` includes commands the fixed rules did alone while the model was loaded, so its
   p50 mixes milliseconds with many seconds. Compare matched cases instead.
 - The first load of a model in a Windows profile also reads the system prompt and saves

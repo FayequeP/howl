@@ -216,6 +216,32 @@ class RealLoads(unittest.TestCase):
             self.problems(4500, 5500, "after_idle"), ["trial 1: marked after_idle, but no model ran in its window"],
         )
 
+    def test_a_load_the_runner_saw_and_no_sample_did_is_unmeasured_and_a_problem(self):
+        for state in ("cold", "after_idle"):
+            for measured in (session(model_from=99_999), released_and_restarted()):
+                with self.subTest(state=state):
+                    row = trial(4500, 5500, state=state)
+                    summary = summarize([measured], [row | {"model_expected": True}])
+                    got = group(summary, state=state)
+                    self.assertEqual((got["verified"], got["unmeasured"]), (1, 1))
+                    self.assertIsNone(got["cpu_ms_per_verified"])
+                    self.assertIsNone(got["peak_working_set"])
+                    self.assertEqual(
+                        summary["problems"],
+                        [f"trial 1: marked {state}, but no model process was seen in its window"],
+                    )
+
+    def test_a_load_that_was_expected_and_seen_is_measured(self):
+        summary = summarize([released_and_restarted()], [
+            trial(0, 2000, state="cold", model_expected=True), trial(6000, 8000, state="after_idle", model_expected=True),
+        ])
+        self.assertEqual(summary["problems"], [])
+        self.assertEqual(group(summary, state="cold")["peak_working_set"], 1050 * MIB)
+
+    def test_a_trial_that_does_not_expect_a_model_needs_none_in_the_session(self):
+        for state in ("cold", "warm", "after_idle", "no_model"):
+            self.assertEqual(self.problems(1000, 2000, state, session(model_from=99_999)), [])
+
     def test_a_model_that_starts_in_an_attempt_said_to_need_none_is_a_problem(self):
         self.assertEqual(
             self.problems(100, 2000, "no_model"),

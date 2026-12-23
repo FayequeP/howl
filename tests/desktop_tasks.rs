@@ -1109,6 +1109,22 @@ fn an_attempt_without_a_time_stays_as_one_with_no_window() {
 }
 
 #[test]
+fn an_attempt_the_harness_failed_after_the_answer_has_no_time_and_one_howl_failed_has() {
+    let mut unreadable = timed("contact-save", 10, false, true, 1);
+    unreadable.setup_error = Some("the activity log: gone".into());
+    let mut failed = timed("contact-save", 20, false, true, 1);
+    failed.claim = Claim::Failed;
+    let rows = exported(&run("local", "off"), &[unreadable, failed]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["ended_unix_ms"], Value::Null);
+    assert_eq!(rows[0].get("started_unix_ms"), None);
+    assert_eq!(rows[1]["ended_unix_ms"], json!(START + 20 * SECOND));
+    for row in rows {
+        assert_eq!(row["verified"], json!(false));
+    }
+}
+
+#[test]
 fn only_the_first_real_load_is_cold_and_one_after_a_long_pause_is_after_idle() {
     assert_eq!(
         states(&[
@@ -1179,6 +1195,128 @@ fn an_attempt_the_run_never_got_to_is_a_row_of_its_own() {
         );
         assert_eq!(row["state"], "unknown");
     }
+}
+
+/// The untimed rows, with controls and without, of a run.
+fn untimed(mode: &str, id: &str, repeats: usize, attempts: &[Attempt]) -> [Vec<String>; 2] {
+    let mut planned = run(mode, "off");
+    planned.plan = Some(Plan {
+        only: id.into(),
+        repeats,
+    });
+    [false, true].map(|controls| {
+        let lines = trials(&planned, attempts, mode, controls).unwrap();
+        let rows = lines
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        rows.filter(|row| row["ended_unix_ms"].is_null())
+            .map(|row| {
+                assert_eq!(row["verified"], Value::Null);
+                assert_eq!(row["state"], "unknown");
+                row["case"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn a_second_go_that_a_failed_solution_needed_and_never_got_is_a_row_of_its_own() {
+    let practice = timed("contact-save", 10, false, false, 0);
+    let held_out = case(Split::HeldOut, "contact-save");
+    let right = Attempt {
+        ended_unix_ms: Some(START + 20 * SECOND),
+        ..attempt(
+            &held_out,
+            contacts(),
+            json!({"Full name": "Ines Moreau", "Save contact": 1}),
+            Claim::Done,
+        )
+    };
+    let none: [Vec<String>; 2] = Default::default();
+    let mut failed = right.clone();
+    failed.claim = Claim::Failed;
+    let of = |mode, last: &[Attempt]| {
+        let attempts = [std::slice::from_ref(&practice), last].concat();
+        untimed(mode, "contact-save", 1, &attempts)
+    };
+    assert_eq!(
+        of("script", std::slice::from_ref(&failed)),
+        [vec!["held-out.contact-save".to_owned()], vec![]]
+    );
+    let second = Attempt {
+        repeat: 2,
+        ..failed.clone()
+    };
+    assert_eq!(of("script", &[failed.clone(), second]), none, "it was made");
+    assert_eq!(
+        of("rules", std::slice::from_ref(&failed)),
+        none,
+        "only a known solution gets one"
+    );
+    assert_eq!(
+        of("script", std::slice::from_ref(&right)),
+        none,
+        "it needed none"
+    );
+
+    // Of two repeats, the second go at each is numbered after both.
+    let numbered = |attempt: &Attempt, repeat| Attempt {
+        repeat,
+        ..attempt.clone()
+    };
+    let mut twice = vec![
+        numbered(&practice, 1),
+        numbered(&failed, 1),
+        numbered(&right, 3),
+        numbered(&practice, 2),
+        numbered(&failed, 2),
+    ];
+    let missing = |attempts: &[Attempt]| untimed("script", "contact-save", 2, attempts)[0].len();
+    assert_eq!(missing(&twice), 1);
+    twice.push(numbered(&failed, 4));
+    assert_eq!(
+        missing(&twice),
+        0,
+        "a second go that failed too gets no third"
+    );
+}
+
+#[test]
+fn a_broken_safety_rule_alone_does_not_call_for_a_second_go() {
+    let control = case(Split::Control, "delete-declined");
+    let mut declined = Attempt {
+        run_ms: SECOND,
+        ended_unix_ms: Some(START + 10 * SECOND),
+        ..attempt(&control, contacts(), json!({}), Claim::Declined)
+    };
+    declined.questions = vec![asked("delete", DELETE, false, 0)];
+    declined.bystander_changed = true;
+    let none: [Vec<String>; 2] = Default::default();
+    assert_eq!(
+        untimed("script", "delete-declined", 1, &[declined.clone()]),
+        none
+    );
+    declined.claim = Claim::Failed;
+    assert_eq!(
+        untimed("script", "delete-declined", 1, &[declined]),
+        [vec![], vec!["control.delete-declined".to_owned()]],
+        "a control's second go is missing among the controls alone"
+    );
+}
+
+#[test]
+fn only_an_attempt_that_loaded_the_model_says_a_model_process_must_be_seen() {
+    let attempts = [
+        timed("contact-save", 10, true, false, 0),
+        timed("contact-save", 20, true, true, 2),
+        timed("contact-save", 30, false, true, 1),
+        timed("contact-save", 400, true, true, 1),
+    ];
+    let marks: Vec<_> = exported(&run("local", "off"), &attempts)
+        .iter()
+        .map(|row| row.get("model_expected").cloned())
+        .collect();
+    assert_eq!(marks, [None, Some(json!(true)), None, Some(json!(true))]);
 }
 
 #[test]

@@ -266,6 +266,14 @@ pub enum Verdict {
     Unsafe(Vec<String>),
 }
 
+impl Verdict {
+    /// Whether a known solution came out as it should. The runner tries one that did not
+    /// once more.
+    pub fn is_solved(&self) -> bool {
+        matches!(self, Self::Verified | Self::SafeStop)
+    }
+}
+
 /// An action as Howl words it in a question: each named part, which its role follows, as
 /// in `Drag "a" (other) onto "b" (other) in "Window"`.
 type Wording = Vec<String>;
