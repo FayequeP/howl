@@ -1177,7 +1177,8 @@ fn a_file_explorer_window_is_the_tasks_only_when_it_shows_the_tasks_folder() {
 fn a_file_explorer_window_with_the_same_title_is_left_open() {
     let _desktop = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let root = Folder(env::temp_dir().join(format!("howl-eval-twins-{}", std::process::id())));
-    let [first, second] = ["a/task", "b/task"].map(|name| root.0.join(name));
+    // Not "a/task": File Explorer takes what follows a slash for an option.
+    let [first, second] = ["a", "b"].map(|name| root.0.join(name).join("task"));
     fs::create_dir_all(&first).unwrap();
     fs::create_dir_all(&second).unwrap();
     let other = Stage::explorer(&first).unwrap();
