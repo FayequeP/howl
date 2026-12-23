@@ -204,7 +204,10 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   screen stops the task as a repeat. A change that leaves another state, such
   as one step of a three-state checkbox, holds the step, so the model can
   toggle again or cancel. For an `unknown` checkbox, only the exact repeat of
-  the last confirmed action is left out. `click` and `double` with the id of a
+  the last confirmed action is left out. A `toggle` that would undo a checkbox
+  change Howl confirmed for the same instruction is dropped once, and the
+  model is told which step it would undo; written again, it plays. A new
+  instruction or a correction lifts this. `click` and `double` with the id of a
   checkbox Howl can read are refused, since a click does not say which state is
   wanted.
 - **Holds.** A step is done only when every action in it has evidence and

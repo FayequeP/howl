@@ -2881,6 +2881,12 @@ fn a_repeat_of_a_confirmed_checkbox_change_does_not_undo_it() {
     assert_eq!(rig.executed().len(), 1);
     assert_eq!(rig.screen.value(1), "on");
     assert!(
+        rig.prompt(2)
+            .contains(r#"step 1 done ("Dark mode" is now on)"#),
+        "the plan says what the change came to: {}",
+        rig.prompt(2)
+    );
+    assert!(
         rig.prompt(3).contains("already on"),
         "the model is told why nothing was sent: {}",
         rig.prompt(3)
@@ -2925,10 +2931,64 @@ fn a_checkbox_already_as_wanted_is_neither_sent_nor_asked_about() {
 }
 
 #[test]
-fn a_deliberate_correction_of_a_confirmed_checkbox_change_plays() {
+fn undoing_a_confirmed_checkbox_change_plays_only_when_the_model_writes_it_again() {
     let mut rig = Rig::new(setting(&["on", "off"]));
     rig.screen = one_box(&rig, "off");
+    assert_eq!(
+        rig.run(&mut task("Turn on dark mode")),
+        Outcome::Done("Dark mode is set.".into())
+    );
+    assert_eq!(rig.executed().len(), 1);
+    assert_eq!(rig.screen.value(1), "on");
+    assert!(
+        rig.prompt(3).contains("would undo step 1"),
+        "{}",
+        rig.prompt(3)
+    );
+
+    let mut rig = Rig::new(setting(&["on", "off", "off"]));
+    rig.screen = one_box(&rig, "off");
     rig.run(&mut task("Leave dark mode off"));
+    assert_eq!(rig.executed().len(), 2, "a deliberate correction");
+    assert_eq!(rig.screen.value(1), "off");
+}
+
+#[test]
+fn a_done_written_with_an_undo_that_was_not_sent_is_not_believed() {
+    let [step, on] = set_box(1, "on");
+    let [next, off] = set_box(2, "off");
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[&step, &on])
+            .lines(&[&next, &off, r#"{"done":"Dark mode is off."}"#])
+            .lines(&[r#"{"done":"Dark mode is on."}"#])
+    });
+    rig.screen = one_box(&rig, "off");
+    assert_eq!(
+        rig.run(&mut task("Turn on dark mode")),
+        Outcome::Done("Dark mode is on.".into())
+    );
+}
+
+#[test]
+fn a_new_instruction_may_change_a_checkbox_back_at_once() {
+    let mut rig = Rig::new(|model| {
+        let [step, on] = set_box(1, "on");
+        let [next, off] = set_box(2, "off");
+        model
+            .lines(&[&step, &on])
+            .lines(&[r#"{"ask":"Anything else?"}"#])
+            .lines(&[&next, &off])
+            .lines(&[r#"{"done":"Dark mode is off."}"#])
+    });
+    rig.screen = one_box(&rig, "off");
+    let mut task = task("Turn on dark mode");
+    rig.run(&mut task);
+    task.instruct("No, turn it off again");
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Dark mode is off.".into())
+    );
     assert_eq!(rig.executed().len(), 2);
     assert_eq!(rig.screen.value(1), "off");
 }
@@ -2951,7 +3011,7 @@ fn a_three_state_checkbox_is_cycled_to_the_wanted_state() {
     assert_eq!(rig.executed().len(), 2);
     assert_eq!(rig.screen.value(1), "indeterminate");
     assert!(
-        rig.prompt(2).contains("now reads on, not indeterminate"),
+        rig.prompt(2).contains("is now on, not indeterminate"),
         "a change to another state does not finish the step: {}",
         rig.prompt(2)
     );
@@ -2978,12 +3038,12 @@ fn a_two_state_checkbox_asked_for_a_third_state_does_not_flip_for_ever() {
 
 #[test]
 fn an_unreadable_checkbox_is_not_changed_again_unless_another_state_is_wanted() {
-    let mut rig = Rig::new(setting(&["on", "on", "off"]));
+    let mut rig = Rig::new(setting(&["on", "on", "off", "off"]));
     rig.screen = one_box(&rig, "off").unreadable(1);
     rig.run(&mut task("Turn on dark mode"));
     let sent = rig.executed();
     assert_eq!(sent.len(), 2, "{sent:?}");
-    assert!(sent[1].contains("act 3"), "{sent:?}");
+    assert!(sent[1].contains("act 4"), "{sent:?}");
 }
 
 #[test]

@@ -514,7 +514,8 @@ impl StepQueue {
         }
     }
 
-    /// Drop a queued action planned for a screen that did not come. A step left with
+    /// Drop a queued action planned for a screen that did not come, or that would undo
+    /// what the task just did. A step left with
     /// no actions is cancelled.
     pub fn drop_guess(&mut self, id: ActId) {
         let Some(act) = self.act_mut(id).filter(|act| act.state == ActState::Queued) else {

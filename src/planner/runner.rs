@@ -11,7 +11,7 @@ use super::{
     reply::{LineError, Record, ReplyParser},
     safety::{self, ApprovalRequest, Impact},
 };
-use crate::{commands, vision::Area};
+use crate::{commands, uia::contract::Toggled, vision::Area};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -228,6 +228,11 @@ struct Attempts {
     /// The screen the reply being read was asked for and the read before it, until this
     /// reply's first action.
     shown: Option<(Option<Screen>, Screen)>,
+    /// The state each checkbox was confirmed to be set to, and by which step.
+    set: HashMap<ControlId, (Toggled, StepId)>,
+    /// A checkbox change held back because it would undo one of those: written again,
+    /// it is meant.
+    doubted: Option<(ControlId, Toggled)>,
 }
 
 impl Attempts {
@@ -248,6 +253,25 @@ impl Attempts {
             }
         }
         self.latest = Some(now.clone());
+    }
+
+    /// The step whose confirmed checkbox change `op` would undo on the screen `now`
+    /// shows, the first time it is written. A small model that does not see it is
+    /// finished sets the box back and forth.
+    fn undoes(&mut self, op: &Op, now: &Snapshot) -> Option<StepId> {
+        let Op::Toggle {
+            control,
+            to: Some(to),
+        } = *op
+        else {
+            return None;
+        };
+        let (state, step) = *self.set.get(&control)?;
+        let reads = now.control(control)?.toggled();
+        (state != to
+            && reads.is_none_or(|reads| reads == state)
+            && self.doubted.replace((control, to)) != Some((control, to)))
+        .then_some(step)
     }
 
     /// How many attempts at this action were made on the screen `now` shows.
@@ -966,6 +990,16 @@ impl Task {
             return Ok(());
         }
 
+        if let Some(step) = self.attempts.undoes(&action.op, &before) {
+            self.feedback = Some(format!(
+                "act {act} would undo step {step}, so nothing was sent. If the task is finished, say done; if you mean it, write it again."
+            ));
+            self.queue.drop_guess(act);
+            self.reply_moved = Some(act);
+            self.replan = true;
+            return Ok(());
+        }
+
         if let Some(request) =
             safety::approval_for(&action, &before, self.user_instructions(), self.floor)
         {
@@ -1025,15 +1059,24 @@ impl Task {
         let state = match execution {
             Execution::Failed(reason) | Execution::Unfinished(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
-                Evidence::Changed(seen) => match missed(&action.op, hands.observer) {
-                    Some(reason) => ActState::Failed(reason),
-                    None => ActState::Verified(seen),
+                Evidence::Changed(seen) => match &action.op {
+                    Op::Toggle { control, to } => {
+                        toggled(*control, *to, hands.observer).unwrap_or(ActState::Verified(seen))
+                    }
+                    _ => ActState::Verified(seen),
                 },
                 Evidence::NoChange | Evidence::Unknown => ActState::Unverified,
             },
         };
         if !matches!(state, ActState::Verified(_)) {
             self.attempts.tried.push((signature, screen));
+        } else if let Op::Toggle {
+            control,
+            to: Some(to),
+        } = action.op
+        {
+            self.attempts.set.insert(control, (to, action.step));
+            self.attempts.doubted = None;
         }
         self.queue.record(act, state);
         Ok(())
@@ -1057,25 +1100,24 @@ impl Task {
     }
 }
 
-/// Why a checkbox that changed is still not in the state `op` wants, as one step of a
-/// three-state box may leave it.
-fn missed(op: &Op, observer: &mut dyn Observer) -> Option<String> {
-    let Op::Toggle {
-        control,
-        to: Some(to),
-    } = op
-    else {
-        return None;
-    };
+/// What a changed checkbox came to, as it reads now: not done while it reads other than
+/// `to`, as one step of a three-state box may leave it. `None` when it cannot be read.
+fn toggled(
+    control: ControlId,
+    to: Option<Toggled>,
+    observer: &mut dyn Observer,
+) -> Option<ActState> {
     let now = observer.snapshot();
-    let row = now.control(*control)?;
-    let state = row.toggled().filter(|state| state != to)?;
-    Some(format!(
-        "\"{}\" now reads {}, not {}; toggle it again to go on",
-        row.name,
-        state.name(),
-        to.name()
-    ))
+    let row = now.control(control)?;
+    let state = row.toggled()?;
+    let reads = format!("\"{}\" is now {}", row.name, state.name());
+    Some(match to {
+        Some(to) if to != state => ActState::Failed(format!(
+            "{reads}, not {}; toggle it again to go on",
+            to.name()
+        )),
+        _ => ActState::Verified(reads),
+    })
 }
 
 /// Whether `op` names pixels of the screenshot it was chosen on.
