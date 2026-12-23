@@ -103,8 +103,8 @@ What this record cannot show:
   21 in `local`. For `contact-change-phone` in the held-out set, `rules` and `local`
   also did not record which value the yes was for.
   This includes the four `local` file moves. In the two held-out ones, Howl clicked the
-  file twice before it dragged it, and the record does not say which of these the yes came
-  before.
+  file and then something else before it dragged the file, and the record does not say
+  which of these the yes came before.
 - **All typed text.** The log was searched only for the known solution's texts of more
   than three characters. The logs were not kept. This leaves 39 attempts in `script`, 9
   in `rules`, 32 and 33 in `local` only partly checked.
