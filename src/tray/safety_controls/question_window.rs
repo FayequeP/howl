@@ -1744,6 +1744,31 @@ mod tests {
         }
     }
 
+    /// The hook, removed when dropped.
+    struct Hook(HHOOK);
+
+    impl Drop for Hook {
+        fn drop(&mut self) {
+            let _ = unsafe { UnhookWindowsHookEx(self.0) };
+        }
+    }
+
+    /// The user's text box on its own thread. Dropping it closes the window and waits for
+    /// the thread, so neither outlives a failed check.
+    struct TextBox {
+        thread: u32,
+        user: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for TextBox {
+        fn drop(&mut self) {
+            let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            if let Some(user) = self.user.take() {
+                let _ = user.join();
+            }
+        }
+    }
+
     /// Opens a question over a text box the user is in and clicks it away. Returns its
     /// answer and whether the question was ever in front. A window that takes the front
     /// is sent messages while it has it, so even a brief turn there is seen, and only the
@@ -1779,7 +1804,13 @@ mod tests {
             }
             let _ = DestroyWindow(window);
         });
-        let (text_box, thread) = text_box.recv().unwrap();
+        let Ok((text_box, thread)) = text_box.recv() else {
+            std::panic::resume_unwind(user.join().unwrap_err());
+        };
+        let _user = TextBox {
+            thread,
+            user: Some(user),
+        };
         let text_box = HWND(text_box as *mut _);
         unsafe {
             let started = Instant::now();
@@ -1792,9 +1823,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             FRONTS.take();
-            let hook =
+            let _hook = Hook(
                 SetWindowsHookExW(WH_CALLWNDPROC, Some(note_front), None, GetCurrentThreadId())
-                    .expect("the message hook");
+                    .expect("the message hook"),
+            );
             let asking = open(
                 None,
                 &question(Kind::Send),
@@ -1817,9 +1849,6 @@ mod tests {
             );
             let _ = PostMessageW(Some(button), BM_CLICK, WPARAM(0), LPARAM(0));
             asking.pump();
-            let _ = UnhookWindowsHookEx(hook);
-            let _ = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
-            user.join().unwrap();
             assert!(!asking.is_open(), "the click closed it");
             (asking.answer(), FRONTS.take().contains(&asking.window()))
         }
