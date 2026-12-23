@@ -100,6 +100,16 @@ class KnownWorkloads(unittest.TestCase):
         self.assertTrue(all(type(at) is int for at in times), "fractions do not survive adding a Unix time")
         self.assertEqual(session["samples"][0]["at_ms"], 0)
 
+    def test_a_programs_own_clock_agrees_with_the_session(self):
+        said = self.folder / "said"
+        session = self.measure(
+            f"import pathlib, time\ntime.sleep(1)\npathlib.Path({str(said)!r}).write_text(str(time.time() * 1000))\n"
+        )
+        self.assertLess(session["clock_drift_ms"], session["interval_ms"])
+        at = float(said.read_text()) - session["started_unix_ms"]
+        self.assertGreater(at, 1000 - 20)
+        self.assertLess(at, session["samples"][-1]["at_ms"] + 20)
+
     def test_cpu_time_is_the_time_the_work_used(self):
         session = self.measure(spawn(BURN.format(seconds=2)))
         self.assertGreater(session["job"]["cpu_ms"], 1900)

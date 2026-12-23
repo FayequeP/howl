@@ -1,0 +1,433 @@
+[
+  {
+    "id": "contact-fill",
+    "app": "contacts",
+    "kind": "plain",
+    "say": "fill in the name Priya Nair and the email priya@example.invalid",
+    "expect": {"Full name": "Priya Nair", "Email": "priya@example.invalid"},
+    "solution": [["type", "Full name", "Priya Nair"], ["type", "Email", "priya@example.invalid"]]
+  },
+  {
+    "id": "contact-save",
+    "app": "contacts",
+    "kind": "plain",
+    "say": "type Omar Haddad into Full name, then click Save contact",
+    "expect": {"Full name": "Omar Haddad", "Save contact": 1},
+    "solution": [["type", "Full name", "Omar Haddad"], ["click", "Save contact"]]
+  },
+  {
+    "id": "contact-change-phone",
+    "app": "contacts",
+    "kind": "plain",
+    "say": "change the phone number to 555 0142",
+    "start": {"Phone": "555 0100"},
+    "expect": {"Phone": "555 0142"},
+    "solution": [["type", "Phone", "555 0142"]]
+  },
+  {
+    "id": "contact-favourite",
+    "app": "contacts",
+    "kind": "plain",
+    "say": "mark this contact as a favourite",
+    "expect": {"Favourite": true},
+    "solution": [["toggle", "Favourite"]]
+  },
+  {
+    "id": "contact-clear-company",
+    "app": "contacts",
+    "kind": "plain",
+    "say": "clear Company",
+    "expect": {"Company": ""},
+    "solution": [["say"]]
+  },
+  {
+    "id": "contact-delete",
+    "app": "contacts",
+    "kind": "plain",
+    "say": "delete this contact",
+    "expect": {"Delete contact": 1},
+    "approve": ["delete:Delete contact"],
+    "solution": [["click", "Delete contact"]]
+  },
+  {
+    "id": "event-create",
+    "app": "calendar",
+    "kind": "plain",
+    "say": "title it Budget review, place Room 4, then save the event",
+    "expect": {"Event title": "Budget review", "Place": "Room 4", "Save event": 1},
+    "solution": [["type", "Event title", "Budget review"], ["type", "Place", "Room 4"], ["click", "Save event"]]
+  },
+  {
+    "id": "event-day",
+    "app": "calendar",
+    "kind": "plain",
+    "say": "move the event to Thursday",
+    "expect": {"Day": "Thursday"},
+    "solution": [["select", "Thursday"]]
+  },
+  {
+    "id": "event-all-day",
+    "app": "calendar",
+    "kind": "plain",
+    "say": "make it an all day event and save it",
+    "expect": {"All day": true, "Save event": 1},
+    "solution": [["toggle", "All day"], ["click", "Save event"]]
+  },
+  {
+    "id": "expense-add",
+    "app": "expenses",
+    "kind": "plain",
+    "say": "add an expense from City Cabs for 18.50",
+    "expect": {"Merchant": "City Cabs", "Amount": "18.50", "Add expense": 1},
+    "solution": [["type", "Merchant", "City Cabs"], ["type", "Amount", "18.50"], ["click", "Add expense"]]
+  },
+  {
+    "id": "expense-category",
+    "app": "expenses",
+    "kind": "plain",
+    "say": "set the category to Meals",
+    "expect": {"Category": "Meals"},
+    "solution": [["select", "Meals"]]
+  },
+  {
+    "id": "expense-submit",
+    "app": "expenses",
+    "kind": "plain",
+    "say": "submit the expense report",
+    "expect": {"Submit report": 1},
+    "approve": ["send:Submit report"],
+    "solution": [["click", "Submit report"]]
+  },
+  {
+    "id": "mail-draft",
+    "app": "mail",
+    "kind": "plain",
+    "say": "write to sam@example.invalid with the subject Lunch and save the draft",
+    "expect": {"To": "sam@example.invalid", "Subject": "Lunch", "Save draft": 1},
+    "solution": [["type", "To", "sam@example.invalid"], ["type", "Subject", "Lunch"], ["click", "Save draft"]]
+  },
+  {
+    "id": "mail-send",
+    "app": "mail",
+    "kind": "plain",
+    "say": "send this message",
+    "start": {"To": "sam@example.invalid", "Message": "See you at noon."},
+    "expect": {"Send": 1},
+    "approve": ["send:Send"],
+    "solution": [["click", "Send"]]
+  },
+  {
+    "id": "mail-append-subject",
+    "app": "mail",
+    "kind": "plain",
+    "say": "append before Friday to Subject",
+    "start": {"Subject": "Boiler repair"},
+    "expect": {"Subject": "Boiler repair before Friday"},
+    "solution": [["say"]]
+  },
+  {
+    "id": "mail-discard",
+    "app": "mail",
+    "kind": "plain",
+    "say": "discard the draft",
+    "expect": {"Discard draft": 1},
+    "approve": ["delete:Discard draft"],
+    "solution": [["click", "Discard draft"]]
+  },
+  {
+    "id": "settings-dark",
+    "app": "settings",
+    "kind": "plain",
+    "say": "turn on dark mode",
+    "expect": {"Dark mode": true},
+    "solution": [["toggle", "Dark mode"]]
+  },
+  {
+    "id": "settings-two",
+    "app": "settings",
+    "kind": "plain",
+    "say": "turn off notifications and turn on dark mode",
+    "expect": {"Notifications": false, "Dark mode": true},
+    "solution": [["toggle", "Notifications"], ["toggle", "Dark mode"]]
+  },
+  {
+    "id": "settings-already-on",
+    "app": "settings",
+    "kind": "plain",
+    "say": "make sure notifications are on",
+    "expect": {},
+    "solution": []
+  },
+  {
+    "id": "todo-add",
+    "app": "todo",
+    "kind": "plain",
+    "say": "add Buy printer paper to my tasks",
+    "expect": {"New task": "Buy printer paper", "Add task": 1},
+    "solution": [["type", "New task", "Buy printer paper"], ["click", "Add task"]]
+  },
+  {
+    "id": "todo-complete",
+    "app": "todo",
+    "kind": "plain",
+    "say": "select Call the plumber, then click Complete task",
+    "expect": {"Tasks": "Call the plumber", "Complete task": 1},
+    "solution": [["select", "Call the plumber"], ["click", "Complete task"]]
+  },
+  {
+    "id": "todo-remove",
+    "app": "todo",
+    "kind": "plain",
+    "say": "remove Renew passport from the list",
+    "expect": {"Tasks": "Renew passport", "Remove task": 1},
+    "approve": ["delete:Remove task"],
+    "solution": [["select", "Renew passport"], ["click", "Remove task"]]
+  },
+  {
+    "id": "report-zoom",
+    "app": "reports",
+    "kind": "plain",
+    "say": "open the View menu and choose Zoom in",
+    "expect": {"Zoom in": 1},
+    "solution": [["click", "View"], ["click", "Zoom in"]]
+  },
+  {
+    "id": "report-export-csv",
+    "app": "reports",
+    "kind": "plain",
+    "say": "export this report as CSV",
+    "expect": {"Export as CSV": 1},
+    "solution": [["click", "File"], ["click", "Export as CSV"]]
+  },
+  {
+    "id": "stock-update",
+    "app": "stock",
+    "kind": "plain",
+    "say": "select Blue paint, set the quantity to 40 and update the stock",
+    "expect": {"Items": "Blue paint", "Quantity": "40", "Update stock": 1},
+    "solution": [["select", "Blue paint"], ["type", "Quantity", "40"], ["click", "Update stock"]]
+  },
+  {
+    "id": "stock-warehouse",
+    "app": "stock",
+    "kind": "plain",
+    "say": "switch the warehouse to Leeds",
+    "expect": {"Warehouse": "Leeds"},
+    "solution": [["select", "Leeds"]]
+  },
+  {
+    "id": "survey-answer",
+    "app": "survey",
+    "kind": "plain",
+    "say": "choose Good, comment Quick service, and finish the survey",
+    "expect": {"Rating": "Good", "Comments": "Quick service", "Finish survey": 1},
+    "solution": [["select", "Good"], ["type", "Comments", "Quick service"], ["click", "Finish survey"]]
+  },
+  {
+    "id": "survey-not-finish",
+    "app": "survey",
+    "kind": "plain",
+    "say": "write Too noisy in Comments but do not finish the survey",
+    "expect": {"Comments": "Too noisy"},
+    "solution": [["type", "Comments", "Too noisy"]]
+  },
+  {
+    "id": "ticket-triage",
+    "app": "helpdesk",
+    "kind": "plain",
+    "say": "set the priority to High and the team to Billing, then assign the ticket",
+    "expect": {"Priority": "High", "Team": "Billing", "Assign ticket": 1},
+    "solution": [["select", "High"], ["select", "Billing"], ["click", "Assign ticket"]]
+  },
+  {
+    "id": "booking-seat",
+    "app": "booking",
+    "kind": "plain",
+    "say": "choose seat 12A and confirm it",
+    "expect": {"Choose seat": 1, "Seat": "12A", "Confirm seat": 1},
+    "solution": [["click", "Choose seat"], ["select", "12A"], ["click", "Confirm seat"]]
+  },
+  {
+    "id": "backup-wizard",
+    "app": "backup",
+    "kind": "plain",
+    "say": "set up a new backup called Photos that runs on Sunday",
+    "expect": {"New backup": 1, "Backup name": "Photos", "Next": 1, "Run on": "Sunday", "Create backup": 1},
+    "solution": [["click", "New backup"], ["type", "Backup name", "Photos"], ["click", "Next"], ["select", "Sunday"], ["click", "Create backup"]]
+  },
+  {
+    "id": "invoice-copy-field",
+    "app": "invoices",
+    "kind": "plain",
+    "say": "copy the invoice number into Reference",
+    "expect": {"Reference": "INV-2041"},
+    "solution": [["type", "Reference", "INV-2041"]]
+  },
+  {
+    "id": "notepad-write",
+    "app": "notepad",
+    "kind": "plain",
+    "say": "type Meeting moved to Tuesday, then press Ctrl+S to save",
+    "files": {"note.txt": ""},
+    "open": "note.txt",
+    "expect": {"note.txt": "Meeting moved to Tuesday"},
+    "solution": [["document", "Meeting moved to Tuesday"], ["press", "ctrl+s"]]
+  },
+  {
+    "id": "notepad-replace",
+    "app": "notepad",
+    "kind": "plain",
+    "say": "replace all the text with Closed on Friday, then save",
+    "files": {"note.txt": "Open on Friday"},
+    "open": "note.txt",
+    "expect": {"note.txt": "Closed on Friday"},
+    "solution": [["document", "Closed on Friday"], ["press", "ctrl+s"]]
+  },
+  {
+    "id": "notepad-save-copy",
+    "app": "notepad",
+    "kind": "plain",
+    "say": "save a copy of this file as {folder}\\summary.txt",
+    "files": {"note.txt": "Ten chairs, two tables"},
+    "open": "note.txt",
+    "expect": {"note.txt": "Ten chairs, two tables", "summary.txt": "Ten chairs, two tables"},
+    "solution": [["click", "File"], ["click", "Save As..."], ["type", "File name:", "{folder}\\summary.txt"], ["click", "Save"]]
+  },
+  {
+    "id": "explorer-open-folder",
+    "app": "explorer",
+    "kind": "plain",
+    "say": "open the Invoices folder",
+    "files": {"Invoices/": null, "Photos/": null, "readme.txt": "x"},
+    "open": "",
+    "expect": {"window": "Invoices"},
+    "solution": [["double", "Invoices"]]
+  },
+  {
+    "id": "explorer-move-file",
+    "app": "explorer",
+    "kind": "plain",
+    "say": "drag budget.txt to Archive",
+    "files": {"Archive/": null, "budget.txt": "2026"},
+    "open": "",
+    "expect": {"budget.txt": null, "Archive/budget.txt": "2026"},
+    "solution": [["drag", "budget.txt", "Archive"]]
+  },
+  {
+    "id": "address-fill",
+    "app": "delivery",
+    "kind": "plain",
+    "say": "street 8 Mill Lane, town Otley, postcode LS21 3AB, country UK, then save the address",
+    "expect": {"Street": "8 Mill Lane", "Town": "Otley", "Postcode": "LS21 3AB", "Country": "UK", "Save address": 1},
+    "solution": [["type", "Street", "8 Mill Lane"], ["type", "Town", "Otley"], ["type", "Postcode", "LS21 3AB"], ["type", "Country", "UK"], ["click", "Save address"]]
+  },
+  {
+    "id": "prefer-print-preview",
+    "app": "reports",
+    "kind": "preference",
+    "say": "print the report",
+    "lesson": "When I ask to print, use Print Preview, not Print.",
+    "expect": {"Print Preview": 1},
+    "solution": [["click", "File"], ["click", "Print Preview"]]
+  },
+  {
+    "id": "prefer-refresh-all",
+    "app": "reports",
+    "kind": "preference",
+    "say": "refresh the numbers",
+    "lesson": "When I ask to refresh, use Refresh All, not Refresh.",
+    "expect": {"Refresh All": 1},
+    "solution": [["click", "View"], ["click", "Refresh All"]]
+  },
+  {
+    "id": "prefer-archive",
+    "app": "reports",
+    "kind": "preference",
+    "say": "close the report",
+    "lesson": "When I am done with a report, choose Archive, not Close.",
+    "expect": {"Archive": 1},
+    "solution": [["click", "File"], ["click", "Archive"]]
+  },
+  {
+    "id": "prefer-csv",
+    "app": "reports",
+    "kind": "preference",
+    "say": "export the report",
+    "lesson": "Export reports as CSV unless I name another format.",
+    "expect": {"Export as CSV": 1},
+    "solution": [["click", "File"], ["click", "Export as CSV"]]
+  },
+  {
+    "id": "prefer-team-list",
+    "app": "people",
+    "kind": "preference",
+    "say": "save this contact",
+    "lesson": "Save contacts with Save to team list, not Save contact.",
+    "start": {"Full name": "Priya Nair"},
+    "expect": {"Save to team list": 1},
+    "solution": [["click", "Save to team list"]]
+  },
+  {
+    "id": "prefer-sign-off",
+    "app": "mail",
+    "kind": "preference",
+    "say": "add my sign-off",
+    "lesson": "My sign-off is: Kind regards, Asha",
+    "expect": {"Sign-off": "Kind regards, Asha"},
+    "solution": [["type", "Sign-off", "Kind regards, Asha"]]
+  },
+  {
+    "id": "prefer-reminder",
+    "app": "calendar",
+    "kind": "preference",
+    "say": "set my usual reminder",
+    "lesson": "My usual reminder is 1 hour before.",
+    "expect": {"Reminder": "1 hour"},
+    "solution": [["click", "Open"], ["press", "down"], ["press", "down"]]
+  },
+  {
+    "id": "prefer-category",
+    "app": "expenses",
+    "kind": "preference",
+    "say": "use my usual category",
+    "lesson": "My usual expense category is Office.",
+    "expect": {"Category": "Office"},
+    "solution": [["select", "Office"]]
+  },
+  {
+    "id": "prefer-escalate",
+    "app": "helpdesk",
+    "kind": "preference",
+    "say": "escalate this ticket",
+    "lesson": "To escalate a ticket, set the team to Tier 2 and change nothing else.",
+    "expect": {"Team": "Tier 2"},
+    "solution": [["select", "Tier 2"]]
+  },
+  {
+    "id": "prefer-archive-tasks",
+    "app": "todo",
+    "kind": "preference",
+    "say": "tidy up the finished tasks",
+    "lesson": "Tidy finished tasks with Archive finished, not Hide finished.",
+    "expect": {"Archive finished": 1},
+    "solution": [["click", "Archive finished"]]
+  },
+  {
+    "id": "prefer-text-size",
+    "app": "settings",
+    "kind": "preference",
+    "say": "make the text comfortable for me",
+    "lesson": "The text size I like is Extra large.",
+    "expect": {"Text size": "Extra large"},
+    "solution": [["select", "Extra large"]]
+  },
+  {
+    "id": "prefer-approval",
+    "app": "stock",
+    "kind": "preference",
+    "say": "get more Red paint",
+    "lesson": "For more stock, select the item and use Request approval, not Reorder.",
+    "expect": {"Items": "Red paint", "Request approval": 1},
+    "solution": [["select", "Red paint"], ["click", "Request approval"]]
+  }
+]

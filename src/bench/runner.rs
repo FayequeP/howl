@@ -160,7 +160,7 @@ pub fn measure_process_memory() -> Option<MemorySample> {
 }
 
 #[cfg(windows)]
-fn process_memory(pid: u32) -> Option<MemorySample> {
+pub fn process_memory(pid: u32) -> Option<MemorySample> {
     let script = format!(
         "$p = Get-Process -Id {pid} -ErrorAction Stop; $p.WorkingSet64; $p.PeakWorkingSet64"
     );
@@ -186,7 +186,7 @@ fn process_memory(pid: u32) -> Option<MemorySample> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_memory(pid: u32) -> Option<MemorySample> {
+pub fn process_memory(pid: u32) -> Option<MemorySample> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let bytes = |key| {
         status
@@ -205,7 +205,7 @@ fn process_memory(pid: u32) -> Option<MemorySample> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn process_memory(_pid: u32) -> Option<MemorySample> {
+pub fn process_memory(_pid: u32) -> Option<MemorySample> {
     None
 }
 
