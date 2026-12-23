@@ -145,4 +145,4 @@ python -B -m unittest test_report test_windows
 ```
 
 `test_windows` measures programs with known memory, CPU and exit codes, and is
-skipped outside Windows. No CI job runs these tests yet.
+skipped outside Windows. CI runs both on Windows.
