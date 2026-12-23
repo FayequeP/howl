@@ -56,6 +56,10 @@ use std::{
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
     System::{
+        Com::{
+            CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        },
         JobObjects::{AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob},
         Threading::{
             GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -64,6 +68,7 @@ use windows::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, MOUSEEVENTF_MOVE, SendInput},
+        Shell::{Folder2, IShellFolderViewDual, IShellWindows, IWebBrowserApp, ShellWindows},
         WindowsAndMessaging::{
             GW_HWNDNEXT, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
             GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
@@ -72,7 +77,7 @@ use windows::Win32::{
     },
 };
 
-use windows::core::{BOOL, PCWSTR};
+use windows::core::{BOOL, Interface, PCWSTR};
 
 const FIXTURE: &str = include_str!("../../benchmarks/windows-tasks/fixture.cs");
 const STARTUP: Duration = Duration::from_secs(20);
@@ -254,11 +259,69 @@ impl Drop for Stage {
             let _ = process.kill();
             let _ = process.wait();
         }
-        // Only the window this stage opened: Explorer is the user's shell.
-        if self.explorer {
+        // Only while it still shows this task's folder: Explorer is the user's shell.
+        if self.explorer && shows(&open_folders(), self.window, &self.state) {
             let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             let _ = within("File Explorer closes", || self.closed().then_some(()));
         }
+    }
+}
+
+/// Whether a File Explorer window shows `folder` or one inside it, and nothing else: a
+/// window with several tabs is listed once for each. A title is only a name, which another
+/// folder can share.
+fn shows(listed: &[(HWND, Option<PathBuf>)], window: HWND, folder: &Path) -> bool {
+    let mut tabs = listed.iter().filter(|(listed, _)| *listed == window);
+    match (tabs.next(), tabs.next(), folder.canonicalize()) {
+        (Some((_, Some(shown))), None, Ok(folder)) => shown
+            .canonicalize()
+            .is_ok_and(|shown| shown.starts_with(folder)),
+        _ => false,
+    }
+}
+
+/// Every File Explorer window and the folder it shows, when Windows can tell.
+fn open_folders() -> Vec<(HWND, Option<PathBuf>)> {
+    // On a thread of its own, so that this one's use of COM stays as Howl sets it.
+    let listed = thread::spawn(|| {
+        // SAFETY: COM is started and stopped here, after everything read is dropped.
+        unsafe {
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                return Vec::new();
+            }
+            let found = shell_windows().unwrap_or_default();
+            CoUninitialize();
+            found
+        }
+    });
+    let listed = listed.join().expect("list the File Explorer windows");
+    listed
+        .into_iter()
+        .map(|(window, folder)| (HWND(window as *mut _), folder))
+        .collect()
+}
+
+/// # Safety
+/// COM must be started on this thread.
+unsafe fn shell_windows() -> windows::core::Result<Vec<(isize, Option<PathBuf>)>> {
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let mut found = Vec::new();
+        for index in 0..windows.Count()? {
+            // One can close meanwhile.
+            let browser = windows
+                .Item(&index.into())
+                .and_then(|item| item.cast::<IWebBrowserApp>());
+            let Ok(browser) = browser else { continue };
+            let Ok(window) = browser.HWND() else { continue };
+            let folder = || {
+                let view: IShellFolderViewDual = browser.Document()?.cast()?;
+                let folder: Folder2 = view.Folder()?.cast()?;
+                windows::core::Result::Ok(PathBuf::from(folder.Self_()?.Path()?.to_string()))
+            };
+            found.push((window.0, folder().ok()));
+        }
+        Ok(found)
     }
 }
 
@@ -305,6 +368,28 @@ impl Stage {
         Ok(stage)
     }
 
+    fn explorer(folder: &Path) -> Result<Self, String> {
+        let windows = PathBuf::from(env::var_os("SystemRoot").ok_or("no SystemRoot")?);
+        let before = open_folders();
+        Command::new(windows.join("explorer.exe"))
+            .arg(folder)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let window = within("File Explorer opens the folder", || {
+            let now = open_folders();
+            let (window, _) = now.iter().find(|(window, _)| {
+                before.iter().all(|(earlier, _)| earlier != window) && shows(&now, *window, folder)
+            })?;
+            Some(*window)
+        })?;
+        Ok(Self {
+            process: None,
+            window,
+            state: folder.to_owned(),
+            explorer: true,
+        })
+    }
+
     fn open(case: &Case, exe: &Path, folder: &Path, work: &Path) -> Result<Self, String> {
         let Some(files) = &case.files else {
             let app = &desktop_tasks::apps()[&case.app];
@@ -334,22 +419,7 @@ impl Stage {
         }
         let windows = PathBuf::from(env::var_os("SystemRoot").ok_or("no SystemRoot")?);
         if case.app == "explorer" {
-            Command::new(windows.join("explorer.exe"))
-                .arg(work)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let name = work.file_name().unwrap().to_string_lossy().into_owned();
-            let window = within("File Explorer opens the folder", || {
-                visible(|window| {
-                    class(window) == "CabinetWClass" && title(window).starts_with(&name)
-                })
-            })?;
-            return Ok(Self {
-                process: None,
-                window,
-                state: work.to_owned(),
-                explorer: true,
-            });
+            return Self::explorer(work);
         }
         if visible(|window| class(window) == "Notepad").is_some() {
             return Err("close Notepad first: this task must not touch your own notes".into());
@@ -1071,6 +1141,54 @@ fn describe(mode: &str, arm: &str, local: Option<&Local>) -> Run {
 
 /// One at a time: each of these tests needs the desktop to itself.
 static DESKTOP: Mutex<()> = Mutex::new(());
+
+/// Two folders with the same name, and one whose name starts with it. The windows are only
+/// numbers here.
+#[test]
+fn a_file_explorer_window_is_the_tasks_only_when_it_shows_the_tasks_folder() {
+    let root = Folder(env::temp_dir().join(format!("howl-eval-shows-{}", std::process::id())));
+    let [task, inside, same_name, longer] =
+        ["a/task", "a/task/Archive", "b/task", "a/task-old"].map(|name| root.0.join(name));
+    for folder in [&inside, &same_name, &longer] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let [one, two] = [1, 2].map(|number| HWND(number as *mut _));
+    for other in [&same_name, &longer, &root.0] {
+        let listed = [(one, Some(other.clone())), (two, Some(task.clone()))];
+        assert!(!shows(&listed, one, &task), "{}", other.display());
+        assert!(shows(&listed, two, &task));
+    }
+    assert!(
+        shows(&[(one, Some(inside))], one, &task),
+        "a folder the task opened"
+    );
+    assert!(!shows(&[(one, None)], one, &task), "Windows cannot tell");
+    assert!(
+        !shows(&[(two, Some(task.clone()))], one, &task),
+        "it is not listed"
+    );
+    let tabs = [(one, Some(task.clone())), (one, Some(same_name))];
+    assert!(!shows(&tabs, one, &task), "someone else's tab is in it");
+}
+
+/// Only for a throwaway desktop: both windows show folders this test made.
+#[test]
+#[ignore = "opens windows on an interactive Windows desktop"]
+fn a_file_explorer_window_with_the_same_title_is_left_open() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
+    let root = Folder(env::temp_dir().join(format!("howl-eval-twins-{}", std::process::id())));
+    let [first, second] = ["a/task", "b/task"].map(|name| root.0.join(name));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    let other = Stage::explorer(&first).unwrap();
+    let task = Stage::explorer(&second).unwrap();
+    assert_eq!(title(other.window), title(task.window));
+    assert_ne!(other.window, task.window);
+    let window = task.window;
+    drop(task);
+    assert!(!unsafe { IsWindow(Some(window)) }.as_bool());
+    assert!(!other.closed());
+}
 
 /// Only for a throwaway desktop: it opens three of the suite's own windows, one of them
 /// through Windows Management Instrumentation, so that it is no child of this process.

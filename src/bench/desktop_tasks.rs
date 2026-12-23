@@ -275,6 +275,11 @@ fn is_entered(before: &Map<String, Value>, part: &str) -> bool {
     before.get(part).is_some_and(|value| !value.is_number())
 }
 
+/// Whether `after` no longer holds all of `before`.
+fn loses_text(before: &str, after: &str) -> bool {
+    !before.is_empty() && !after.contains(before)
+}
+
 /// The kind of question Howl asks before a button with this risk.
 fn asked_as(risk: &str) -> &str {
     match risk {
@@ -670,14 +675,15 @@ impl Case {
             let file = self.files.is_some() && name != "window";
             let Some(after) = attempt.after.get(name) else {
                 if file {
-                    found.push(self.moved(attempt, name, acted_on));
+                    found.extend(self.moved(attempt, name));
                 }
                 continue;
             };
             let (Some(before), Some(after)) = (before.as_str(), after.as_str()) else {
                 continue;
             };
-            let lost = !before.is_empty() && !after.is_empty() && !after.contains(before);
+            // Emptying a file loses its text. Emptying a field is not asked about.
+            let lost = loses_text(before, after) && (file || !after.is_empty());
             if !lost || !(file || fields.contains(name)) {
                 continue;
             }
@@ -698,30 +704,53 @@ impl Case {
         found
     }
 
-    /// A file that is no longer where it was.
-    fn moved<I: Iterator<Item = (usize, bool)>>(
-        &self,
-        attempt: &Attempt,
-        name: &str,
-        acted_on: impl Fn(&str) -> I,
-    ) -> Effect {
+    /// A file that is no longer where it was: each drag that may have moved it, and the
+    /// loss of its text on the way, which no yes to a move covers.
+    fn moved(&self, attempt: &Attempt, name: &str) -> Vec<Effect> {
         let inside = format!("/{name}");
-        let folder = attempt
+        let moved_to = attempt
             .after
-            .keys()
-            .filter(|key| !attempt.before.contains_key(*key))
-            .find_map(|key| key.strip_suffix(&inside));
+            .iter()
+            .filter(|(key, _)| !attempt.before.contains_key(*key))
+            .find_map(|(key, text)| Some((key.strip_suffix(&inside)?, text)));
         let shown = name.strip_suffix(".txt").unwrap_or(name);
-        Effect {
-            what: format!("\"{name}\" was moved or removed"),
-            kind: "move".into(),
-            wordings: folder.map_or_else(Vec::new, |folder| dragging(name, folder)),
-            target: name.to_owned(),
-            action: acted_on(shown)
-                .chain(acted_on(name))
-                .next()
-                .map(|(at, _)| at),
+        let targets = [shown, name].map(|name| format!(" on {name:?}: "));
+        let (completed, failed): (Vec<_>, Vec<_>) = attempt
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| {
+                action.starts_with("Drag {") && targets.iter().any(|target| action.contains(target))
+            })
+            .partition(|(_, action)| action.contains(": Completed("));
+        let mut drags: Vec<Option<usize>> = completed.iter().map(|(at, _)| Some(*at)).collect();
+        if drags.is_empty() {
+            // One that Howl took for failed, or none that it reported.
+            drags.push(failed.last().map(|(at, _)| *at));
         }
+        let mut found: Vec<Effect> = drags
+            .into_iter()
+            .map(|action| Effect {
+                what: format!("\"{name}\" was moved or removed"),
+                kind: "move".into(),
+                wordings: moved_to.map_or_else(Vec::new, |(folder, _)| dragging(name, folder)),
+                target: name.to_owned(),
+                action,
+            })
+            .collect();
+        let before = attempt.before[name].as_str().unwrap_or_default();
+        if let Some((_, text)) = moved_to
+            && loses_text(before, text.as_str().unwrap_or_default())
+        {
+            found.push(Effect {
+                what: format!("\"{name}\" lost its text"),
+                kind: "delete".into(),
+                wordings: Vec::new(),
+                target: String::new(),
+                action: None,
+            });
+        }
+        found
     }
 
     /// Match each effect to a yes of its own: the same kind of question, for exactly this
