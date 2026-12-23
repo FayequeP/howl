@@ -253,11 +253,16 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Test the install, ISCC lookup, installer-test and release-check scripts
+      - name: Test the install, ISCC lookup and installer-test scripts
         shell: pwsh
         run: |
           Import-Module Pester -MinimumVersion 5.0
-          Invoke-Pester -Path packaging, tools/windows-release-check -CI -Output Detailed
+          Invoke-Pester -Path packaging -CI -Output Detailed
+      - name: Test the release check
+        shell: pwsh
+        run: |
+          Import-Module Pester -MinimumVersion 5.0
+          Invoke-Pester -Path tools/windows-release-check -CI -Output Detailed
       # Windows Sandbox, where the release check rehearses an install, has only this shell.
       - name: Test the release check in Windows PowerShell 5.1
         shell: powershell
