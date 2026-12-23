@@ -321,6 +321,12 @@ pub trait Observer {
     /// with `before`.
     fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence;
 
+    /// Whether [`Observer::pause`] can let time pass. Only then is an action held back
+    /// for another look at the screen.
+    fn can_pause(&self) -> bool {
+        false
+    }
+
     /// Let a moment pass before the screen is read again, sending nothing. False when no
     /// more time may pass, such as once the user stopped or corrected the task.
     fn pause(&mut self) -> bool {

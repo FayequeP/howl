@@ -2334,6 +2334,10 @@ impl Observer for Bridge<'_, '_, '_> {
         }
     }
 
+    fn can_pause(&self) -> bool {
+        true
+    }
+
     fn pause(&mut self) -> bool {
         let state = self.0.borrow();
         state.rest(LOOK_AGAIN)
@@ -17489,6 +17493,181 @@ mod tests {
         }
     }
 
+    /// A second click on Export, by its id or its name, however the model plans it.
+    const REPEATS: [&[&str]; 4] = [
+        &[
+            r#"{"step":1,"goal":"The report is exported"}"#,
+            r#"{"act":2,"step":1,"do":"click","control":1}"#,
+        ],
+        &[
+            r#"{"step":1,"goal":"The report is exported"}"#,
+            r#"{"act":2,"step":1,"do":"click","name":"Export"}"#,
+        ],
+        &[
+            r#"{"cancel":1}"#,
+            r#"{"step":2,"goal":"The report is exported"}"#,
+            r#"{"act":2,"step":2,"do":"click","control":1}"#,
+        ],
+        &[
+            r#"{"cancel":1}"#,
+            r#"{"step":2,"goal":"The report is exported"}"#,
+            r#"{"act":2,"step":2,"do":"click","name":"Export"}"#,
+        ],
+    ];
+
+    #[test]
+    fn a_click_that_showed_nothing_is_not_sent_again_before_the_model_looks() {
+        for repeat in REPEATS {
+            for (landed, slow) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (mut rig, status) = exporting();
+                rig.desk.windows[0].silent_clicks = true;
+                let left: &[&str] = &[
+                    r#"{"cancel":1}"#,
+                    r#"{"step":2,"goal":"Nothing more"}"#,
+                    r#"{"cancel":2}"#,
+                    r#"{"done":"Exported."}"#,
+                ];
+                let mut model = Landing {
+                    inner: model(&[EXPORT, repeat, left]),
+                    status,
+                    changes: if landed {
+                        vec![(2, "Finished")]
+                    } else {
+                        vec![]
+                    },
+                };
+                // Whether the watch is over when the repeat comes or still to run.
+                let watch = Duration::from_millis(if slow { 0 } else { 300 });
+                let mut planned = watching("export the report once", watch);
+                rig.run(&mut planned, &mut model, true, usize::MAX);
+                let prompt = &model.inner.prompts[2].user;
+                assert_eq!(rig.actions(), ["click Export"], "{repeat:?}");
+                assert!(prompt.contains("its result is not known yet"), "{prompt}");
+                assert_eq!(prompt.contains("|Finished"), landed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_named_a_second_way_is_still_the_same_target() {
+        let act = |act: u32, target: &str| {
+            [
+                format!(r#"{{"step":{act},"goal":"Go on"}}"#),
+                format!(r#"{{"act":{act},"step":{act},"do":"click",{target}}}"#),
+            ]
+        };
+        let (id, name) = (r#""control":1"#, r#""name":"Export""#);
+        for (first, second, sent) in [
+            (id, name, vec!["click Export"]),
+            (name, id, vec!["click Export"]),
+            (name, name, vec!["click Export"]),
+            (
+                id,
+                r#""name":"Preview""#,
+                vec!["click Export", "click Preview"],
+            ),
+        ] {
+            let mut rig = Rig::new();
+            let buttons = &[(Role::Button, "Export"), (Role::Button, "Preview")];
+            rig.desk.windows[0] = Window::new("Reports", buttons, &rig.log);
+            let (first, second) = (act(1, first), act(2, second));
+            let held = sent.len() == 1;
+            let done = r#"{"done":"Finished."}"#;
+            let last: &[&str] = if held {
+                &[r#"{"cancel":2}"#, done]
+            } else {
+                &[done]
+            };
+            let mut model = model(&[
+                &[first[0].as_str(), &first[1]],
+                &[second[0].as_str(), &second[1]],
+                last,
+            ]);
+            rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions(), sent);
+            assert_eq!(
+                model.prompts[2]
+                    .user
+                    .contains("its result is not known yet"),
+                held
+            );
+        }
+    }
+
+    #[test]
+    fn a_click_two_buttons_answer_to_goes_to_neither() {
+        let mut rig = Rig::new();
+        let buttons = &[(Role::Button, "Export"), (Role::Button, "Export")];
+        rig.desk.windows[0] = Window::new("Reports", buttons, &rig.log);
+        let named: &[&str] = &[
+            r#"{"step":2,"goal":"The other one"}"#,
+            r#"{"act":2,"step":2,"do":"click","name":"Export"}"#,
+        ];
+        let by_id: &[&str] = &[
+            r#"{"step":2,"goal":"The other one"}"#,
+            r#"{"act":3,"step":2,"do":"click","control":2}"#,
+        ];
+        let done: &[&str] = &[r#"{"done":"Exported both."}"#];
+        let mut model = model(&[EXPORT, named, by_id, done]);
+        rig.run(&mut task("export both"), &mut model, true, usize::MAX);
+        assert!(model.prompts[2].user.contains("2 controls are named"));
+        assert_eq!(rig.actions().len(), 2, "the other Export plays at once");
+        assert_eq!(model.prompts.len(), 4);
+    }
+
+    #[test]
+    fn a_click_that_showed_nothing_is_retried_after_one_look_until_the_repeat_guard() {
+        let retry = |act: u32| {
+            [
+                r#"{"step":1,"goal":"The report is exported"}"#.to_owned(),
+                format!(r#"{{"act":{act},"step":1,"do":"click","control":1}}"#),
+            ]
+        };
+        // On a screen that stays the same the guard stops the third try; where each reply
+        // finds something new, as on a page that turns late, the retries go on.
+        for (changes, sent, prompts) in [
+            (vec![], 2, 4),
+            (vec![(2, "Page 1 of a"), (3, "b"), (4, "c"), (5, "d")], 4, 6),
+        ] {
+            let (mut rig, status) = exporting();
+            rig.desk.windows[0].silent_clicks = true;
+            let replies: Vec<_> = (1..=5).map(retry).collect();
+            let replies: Vec<Vec<&str>> = replies
+                .iter()
+                .map(|lines| lines.iter().map(String::as_str).collect())
+                .collect();
+            let mut lines: Vec<&[&str]> = replies.iter().map(Vec::as_slice).collect();
+            lines.push(&[r#"{"ask":"Export does nothing. What now?"}"#]);
+            let mut model = Landing {
+                inner: model(&lines),
+                status,
+                changes,
+            };
+            let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions().len(), sent, "{}", ended.result.message);
+            assert_eq!(model.inner.prompts.len(), prompts);
+        }
+    }
+
+    #[test]
+    fn a_click_refused_before_it_was_sent_is_retried_without_a_look() {
+        let (mut rig, _) = exporting();
+        rig.desk.windows[0].refuses = Some("Export");
+        let tries = Rc::new(Cell::new(0));
+        let counted = tries.clone();
+        rig.desk.windows[0].at_action = Some(Rc::new(move || counted.set(counted.get() + 1)));
+        let left: &[&str] = &[r#"{"cancel":1}"#, r#"{"ask":"Export is refused."}"#];
+        let mut model = model(&[EXPORT, REPEATS[0], left]);
+        rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+        assert_eq!(tries.get(), 2);
+        assert!(rig.actions().is_empty());
+        assert!(
+            !model.prompts[2]
+                .user
+                .contains("its result is not known yet")
+        );
+    }
+
     #[test]
     fn repeats_planned_together_play_at_once() {
         let (mut rig, _) = exporting();
@@ -17514,11 +17693,16 @@ mod tests {
         ];
         let left: &[&str] = &[r#"{"cancel":2}"#, r#"{"done":"Exported."}"#];
         let done: &[&str] = &[r#"{"done":"Exported and switched."}"#];
-        for lands in [true, false] {
+        for (lands, silent) in [(true, false), (false, false), (true, true), (false, true)] {
             let (mut rig, status) = exporting();
+            rig.desk.windows[0].silent_clicks = silent;
+            let mut switch = switch.to_vec();
+            if silent {
+                switch.insert(0, r#"{"cancel":1}"#);
+            }
             rig.desk.windows[1] = Window::new("Other", &[(Role::Button, "Go")], &rig.log);
             let mut model = Landing {
-                inner: model(&[EXPORT, switch, if lands { left } else { done }]),
+                inner: model(&[EXPORT, &switch, if lands { left } else { done }]),
                 status,
                 changes: if lands { vec![(2, "Finished")] } else { vec![] },
             };

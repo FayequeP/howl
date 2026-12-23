@@ -899,13 +899,12 @@ impl Task {
         ))
     }
 
-    /// The click or key press of an earlier reply that `action` repeats, or whose window
-    /// it leaves, while the app took it and nothing shows what it led to. None for actions
-    /// planned together, and for one the model planned again after a look.
+    /// The click or key press sent in an earlier reply that `action`, aimed at its
+    /// control, repeats or whose window it leaves, while nothing shows what that one led
+    /// to, whether the app was seen to take it or not. None for actions planned together,
+    /// and for one the model planned again after a look.
     fn too_soon(&self, action: &Action) -> Option<ActId> {
-        let pending = self
-            .pending()
-            .filter(|act| matches!(act.state, ActState::Verified(_)))?;
+        let pending = self.pending()?;
         let signature = action.op.signature();
         let (reply, _) = self.sent_in.get(&pending.action.id)?;
         ((leaves(&action.op) || pending.action.op.signature() == signature)
@@ -961,7 +960,17 @@ impl Task {
             .action
             .clone();
         self.queue.seal_before(action.step);
-        if let Some(pending) = self.too_soon(&action) {
+        let mut before = hands.observer.snapshot();
+        let named = action
+            .name
+            .as_ref()
+            .map(|name| named(&action.op, name, &before));
+        if let Some(Ok(control)) = named {
+            action.op.aim(control);
+        }
+        if hands.observer.can_pause()
+            && let Some(pending) = self.too_soon(&action)
+        {
             let changed = self.watch(pending, hands);
             if hands.inbox.stopped() {
                 return Err(Interrupt::Stop(Outcome::Stopped));
@@ -983,8 +992,8 @@ impl Task {
                 self.replan = true;
                 return Ok(());
             }
+            before = hands.observer.snapshot();
         }
-        let mut before = hands.observer.snapshot();
         let screen = Screen::of(&before);
         self.attempts.look(&screen);
         if let Some((previous, seen)) = &self.reply_seen
@@ -994,17 +1003,13 @@ impl Task {
             self.stop_for_new_plan(act);
             return Ok(());
         }
-        if let Some(name) = &action.name {
-            match named(&action.op, name, &before) {
-                Ok(control) => {
-                    action.op.aim(control);
-                    self.queue.aim(act, control);
-                }
-                Err(problem) => {
-                    self.queue.record(act, ActState::Failed(problem));
-                    return Ok(());
-                }
+        match named {
+            Some(Ok(control)) => self.queue.aim(act, control),
+            Some(Err(problem)) => {
+                self.queue.record(act, ActState::Failed(problem));
+                return Ok(());
             }
+            None => {}
         }
         if let Some(problem) = unusable_target(&action.op.controls(), &before) {
             self.queue.record(act, ActState::Failed(problem));
