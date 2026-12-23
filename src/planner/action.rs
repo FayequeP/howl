@@ -151,6 +151,19 @@ impl Op {
             if matches!(keys.to_ascii_lowercase().as_str(), "tab" | "shift+tab" | "ctrl+a"))
     }
 
+    /// Whether this is a key press that moves one step, such as down a list: pressed
+    /// again it moves one further, rather than doing the same thing twice.
+    pub fn steps(&self) -> bool {
+        let Op::Press { keys, .. } = self else {
+            return false;
+        };
+        let keys = keys.to_ascii_lowercase();
+        matches!(
+            keys.strip_prefix("shift+").unwrap_or(&keys),
+            "tab" | "up" | "down" | "left" | "right" | "pageup" | "pagedown"
+        )
+    }
+
     pub fn control(&self) -> Option<ControlId> {
         match self {
             Op::Click { control }

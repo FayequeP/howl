@@ -902,12 +902,14 @@ impl Task {
     /// The click or key press sent in an earlier reply that `action`, aimed at its
     /// control, repeats or whose window it leaves, while nothing shows what that one led
     /// to, whether the app was seen to take it or not. None for actions planned together,
-    /// and for one the model planned again after a look.
+    /// for a key that moves one step further, and for one the model planned again after a
+    /// look.
     fn too_soon(&self, action: &Action) -> Option<ActId> {
         let pending = self.pending()?;
         let signature = action.op.signature();
         let (reply, _) = self.sent_in.get(&pending.action.id)?;
-        ((leaves(&action.op) || pending.action.op.signature() == signature)
+        let repeats = pending.action.op.signature() == signature && !action.op.steps();
+        ((leaves(&action.op) || repeats)
             && *reply != self.replies
             && !self.looked_for.contains(&signature))
         .then_some(pending.action.id)

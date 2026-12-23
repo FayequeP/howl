@@ -17650,6 +17650,36 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_moves_one_step_is_pressed_again_without_a_look_and_a_save_is_not() {
+        for (keys, sent) in [
+            ("down", 2),
+            ("shift+tab", 2),
+            ("ctrl+s", 1),
+            ("alt+left", 1),
+        ] {
+            for seen in [false, true] {
+                let (mut rig, _) = exporting();
+                rig.desk.press_changes = seen;
+                let press = |act: u32| {
+                    format!(r#"{{"act":{act},"step":{act},"do":"press","keys":"{keys}"}}"#)
+                };
+                let (first, second) = (press(1), press(2));
+                let mut again = vec![r#"{"step":2,"goal":"One further"}"#, &second];
+                if !seen {
+                    again.insert(0, r#"{"cancel":1}"#);
+                }
+                let mut model = model(&[
+                    &[r#"{"step":1,"goal":"One further"}"#, &first],
+                    &again,
+                    &[r#"{"cancel":2}"#, r#"{"ask":"Which one?"}"#],
+                ]);
+                rig.run(&mut task("move on"), &mut model, true, usize::MAX);
+                assert_eq!(rig.actions().len(), sent, "{keys}, seen {seen}");
+            }
+        }
+    }
+
+    #[test]
     fn a_click_refused_before_it_was_sent_is_retried_without_a_look() {
         let (mut rig, _) = exporting();
         rig.desk.windows[0].refuses = Some("Export");

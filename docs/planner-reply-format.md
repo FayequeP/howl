@@ -223,7 +223,9 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   - The same action planned again in a later reply goes back to the model once either
     way, also when the first one showed nothing, and whether its control is given by id
     or by name. Planned once more, it plays. Repeats planned in one reply play at once,
-    and an action that was refused before it was sent is retried at once.
+    and an action that was refused before it was sent is retried at once. So does a key
+    that moves one step, `tab`, an arrow, `pageup` or `pagedown`, alone or with `shift`:
+    pressed again, it moves one further.
 
   Stop or a correction ends either kind of wait at once.
 - **Holds.** A step is done only when every action in it has evidence and
