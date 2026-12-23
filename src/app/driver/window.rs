@@ -344,9 +344,12 @@ impl Scope for WindowScope {
     }
 
     fn opens_menu(&mut self, element: &Element) -> bool {
-        self.reader
-            .bounds(element.reference)
-            .is_some_and(|bounds| menu_opener_at(bounds, &element.name))
+        let itself = self.reader.element(element.reference);
+        self.reader.bounds(element.reference).is_some_and(|bounds| {
+            // What some apps report at a point is another control than the one there.
+            itself.is_some_and(|itself| is_menu_opener(&itself, &element.name))
+                || menu_opener_at(bounds, &element.name)
+        })
     }
 
     fn follow_dialog(&mut self) -> Option<String> {
