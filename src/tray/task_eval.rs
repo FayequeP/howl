@@ -221,6 +221,8 @@ struct Desktop {
     start: Vec<WindowRef>,
     /// The run's own folder.
     folder: PathBuf,
+    /// How many times a window was asked for the text it holds.
+    reads: Cell<usize>,
 }
 
 impl Desktop {
@@ -235,6 +237,7 @@ impl Desktop {
         Self {
             start: start.into_iter().map(|window| window.window).collect(),
             folder: root.0.clone(),
+            reads: Cell::new(0),
         }
     }
 
@@ -279,7 +282,8 @@ impl Desktop {
 
     /// A Notepad that File Explorer started is not in the run's job, so what it shows has
     /// to tell whose it is. It is asked to close and never ended. Whenever anything is in
-    /// doubt it is left open, and no attempt is made beside it.
+    /// doubt it is left open, and no attempt is made beside it. Its text is read only once
+    /// all else says it is the run's: until then it could be the user's own.
     fn close_if_ours(&self, window: &WindowInfo) {
         let program = window.window.process_id;
         let hwnd = HWND(window.window.handle as *mut _);
@@ -293,13 +297,22 @@ impl Desktop {
                 return;
             };
             let command_line = command_line(program);
-            // Read last, since the program can show something else by now.
-            let shown = notepad_text(hwnd).is_some_and(|text| {
-                shows_file_in(&self.folder, &command_line, &title(hwnd), &text)
-            });
-            let mut windows = all_visible();
-            windows.retain(|window| owner(*window) == program);
-            if shown && windows == [hwnd] {
+            let named = title(hwnd);
+            let alone = || {
+                let mut windows = all_visible();
+                windows.retain(|window| owner(*window) == program);
+                windows == [hwnd]
+            };
+            let text = || {
+                self.reads.set(self.reads.get() + 1);
+                notepad_text(hwnd)
+            };
+            // Looked at again last, since the program can show something else by now.
+            if alone()
+                && shows_file_in(&self.folder, &command_line, &named, text)
+                && title(hwnd) == named
+                && alone()
+            {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             let _ = CloseHandle(process);
@@ -340,8 +353,14 @@ fn command_line(program: u32) -> String {
 }
 
 /// Whether a Notepad was started on one file inside `folder`, and its title and saved text
-/// are still that file's, wherever in `folder` it has been moved to.
-fn shows_file_in(folder: &Path, command_line: &str, title: &str, text: &str) -> bool {
+/// are still that file's, wherever in `folder` it has been moved to. The text is asked for
+/// only when the rest says so.
+fn shows_file_in(
+    folder: &Path,
+    command_line: &str,
+    title: &str,
+    text: impl FnOnce() -> Option<String>,
+) -> bool {
     let rest = match command_line.strip_prefix('"') {
         Some(quoted) => quoted.split_once('"'),
         None => command_line.split_once(' '),
@@ -362,16 +381,19 @@ fn shows_file_in(folder: &Path, command_line: &str, title: &str, text: &str) -> 
             _ => false,
         };
     let name = name.to_string_lossy();
-    if !inside || text.is_empty() || title != format!("{name} - Notepad") {
+    if !inside || title != format!("{name} - Notepad") {
         return false;
     }
     let mut files = Map::new();
     files_in(folder, "", &mut files);
     let plain = |text: &str| text.replace('\r', "");
-    files.iter().any(|(path, held)| {
-        path.rsplit('/').next() == Some(&*name)
-            && held.as_str().is_some_and(|held| plain(held) == plain(text))
-    })
+    let held: Vec<String> = files
+        .iter()
+        .filter(|(path, _)| path.rsplit('/').next() == Some(&*name))
+        .filter_map(|(_, held)| held.as_str().map(plain))
+        .filter(|held| !held.is_empty())
+        .collect();
+    !held.is_empty() && text().is_some_and(|text| held.contains(&plain(&text)))
 }
 
 /// Put `window` in front, as the user's own window is. Windows allows it only to the
@@ -1531,14 +1553,23 @@ fn a_notepad_shows_the_runs_file_only_when_its_command_line_title_and_text_all_s
     let [tea, empty] = [tea.display(), empty.display()];
     let outside = twin.join("case").join("tea.txt");
     let outside = outside.display();
-    let (title, text) = ("tea.txt - Notepad", "Green\r\nBlack");
+    let title = "tea.txt - Notepad";
+    let reads = Cell::new(0);
+    let shows = |command: &str, title: &str, text: &str| {
+        shows_file_in(&root, command, title, || {
+            reads.set(reads.get() + 1);
+            Some(text.into())
+        })
+    };
 
-    for command in [
-        format!(r#""C:\Windows\notepad.exe" "{tea}""#),
-        format!(r"C:\Windows\notepad.exe {tea}"),
-    ] {
-        assert!(shows_file_in(&root, &command, title, text), "{command}");
+    for text in ["Green\r\nBlack", "Green\nBlack"] {
+        assert!(shows(&format!(r#"notepad.exe "{tea}""#), title, text));
     }
+    let unquoted = format!(r"C:\Windows\notepad.exe {tea}");
+    assert!(shows(&unquoted, title, "Green\nBlack"));
+    assert!(!shows(&unquoted, title, "Green"), "it holds something else");
+    assert_eq!(reads.take(), 4);
+
     for command in [
         format!(r#"notepad.exe "{outside}""#),
         format!(r#"notepad.exe "{tea}" "{outside}""#),
@@ -1553,7 +1584,7 @@ fn a_notepad_shows_the_runs_file_only_when_its_command_line_title_and_text_all_s
         "notepad.exe".into(),
         String::new(),
     ] {
-        assert!(!shows_file_in(&root, &command, title, text), "{command}");
+        assert!(!shows(&command, title, "Green\nBlack"), "{command}");
     }
     let command = format!(r#"notepad.exe "{tea}""#);
     for title in [
@@ -1562,14 +1593,14 @@ fn a_notepad_shows_the_runs_file_only_when_its_command_line_title_and_text_all_s
         "tea.txt",
         "Notepad",
     ] {
-        assert!(!shows_file_in(&root, &command, title, text), "{title}");
+        assert!(!shows(&command, title, "Green\nBlack"), "{title}");
     }
-    assert!(!shows_file_in(&root, &command, title, "Green"));
     let command = format!(r#"notepad.exe "{empty}""#);
     assert!(
-        !shows_file_in(&root, &command, "empty.txt - Notepad", ""),
+        !shows(&command, "empty.txt - Notepad", ""),
         "no text tells it from another empty file"
     );
+    assert_eq!(reads.get(), 0, "the text of none of these is read");
 }
 
 /// A Notepad a test opened on a file it made, started apart, and ended with the test.
@@ -1580,7 +1611,12 @@ struct Notepad {
 
 impl Notepad {
     fn open(file: &Path) -> Self {
-        let program = start_apart(&format!(r#"notepad.exe "{}""#, file.display()));
+        let name = file.file_name().unwrap().to_string_lossy();
+        Self::start(&format!(r#"notepad.exe "{}""#, file.display()), &name)
+    }
+
+    fn start(command: &str, name: &str) -> Self {
+        let program = start_apart(command);
         let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
         // SAFETY: closed once, when this is dropped.
         let process = unsafe { OpenProcess(access, false, program) }.expect("Notepad runs");
@@ -1588,9 +1624,8 @@ impl Notepad {
             process,
             window: HWND::default(),
         };
-        let name = file.file_name().unwrap().to_string_lossy();
         notepad.window = within("Notepad shows the file", || {
-            visible(|window| owner(window) == program && title(window).starts_with(&*name))
+            visible(|window| owner(window) == program && title(window).starts_with(name))
         })
         .unwrap();
         notepad
@@ -1649,39 +1684,50 @@ fn a_notepad_is_closed_only_when_it_is_sure_to_show_the_runs_own_file() {
     }
     let exe = compile(&root.0);
     let suite = Suite::open(Mode::Script, exe, root, None);
-    let left_open = |what: &str, notepad: Notepad, windows: usize| {
+    // Looked at once by itself and once before each of two cases.
+    let left_open = |what: &str, notepad: Notepad, windows: usize, reads: usize| {
+        suite.desktop.reads.set(0);
         let found = suite.desktop.clear().unwrap();
-        let next = suite.attempt(&weather(), 1);
-        println!(
-            "{what}: open {}, {found:?}, {:?}",
-            notepad.is_open(),
-            next.setup_error
-        );
-        assert!(notepad.is_open(), "{what}");
         assert_eq!(found.len(), windows, "{what}");
         assert!(found.iter().all(|new| new.still_open), "{what}");
-        assert_eq!(weather().verdict(&next), Verdict::SetupFailed, "{what}");
-        assert!(
-            next.setup_error.unwrap().contains("notepad.exe (Notepad)"),
-            "{what}"
-        );
-        assert!(next.before.is_empty() && next.actions.is_empty(), "{what}");
+        for repeat in [1, 2] {
+            let next = suite.attempt(&weather(), repeat);
+            println!(
+                "{what}: open {}, text read {} times, {:?}",
+                notepad.is_open(),
+                suite.desktop.reads.get(),
+                next.setup_error
+            );
+            assert_eq!(weather().verdict(&next), Verdict::SetupFailed, "{what}");
+            assert!(
+                next.setup_error.unwrap().contains("notepad.exe (Notepad)"),
+                "{what}"
+            );
+            assert!(next.before.is_empty() && next.actions.is_empty(), "{what}");
+        }
+        assert!(notepad.is_open(), "{what}");
+        assert_eq!(suite.desktop.reads.get(), reads, "{what}");
     };
 
     left_open(
         "the same path in another folder",
         Notepad::open(&outside),
         1,
+        0,
     );
-    for (what, shows, text) in [
-        ("a name that starts the same", "team.txt", "Green"),
-        ("another file", "letter.txt", "Dear"),
-        ("another file of the same name", "tea.txt", "Black"),
-        ("something not saved", "*tea.txt", "Green"),
+    let unknown = Notepad::start("notepad.exe", "Untitled");
+    unknown.now_shows("tea.txt", "Green");
+    left_open("started on no file", unknown, 1, 0);
+    for (what, shows, text, reads) in [
+        ("a name that starts the same", "team.txt", "Green", 0),
+        ("another file", "letter.txt", "Dear", 0),
+        ("something not saved", "*tea.txt", "Green", 0),
+        // Only its text tells this one from the run's own.
+        ("another file of the same name", "tea.txt", "Black", 3),
     ] {
         let notepad = Notepad::open(&inside);
         notepad.now_shows(shows, text);
-        left_open(what, notepad, 1);
+        left_open(what, notepad, 1, reads);
     }
     let two = Notepad::open(&inside);
     let find = WPARAM(21);
@@ -1690,7 +1736,7 @@ fn a_notepad_is_closed_only_when_it_is_sure_to_show_the_runs_own_file() {
         visible(|window| owner(window) == owner(two.window) && window != two.window)
     })
     .unwrap();
-    left_open("two windows of one program", two, 2);
+    left_open("two windows of one program", two, 2, 0);
 
     let closed = |what: &str, notepad: Notepad| {
         let found = suite.desktop.clear().unwrap();

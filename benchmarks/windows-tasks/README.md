@@ -39,7 +39,8 @@ A file that File Explorer opens starts in a program this run did not start. The 
 such a window to close, and never ends it, only when all of this holds: it is the classic
 Notepad with one window, it was started on one file inside the run's own folder, and its
 title and saved text are that file's. Anything else stays open, such as a page Howl opened
-in a browser that was already running, or the Notepad with tabs of Windows 11.
+in a browser that was already running, or the Notepad with tabs of Windows 11. A window's
+text is read only after everything else has matched, and is compared, never recorded.
 
 Before and after each attempt the run compares the windows Howl would list in a request
 with those that were there when the run began. While a new one is still open, no attempt is
