@@ -36,9 +36,10 @@ that list. It closes a File Explorer window only if that window opened for the t
 still shows the task's folder or one inside it; the title is not enough.
 
 A file that File Explorer opens starts in a program this run did not start. The run asks
-that window to close, and never ends it, if the program was started on a file in the run's
-own folder and the title names that file. Anything else stays open, such as a page Howl
-opened in a browser that was already running.
+such a window to close, and never ends it, only when all of this holds: it is the classic
+Notepad with one window, it was started on one file inside the run's own folder, and its
+title and saved text are that file's. Anything else stays open, such as a page Howl opened
+in a browser that was already running, or the Notepad with tabs of Windows 11.
 
 Before and after each attempt the run compares the windows Howl would list in a request
 with those that were there when the run began. While a new one is still open, no attempt is
