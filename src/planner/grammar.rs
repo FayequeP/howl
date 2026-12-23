@@ -194,8 +194,8 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
 /// The actions this turn's table allows, each aimed only at controls it can work on:
 /// typing at text fields, a toggle at anything else, a click at anything but a checkbox
 /// whose state Howl reads, which a toggle takes to a named state, and a choice at a list
-/// or menu item with that item's own name, which is what the executor accepts. A key press goes
-/// where the keyboard focus is. An empty table allows no action on a control.
+/// or menu item with that item's own name, which is what the executor accepts. A key
+/// press goes where the keyboard focus is. An empty table allows no action on a control.
 struct Ops {
     moves: Vec<&'static str>,
     typing: bool,
