@@ -86,8 +86,9 @@ it, and `howl-bench` turns the results into the trials it joins to those samples
 ```powershell
 $env:HOWL_EVAL_MODE = 'local'
 $env:HOWL_EVAL_OUT = "$out\results.jsonl"
-cargo test --release --locked --bin howl-tray --no-run   # prints the program's path
-python $tool run --label baseline-local --out $out\b1.json --timeout 3600 -- target\release\deps\howl_tray-<hash>.exe windows_tasks_through_the_tray --ignored --nocapture
+cargo test --release --locked --bin howl-tray --no-run
+$runner = '...'   # the howl_tray-<hash>.exe it just named
+python $tool run --label baseline-local --out $out\b1.json --timeout 3600 -- $runner windows_tasks_through_the_tray --ignored --nocapture
 cargo run --release --locked --bin howl-bench -- tasks --trials baseline-local $out\results.jsonl | Out-File -Encoding utf8 $out\trials.jsonl
 python $tool report $out\b1.json --trials $out\trials.jsonl
 ```
