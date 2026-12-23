@@ -8,7 +8,7 @@ use howlpc::{
     safety::{contract::Impact, typing_impact},
     uia::{
         NativeUi, NativeUiEvents,
-        contract::{Role, TreeQuality, UiEvents, UiReader},
+        contract::{ElementRef, Role, Toggled, TreeQuality, UiEvents, UiReader},
     },
     verification::{
         EventVerifier,
@@ -540,6 +540,21 @@ foreach ($name in 'Plain', 'Reverted') {
     [void]$rows.Children.Add($box)
     Note $box
 }
+Add-Type -ReferencedAssemblies PresentationFramework, PresentationCore, WindowsBase, System.Xaml, UIAutomationTypes, UIAutomationProvider @'
+using System.Windows.Automation.Peers;
+using System.Windows.Controls;
+public class Stateless : Label {
+    protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
+    class Peer : FrameworkElementAutomationPeer {
+        public Peer(Stateless owner) : base(owner) { }
+        protected override AutomationControlType GetAutomationControlTypeCore() { return AutomationControlType.CheckBox; }
+    }
+}
+'@
+$stateless = New-Object Stateless
+$stateless.Content = 'Stateless'
+[Windows.Automation.AutomationProperties]::SetName($stateless, 'Stateless')
+[void]$rows.Children.Add($stateless)
 $window.Content = $rows
 [void]$window.ShowDialog()
 "#;
@@ -594,15 +609,24 @@ impl CheckBoxes {
             .collect()
     }
 
-    fn toggle(&mut self, name: &str) -> Verification {
-        let target = self
-            .reader
+    fn find(&mut self, name: &str) -> ElementRef {
+        self.reader
             .snapshot()
             .elements
             .into_iter()
             .find(|element| element.role == Role::Checkbox && element.name == name)
             .unwrap_or_else(|| panic!("{name} is in the tree"))
-            .reference;
+            .reference
+    }
+
+    /// What Howl reads the box as.
+    fn reads(&mut self, name: &str) -> Option<Toggled> {
+        let target = self.find(name);
+        self.reader.toggled(target)
+    }
+
+    fn toggle(&mut self, name: &str) -> Verification {
+        let target = self.find(name);
         self.events.discard_pending();
         let receipt = self
             .executor
@@ -642,6 +666,43 @@ fn a_check_box_that_changed_is_confirmed_in_each_state() {
             assert_eq!(boxes.states(name), states[..so_far], "{name}");
         }
     }
+}
+
+#[test]
+fn a_check_box_reads_as_the_state_its_app_holds() {
+    let _session = one_session();
+    let mut boxes = CheckBoxes::open(CHECK_BOX_FIXTURE, "read");
+    for state in [
+        Toggled::Off,
+        Toggled::On,
+        Toggled::Indeterminate,
+        Toggled::Off,
+    ] {
+        let held = match boxes.states("Three").last().map(String::as_str) {
+            Some("Unchecked") => Toggled::Off,
+            Some("Checked") => Toggled::On,
+            Some("Indeterminate") => Toggled::Indeterminate,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(held, state);
+        assert_eq!(boxes.reads("Three"), Some(state));
+        boxes.toggle("Three");
+    }
+    let old = boxes.find("Plain");
+    assert_eq!(boxes.reader.toggled(old), Some(Toggled::Off));
+    boxes.reader.snapshot();
+    assert_eq!(boxes.reader.toggled(old), None, "an older read's reference");
+    let gone = boxes.find("Gone");
+    boxes.toggle("Gone");
+    assert_eq!(boxes.reader.toggled(gone), None, "a box that is gone");
+}
+
+#[test]
+fn a_check_box_that_gives_no_state_reads_as_none() {
+    let _session = one_session();
+    let mut boxes = CheckBoxes::open(WPF_CHECK_BOX_FIXTURE, "stateless");
+    assert_eq!(boxes.reads("Plain"), Some(Toggled::Off));
+    assert_eq!(boxes.reads("Stateless"), None);
 }
 
 #[test]
