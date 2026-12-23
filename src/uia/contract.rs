@@ -24,6 +24,22 @@ pub enum Toggled {
     Indeterminate,
 }
 
+impl Toggled {
+    pub const ALL: [Self; 3] = [Self::On, Self::Off, Self::Indeterminate];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.name() == name)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeQuality {
     Usable,

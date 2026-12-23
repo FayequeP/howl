@@ -43,6 +43,7 @@ after a step line (rule 1).
 | `control` | act | Id of a control in the controls table of the current turn |
 | `name` | act (click, double, focus, type, toggle), instead of `control` | The visible name of a control on a screen an earlier action of the reply will open, 1 to 100 characters. Howl finds it when the action plays (see Named controls) |
 | `onto` | act (drag) | Id of the control in the same table to drop `control` onto |
+| `to` | act (toggle), optional | The state the checkbox should be in: `on`, `off` or `indeterminate`. A drag into a screenshot has its own `to`, a point |
 | `text` | act (type) | The text the field should hold afterwards (replaces what is there, so Howl asks first when the field already holds text; Howl also asks first when the text, ignoring case, spacing and surrounding quotes, is not a whole run of one of the user's instructions, or when it reads as a key or chord) |
 | `option` | act (select) | The visible name of the option to choose |
 | `keys` | act (press) | A key or chord: `enter`, `tab`, `ctrl+s`, `ctrl+shift+n`, `alt+f4` |
@@ -66,7 +67,7 @@ once. Unknown keys are refused.
 | `double` | `control` or `name` | | Double-click an item, such as a file, list item or icon, to open it |
 | `focus` | `control` or `name` | | Put the keyboard focus on a control, such as a field before pressing keys |
 | `type` | `control` or `name`, `text` | | Set an edit box or document to `text` |
-| `toggle` | `control` or `name` | | Flip a checkbox or switch |
+| `toggle` | `control` or `name` | `to` | With `to`, take a checkbox to that state (see Checkboxes); without it, flip a switch once |
 | `select` | `control`, `option` | | Choose an option in a combo box or list |
 | `press` | `keys` | `control` | Press keys on `control` if given, else on the focused control |
 | `scroll` | `control`, `lines` | | Scroll a list, document or pane |
@@ -195,6 +196,17 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 - **Proof.** After an action plays, Howl asks its observer for evidence that
   the screen changed as the action intended. The executor saying "done" is
   not proof. An action with no evidence is **unverified**.
+- **Checkboxes.** The controls table shows each checkbox as `on`, `off`,
+  `indeterminate`, or `unknown` when Howl cannot read it. A `toggle` with `to`
+  is judged by that state, read just before it plays. When the checkbox is
+  already as wanted, Howl sends nothing, asks nothing, counts the action as
+  confirmed and tells the model so; the same action a third time on the same
+  screen stops the task as a repeat. A change that leaves another state, such
+  as one step of a three-state checkbox, holds the step, so the model can
+  toggle again or cancel. For an `unknown` checkbox, only the exact repeat of
+  the last confirmed action is left out. `click` and `double` with the id of a
+  checkbox Howl can read are refused, since a click does not say which state is
+  wanted.
 - **Holds.** A step is done only when every action in it has evidence and
   the reply has moved past it: a line for another step, a `cancel`, `ask`
   or `done`, or the end of the reply. Until then more actions may still join
@@ -320,6 +332,8 @@ Problems, in the words Howl uses (`<...>` is filled in):
 | `step <n> did not finish; write its step line again to retry it` | act alone on a step that was not already held when the reply began |
 | `act <n> is used already; the next act id is <m>` | Act id not new |
 | `control <n> is not in the controls table` | Unknown control |
+| `control <n> is a checkbox; use toggle with "to" to say which state it should be in` | `click` or `double` on a checkbox whose state Howl reads |
+| `"to" must be "on", "off" or "indeterminate"` | `toggle` with another `to` |
 | `"<do>" needs "control" or "name"` | click, type or toggle with neither |
 | `"<do>" takes "control" or "name", not both` | click, type or toggle with both |
 | `a reply holds at most 8 actions; the next reply goes on from here` | A ninth act line in one reply |
@@ -495,7 +509,8 @@ only this grammar writes plans that run away (Qwen3.5-2B reached the 16-step
 limit with nothing done):
 
 - `control` is narrowed to the ids in the table, `type` to its text fields,
-  `toggle` to its other controls, and `select` to a list or menu item with
+  `toggle` to its other controls, with `to` required for a checkbox, `click`
+  and `double` to controls that are not a checkbox Howl can read, and `select` to a list or menu item with
   that item's own name as `option`. `press` takes no control. `drag` needs a
   table of two controls or more. An empty table allows no action on a
   control: only `press`, `open`, `switch`, `wait`, `cancel`, `ask` and `done`.
@@ -525,7 +540,7 @@ act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
 op      ::= click | type | toggle | select | press | scroll | open | switch | drag | double | focus | wait
 click   ::= "\"click\"," target
 type    ::= "\"type\"," target ",\"text\":" text
-toggle  ::= "\"toggle\"," target
+toggle  ::= "\"toggle\"," target (",\"to\":" state)?
 select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
@@ -536,6 +551,7 @@ double  ::= "\"double\"," target
 focus   ::= "\"focus\"," target
 wait    ::= "\"wait\",\"ms\":" ms
 target  ::= "\"control\":" control | "\"name\":" name
+state   ::= "\"on\"" | "\"off\"" | "\"indeterminate\""
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
 ask     ::= "{\"ask\":" text "}"

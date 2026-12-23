@@ -231,6 +231,15 @@ impl StepQueue {
                 {
                     return Err(format!("control {control} is not in the controls table"));
                 }
+                if let Op::Click { control } | Op::Double { control } = action.op
+                    && table
+                        .control(control)
+                        .is_some_and(|row| row.toggled().is_some())
+                {
+                    return Err(format!(
+                        "control {control} is a checkbox; use toggle with \"to\" to say which state it should be in"
+                    ));
+                }
                 match self.step(step).map(|step| step.state.clone()) {
                     None => self.steps.push(Step {
                         id: step,
@@ -377,6 +386,20 @@ impl StepQueue {
             .filter_map(|id| self.act(*id))
             .find(|act| !matches!(act.action.op, Op::Inspect { .. } | Op::Wait { .. }))
             .filter(|act| !matches!(act.state, ActState::Verified(_)))
+    }
+
+    /// Whether the last action Howl sent was `op` and was seen to work.
+    pub fn just_confirmed(&self, op: &Op) -> bool {
+        self.sent
+            .last()
+            .and_then(|id| self.act(*id))
+            .is_some_and(|act| act.action.op == *op && matches!(act.state, ActState::Verified(_)))
+    }
+
+    /// Whether action `id` was handed to the executor: a toggle whose checkbox already
+    /// reads as wanted is confirmed without it.
+    pub fn was_sent(&self, id: ActId) -> bool {
+        self.sent.contains(&id)
     }
 
     /// Whether any action of step `step` was handed to the executor.

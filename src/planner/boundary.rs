@@ -1,5 +1,5 @@
 use super::{
-    super::vision::Area,
+    super::{uia::contract::Toggled, vision::Area},
     action::{Action, ControlId, Point},
     safety::ApprovalRequest,
 };
@@ -18,6 +18,16 @@ pub struct Control {
     pub name: String,
     pub value: String,
     pub enabled: bool,
+}
+
+impl Control {
+    /// What a checkbox reads as; `None` for any other control and for a checkbox whose
+    /// state could not be read.
+    pub fn toggled(&self) -> Option<Toggled> {
+        (self.role == "checkbox")
+            .then(|| Toggled::named(&self.value))
+            .flatten()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

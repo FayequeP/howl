@@ -846,6 +846,24 @@ impl Task {
         self.queue.act(self.unseen_point?)
     }
 
+    /// What shows that a toggle has nothing left to do: its checkbox reads as wanted, or
+    /// cannot be read and the last action sent already set it so.
+    fn already_set(&self, op: &Op, now: &Snapshot) -> Option<String> {
+        let Op::Toggle {
+            control,
+            to: Some(to),
+        } = op
+        else {
+            return None;
+        };
+        let row = now.control(*control)?;
+        let set = match row.toggled() {
+            Some(state) => state == *to,
+            None => self.queue.just_confirmed(op),
+        };
+        set.then(|| format!("\"{}\" is already {}", row.name, to.name()))
+    }
+
     /// The screen changed by itself before `act` played: stop the rest of the reply.
     fn stop_for_new_plan(&mut self, act: ActId) {
         self.queue.replan(
@@ -934,6 +952,15 @@ impl Task {
             })));
         }
 
+        if let Some(seen) = self.already_set(&action.op, &before) {
+            self.feedback = Some(format!(
+                "{seen}, so act {act} sent nothing. If the task is finished, say done."
+            ));
+            self.attempts.tried.push((signature, screen));
+            self.queue.record(act, ActState::Verified(seen));
+            return Ok(());
+        }
+
         if let Some(request) =
             safety::approval_for(&action, &before, self.user_instructions(), self.floor)
         {
@@ -989,7 +1016,10 @@ impl Task {
         let state = match execution {
             Execution::Failed(reason) | Execution::Unfinished(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
-                Evidence::Changed(seen) => ActState::Verified(seen),
+                Evidence::Changed(seen) => match missed(&action.op, hands.observer) {
+                    Some(reason) => ActState::Failed(reason),
+                    None => ActState::Verified(seen),
+                },
                 Evidence::NoChange | Evidence::Unknown => ActState::Unverified,
             },
         };
@@ -1016,6 +1046,27 @@ impl Task {
         let steps = (!self.writing).then_some(live.len());
         (index + 1, steps, goal)
     }
+}
+
+/// Why a checkbox that changed is still not in the state `op` wants, as one step of a
+/// three-state box may leave it.
+fn missed(op: &Op, observer: &mut dyn Observer) -> Option<String> {
+    let Op::Toggle {
+        control,
+        to: Some(to),
+    } = op
+    else {
+        return None;
+    };
+    let now = observer.snapshot();
+    let row = now.control(*control)?;
+    let state = row.toggled().filter(|state| state != to)?;
+    Some(format!(
+        "\"{}\" now reads {}, not {}; toggle it again to go on",
+        row.name,
+        state.name(),
+        to.name()
+    ))
 }
 
 /// Whether `op` names pixels of the screenshot it was chosen on.

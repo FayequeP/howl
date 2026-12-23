@@ -546,16 +546,6 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
-/// A checkbox's value in the controls table.
-fn toggled_name(state: Option<Toggled>) -> &'static str {
-    match state {
-        Some(Toggled::On) => "on",
-        Some(Toggled::Off) => "off",
-        Some(Toggled::Indeterminate) => "indeterminate",
-        None => "unknown",
-    }
-}
-
 /// How a saved task reopens what `app` opened: through the shell route it took, or by
 /// the name, which a replay resolves the same way.
 fn saved_route(app: &str, opening: &Opening) -> AppRef {
@@ -1117,7 +1107,8 @@ impl State<'_, '_> {
             .assign(&snapshot, &mut |element| desk.identity(element));
         for (reference, control) in &mut rows {
             if control.role == role_name(Role::Checkbox) {
-                control.value = toggled_name(desk.scope().toggled(*reference)).into();
+                let state = desk.scope().toggled(*reference);
+                control.value = state.map_or("unknown", Toggled::name).into();
             }
         }
         self.version += 1;
@@ -3738,10 +3729,10 @@ fn ended(
         .iter()
         .filter(|step| step.state == StepState::Done)
         .count();
-    let executed_any = queue
-        .acts()
-        .iter()
-        .any(|act| matches!(act.state, ActState::Verified(_) | ActState::Unverified));
+    let executed_any = queue.acts().iter().any(|act| {
+        matches!(act.state, ActState::Verified(_) | ActState::Unverified)
+            && queue.was_sent(act.action.id)
+    });
     // A point action sent with no change seen, or held and never sent, stays unconfirmed,
     // even if its step was cancelled afterwards, unless a later action of its step had a
     // confirmed effect. So does the last action sent, of any kind, when it showed no change
@@ -4797,6 +4788,15 @@ mod tests {
                 let id = *id;
                 self.texts.retain(|(holder, _)| *holder != id);
                 self.texts.push((id, text.clone()));
+            }
+            if matches!(action.operation, Operation::Toggle | Operation::Invoke)
+                && let Some(&(id, ..)) = self.at(action.target)
+                && let Some((_, state)) = self.toggled.iter_mut().find(|(at, _)| *at == id)
+            {
+                *state = match state {
+                    Toggled::Off => Toggled::On,
+                    Toggled::On | Toggled::Indeterminate => Toggled::Off,
+                };
             }
             self.log.borrow_mut().push(format!("{verb} {name}"));
             if self.typing_fails_after_delivery
@@ -17622,6 +17622,34 @@ mod tests {
             "{}",
             model.prompts[0].user
         );
+    }
+
+    #[test]
+    fn a_checkbox_is_changed_once_and_a_repeat_leaves_it_as_wanted() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Settings", &[(Role::Checkbox, "Dark mode")], &rig.log);
+        let id = rig.desk.windows[0].controls[0].0;
+        rig.desk.windows[0].toggled = vec![(id, Toggled::Off)];
+        let mut first = model(&[
+            &[r#"{"act":1,"step":1,"do":"toggle","control":1,"to":"on"}"#],
+            &[r#"{"act":2,"step":2,"do":"toggle","control":1,"to":"on"}"#],
+            &[r#"{"done":"Dark mode is on."}"#],
+        ]);
+        let ended = rig.run(&mut task("turn on dark mode"), &mut first, true, usize::MAX);
+        assert_eq!(rig.actions(), ["Toggle Dark mode"]);
+        assert_eq!(rig.desk.windows[0].toggled, [(id, Toggled::On)]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Verified)
+        );
+
+        let mut again = model(&[&[
+            r#"{"act":1,"step":1,"do":"toggle","control":1,"to":"on"}"#,
+            r#"{"ask":"Anything else?"}"#,
+        ]]);
+        let ended = rig.run(&mut task("turn on dark mode"), &mut again, true, usize::MAX);
+        assert_eq!(rig.actions().len(), 1, "it was on already");
+        assert!(!ended.result.executed_any, "this task sent nothing");
     }
 
     #[test]

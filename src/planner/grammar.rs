@@ -18,7 +18,7 @@ act     ::= "{\"act\":" id ",\"step\":" id ",\"do\":" op confirm? "}"
 op      ::= click | type | toggle | select | press | scroll | open | switch | drag | double | focus | wait
 click   ::= "\"click\"," target
 type    ::= "\"type\"," target ",\"text\":" text
-toggle  ::= "\"toggle\"," target
+toggle  ::= "\"toggle\"," target (",\"to\":" state)?
 select  ::= "\"select\",\"control\":" control ",\"option\":" name
 press   ::= "\"press\"" (",\"control\":" control)? ",\"keys\":" keys
 scroll  ::= "\"scroll\",\"control\":" control ",\"lines\":" lines
@@ -29,6 +29,7 @@ double  ::= "\"double\"," target
 focus   ::= "\"focus\"," target
 wait    ::= "\"wait\",\"ms\":" ms
 target  ::= "\"control\":" control | "\"name\":" name
+state   ::= "\"on\"" | "\"off\"" | "\"indeterminate\""
 confirm ::= ",\"confirm\":" text
 cancel  ::= "{\"cancel\":" id "}"
 ask     ::= "{\"ask\":" text "}"
@@ -67,8 +68,8 @@ pub fn for_table(snapshot: &Snapshot) -> String {
 /// the terminals. The turn's grammar writes its own `root`.
 const KEPT: &[&str] = &[
     "nl", "click", "type", "toggle", "select", "press", "scroll", "open", "switch", "drag",
-    "double", "focus", "wait", "confirm", "cancel", "ask", "done", "control", "id", "lines", "ms",
-    "keys", "key", "text", "name", "app", "lead", "blank", "char",
+    "double", "focus", "wait", "state", "confirm", "cancel", "ask", "done", "control", "id",
+    "lines", "ms", "keys", "key", "text", "name", "app", "lead", "blank", "char",
 ];
 
 /// Actions one reply may hold, at most. A turn's grammar gives each step one action.
@@ -191,7 +192,8 @@ pub fn for_turn(snapshot: &Snapshot, turn: Turn) -> String {
 }
 
 /// The actions this turn's table allows, each aimed only at controls it can work on:
-/// typing at text fields, a toggle at anything else, and a choice at a list or menu item
+/// typing at text fields, a toggle at anything else, a click at anything but a checkbox
+/// whose state Howl reads, which a toggle takes to a named state, and a choice at a list or menu item
 /// with that item's own name, which is what the executor accepts. A key press goes
 /// where the keyboard focus is. An empty table allows no action on a control.
 struct Ops {
@@ -216,6 +218,15 @@ impl Ops {
             .controls
             .iter()
             .filter(|control| !matches!(control.role.as_str(), "edit" | "document"))
+            .map(|control| match control.role.as_str() {
+                "checkbox" => format!(r#""{}" ",\"to\":" state"#, control.id),
+                _ => format!("\"{}\"", control.id),
+            })
+            .collect();
+        let clicked: Vec<_> = snapshot
+            .controls
+            .iter()
+            .filter(|control| control.toggled().is_none())
             .map(|control| format!("\"{}\"", control.id))
             .collect();
         let items: Vec<_> = snapshot
@@ -237,9 +248,15 @@ impl Ops {
         let mut rules = String::new();
         let mut moves = Vec::new();
         if !snapshot.controls.is_empty() {
+            let all = clicked.len() == snapshot.controls.len();
             for op in ["click", "double", "focus"] {
+                let on = match op {
+                    "click" | "double" if clicked.is_empty() => continue,
+                    "click" | "double" if !all => format!("({})", clicked.join(" | ")),
+                    _ => "control".to_owned(),
+                };
                 moves.push(op);
-                let _ = writeln!(rules, r#"{op} ::= "\"{op}\",\"control\":" control"#);
+                let _ = writeln!(rules, r#"{op} ::= "\"{op}\",\"control\":" {on}"#);
             }
         }
         if !fields.is_empty() {
@@ -403,6 +420,41 @@ mod tests {
             "a drag needs two controls"
         );
         assert!(!grammar.contains("select"));
+    }
+
+    #[test]
+    fn a_checkbox_is_changed_only_by_naming_its_state() {
+        let row = |id, value: &str| Control {
+            value: value.into(),
+            ..control(id, "checkbox", "Wrap")
+        };
+        let turn = Turn {
+            next_step: 1,
+            next_act: 1,
+            blocked: None,
+            retry_without_keys: false,
+        };
+        let mixed = Snapshot {
+            controls: vec![row(6, "off"), row(7, "unknown"), control(8, "button", "OK")],
+            ..table()
+        };
+        let grammar = for_turn(&mixed, turn);
+        assert!(grammar.contains(
+            r#"toggle ::= "\"toggle\",\"control\":" ("6" ",\"to\":" state | "7" ",\"to\":" state | "8")"#
+        ));
+        assert!(grammar.contains(r#"click ::= "\"click\",\"control\":" ("7" | "8")"#));
+        assert!(grammar.contains(r#"double ::= "\"double\",\"control\":" ("7" | "8")"#));
+        assert!(grammar.contains("\nstate   ::= "));
+
+        let boxes = Snapshot {
+            controls: vec![row(6, "off"), row(7, "on")],
+            ..table()
+        };
+        let grammar = for_turn(&boxes, turn);
+        assert!(
+            grammar.contains("move ::= focus | toggle | press |"),
+            "nothing to click: {grammar}"
+        );
     }
 
     #[test]

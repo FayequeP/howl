@@ -1,5 +1,5 @@
 use super::action::{ActId, Action, ControlId, Op, Point, Pointer, StepId, UNAIMED, valid_keys};
-use crate::vision::Area;
+use crate::{uia::contract::Toggled, vision::Area};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -322,7 +322,8 @@ impl Line<'_> {
             "scroll" if pointed => (&["at", "lines", "what"], &[]),
             "inspect" => (&[], &["box"]),
             "copy" => (&["box"], &[]),
-            "click" | "double" | "focus" | "toggle" => (&[], &["control", "name"]),
+            "click" | "double" | "focus" => (&[], &["control", "name"]),
+            "toggle" => (&[], &["control", "name", "to"]),
             "type" => (&["text"], &["control", "name"]),
             "select" => (&["control", "option"], &[]),
             "press" => (&["keys"], &["control"]),
@@ -403,6 +404,14 @@ impl Line<'_> {
             "wait" => Op::Wait { ms: self.millis()? },
             "toggle" => Op::Toggle {
                 control: control(self)?,
+                to: match self.fields.get("to") {
+                    Some(to) => Some(
+                        to.as_str()
+                            .and_then(Toggled::named)
+                            .ok_or("\"to\" must be \"on\", \"off\" or \"indeterminate\"")?,
+                    ),
+                    None => None,
+                },
             },
             "type" => Op::Type {
                 control: control(self)?,
@@ -980,6 +989,35 @@ mod tests {
             r#"Line 4 was rejected: "step" is missing. Lines before it were kept; nothing after it was read. Reply again from that line."#
         );
         assert_eq!(parser.next_record(), None);
+    }
+
+    #[test]
+    fn a_toggle_may_name_the_state_it_wants() {
+        let toggle = |to: &str| {
+            parse_line(&format!(
+                r#"{{"act":1,"step":1,"do":"toggle","control":3{to}}}"#
+            ))
+            .map(|record| match record {
+                Record::Act(Action {
+                    op: Op::Toggle { to, .. },
+                    ..
+                }) => to,
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(toggle(""), Ok(None));
+        assert_eq!(toggle(r#","to":"on""#), Ok(Some(Toggled::On)));
+        assert_eq!(toggle(r#","to":"off""#), Ok(Some(Toggled::Off)));
+        assert_eq!(
+            toggle(r#","to":"indeterminate""#),
+            Ok(Some(Toggled::Indeterminate))
+        );
+        for wrong in [r#","to":"unknown""#, r#","to":[1,2]"#] {
+            assert_eq!(
+                toggle(wrong),
+                Err(r#""to" must be "on", "off" or "indeterminate""#.into())
+            );
+        }
     }
 
     #[test]

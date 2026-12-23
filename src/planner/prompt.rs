@@ -51,7 +51,7 @@ Reply with JSON Lines only: one JSON object per line, no other text. Each line i
   click, with "control": press a button, link, tab, menu, menu item or list item.
   double, with "control": double-click an item, such as a file or a list item, to open it.
   type, with "control" and "text": set a text field to that text.
-  toggle, with "control": flip a checkbox or switch.
+  toggle, with "control" and "to": set a checkbox to "on", "off" or "indeterminate". Without "to" it flips a switch.
   select, with "control" and "option": choose an option in a combo box or list.
   press, with "keys" such as "ctrl+a" or "delete": press keys where the keyboard focus is.
   scroll, with "control" and "lines": scroll; negative lines scroll up.

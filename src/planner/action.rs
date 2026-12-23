@@ -1,4 +1,4 @@
-use crate::vision::Area;
+use crate::{uia::contract::Toggled, vision::Area};
 
 /// Step and action ids are small whole numbers the model writes; control ids come
 /// from the controls table the observer produced for the current turn.
@@ -48,8 +48,11 @@ pub enum Op {
         control: ControlId,
         text: String,
     },
+    /// Flip a switch, or with `to`, take a checkbox to that state: nothing is sent when
+    /// it already reads so.
     Toggle {
         control: ControlId,
+        to: Option<Toggled>,
     },
     Select {
         control: ControlId,
@@ -135,7 +138,7 @@ impl Op {
             | Op::Double { control }
             | Op::Focus { control }
             | Op::Type { control, .. }
-            | Op::Toggle { control }
+            | Op::Toggle { control, .. }
             | Op::Select { control, .. }
             | Op::Scroll { control, .. }
             | Op::Drag { control, .. } => Some(*control),
@@ -164,7 +167,7 @@ impl Op {
         | Op::Double { control }
         | Op::Focus { control }
         | Op::Type { control, .. }
-        | Op::Toggle { control } = self
+        | Op::Toggle { control, .. } = self
         {
             *control = id;
         }
@@ -173,7 +176,13 @@ impl Op {
     /// What the action does, independent of its id and step, for the repeat guard.
     pub fn signature(&self) -> String {
         match self {
-            Op::Click { control } | Op::Toggle { control } => format!("{} {control}", self.verb()),
+            Op::Click { control } | Op::Toggle { control, to: None } => {
+                format!("{} {control}", self.verb())
+            }
+            Op::Toggle {
+                control,
+                to: Some(to),
+            } => format!("toggle {control} to {}", to.name()),
             Op::Double { control } => format!("double {control}"),
             Op::Focus { control } => format!("focus {control}"),
             Op::Wait { ms } => format!("wait {ms}"),

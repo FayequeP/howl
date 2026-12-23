@@ -720,7 +720,7 @@ pub fn describe_with(op: &Op, snapshot: &Snapshot, show: &dyn Fn(Slot<'_>) -> St
         Op::Double { control: id } => format!("Double-click {}", control(*id)),
         Op::Focus { control: id } => format!("Focus {}", control(*id)),
         Op::Wait { ms } => return format!("Wait {ms} ms"),
-        Op::Toggle { control: id } => format!("Toggle {}", control(*id)),
+        Op::Toggle { control: id, .. } => format!("Toggle {}", control(*id)),
         Op::Type { control: id, text } => {
             format!("Type {} into {}", show(Slot::Text(text)), control(*id))
         }
@@ -1381,7 +1381,10 @@ mod tests {
             role: "checkbox".into(),
             ..control(name)
         };
-        let toggle = act(Op::Toggle { control: 7 });
+        let toggle = act(Op::Toggle {
+            control: 7,
+            to: None,
+        });
         assert_eq!(
             judge(&toggle, Some(&checkbox("Location"))),
             Impact::Permissions
@@ -1722,7 +1725,13 @@ mod tests {
                 ..control(name)
             };
             assert_eq!(
-                judge(&act(Op::Toggle { control: 7 }), Some(&switch)),
+                judge(
+                    &act(Op::Toggle {
+                        control: 7,
+                        to: None,
+                    }),
+                    Some(&switch)
+                ),
                 Impact::Permissions,
                 "{name}"
             );
