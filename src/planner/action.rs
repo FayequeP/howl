@@ -145,6 +145,12 @@ impl Op {
         )
     }
 
+    /// Whether this is a key press that only moves the focus or the selection.
+    pub fn only_navigates(&self) -> bool {
+        matches!(self, Op::Press { keys, .. }
+            if matches!(keys.to_ascii_lowercase().as_str(), "tab" | "shift+tab" | "ctrl+a"))
+    }
+
     pub fn control(&self) -> Option<ControlId> {
         match self {
             Op::Click { control }

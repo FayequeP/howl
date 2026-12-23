@@ -57,6 +57,8 @@ pub struct Act {
     pub state: ActState,
     /// For a point action the executor reached, where it was aimed.
     pub aim: Option<Aim>,
+    /// Whether it was seen to open a dialog.
+    pub opened: bool,
 }
 
 /// What may happen next.
@@ -269,6 +271,7 @@ impl StepQueue {
                     action: action.clone(),
                     state: ActState::Queued,
                     aim: None,
+                    opened: false,
                 });
                 Ok(())
             }
@@ -304,27 +307,41 @@ impl StepQueue {
     }
 
     pub fn next(&self) -> Next {
+        let mut held = None;
         for step in &self.steps {
             if step.state.finished() {
                 continue;
             }
+            let queued = step
+                .acts
+                .iter()
+                .filter_map(|id| self.act(*id))
+                .find(|act| act.state == ActState::Queued);
+            // Only a wait plays behind a held step: it sends nothing, and what the step
+            // did may still show.
+            if let Some(held) = held {
+                match queued {
+                    Some(act) if matches!(act.action.op, Op::Wait { .. }) => {
+                        return Next::Run(act.action.id);
+                    }
+                    _ => return Next::Held(held),
+                }
+            }
             if step.state.holds() {
-                return Next::Held(step.id);
+                held = Some(step.id);
+                continue;
             }
             if step.acts.is_empty() {
                 return Next::Waiting(step.id);
             }
-            if let Some(id) = step.acts.iter().find(|id| {
-                self.act(**id)
-                    .is_some_and(|act| act.state == ActState::Queued)
-            }) {
-                return Next::Run(*id);
+            if let Some(act) = queued {
+                return Next::Run(act.action.id);
             }
             if self.open == Some(step.id) {
                 return Next::Waiting(step.id);
             }
         }
-        Next::Idle
+        held.map_or(Next::Idle, Next::Held)
     }
 
     /// Mark complete steps before `step` done: the run has moved past them,
@@ -379,11 +396,17 @@ impl StepQueue {
             .filter(|act| !matches!(act.state, ActState::Verified(_)))
     }
 
-    /// The last action that was seen only to respond: nothing shows what came of it,
-    /// whatever was done or seen after it.
-    pub fn last_response(&self) -> Option<&Act> {
-        self.acts.iter().rev().find(|act| {
-            matches!(act.state, ActState::Verified(_)) && act.action.op.only_seen_to_respond()
+    /// The clicks and key presses Howl sent whose result nothing shows, in the order they
+    /// were sent, whether they were seen to respond or not. Cancelling or rewriting their
+    /// step does not take them back, and only what [`settles`] says makes one good.
+    pub fn unresolved(&self) -> impl DoubleEndedIterator<Item = &Act> {
+        self.sent.iter().enumerate().filter_map(|(at, id)| {
+            let act = self.act(*id)?;
+            let settled = self.sent[at + 1..]
+                .iter()
+                .filter_map(|id| self.act(*id))
+                .any(|later| settles(act, later));
+            (act.action.op.only_seen_to_respond() && !settled).then_some(act)
         })
     }
 
@@ -445,6 +468,13 @@ impl StepQueue {
             step.acts.retain(|act| !dropped.contains(&(step.id, *act)));
         }
         dropped
+    }
+
+    /// Note that action `id` was seen to open a dialog.
+    pub fn open_dialog(&mut self, id: ActId) {
+        if let Some(act) = self.act_mut(id) {
+            act.opened = true;
+        }
     }
 
     /// Confirm an action Howl could see only later, such as an inspect once its
@@ -599,14 +629,16 @@ impl StepQueue {
                     }),
                 ) => {
                     let seen = seen.replace('\n', " ");
-                    let responded = step.acts.iter().any(|id| {
-                        self.act(*id)
-                            .is_some_and(|act| act.action.op.only_seen_to_respond())
-                    });
-                    if responded {
-                        format!("played ({seen}, result not checked)")
-                    } else {
+                    let mut unresolved = self
+                        .unresolved()
+                        .filter(|act| step.acts.contains(&act.action.id))
+                        .peekable();
+                    if unresolved.peek().is_none() {
                         format!("done ({seen})")
+                    } else if unresolved.all(|act| act.opened) {
+                        format!("played ({seen})")
+                    } else {
+                        format!("played ({seen}, result not checked)")
                     }
                 }
                 (StepState::Done, _) => "done".to_owned(),
@@ -683,6 +715,29 @@ const RETRY_REACH: u32 = 16;
 /// How far apart they may be on a container, such as a canvas, where a painted
 /// neighbour a few pixels further is a different target.
 const CONTAINER_REACH: u32 = 4;
+
+/// Whether `later` shows what `act`, a click or key press, was for, or speaks for it.
+/// Text read back from the very field a click was on does, and so does a focus or text
+/// seen after a key that only moves the focus or selection. The same action done again
+/// and seen to respond speaks for one that showed nothing: it is unresolved itself. A
+/// result anywhere else says nothing about `act`.
+fn settles(act: &Act, later: &Act) -> bool {
+    if !matches!(later.state, ActState::Verified(_)) {
+        return false;
+    }
+    match (&act.action.op, &later.action.op) {
+        (
+            Op::Click { control } | Op::Double { control },
+            Op::Type {
+                control: typed_in, ..
+            },
+        ) => control == typed_in,
+        (press, Op::Type { .. } | Op::Focus { .. }) if press.only_navigates() => true,
+        (sent, again) => {
+            !matches!(act.state, ActState::Verified(_)) && sent.signature() == again.signature()
+        }
+    }
+}
 
 /// Whether `later` retries point action `held`: the same use of the pointer, a click
 /// or double click for either, aimed, as the executor found both, into the same window
@@ -919,7 +974,7 @@ mod tests {
         queue.seal_all();
         assert_eq!(
             queue.summary(),
-            "Plan:\nstep 2 played (the Save dialog is open, result not checked)"
+            "Plan:\nstep 2 done (the Save dialog is open)"
         );
     }
 
@@ -999,7 +1054,7 @@ mod tests {
         );
         assert_eq!(
             queue.summary(),
-            "Plan:\nstep 1 played (clicked, result not checked): A\nstep 2 queued, no actions yet: B\nstep 3 queued (act 2 to play): C"
+            "Plan:\nstep 1 done (clicked): A\nstep 2 queued, no actions yet: B\nstep 3 queued (act 2 to play): C"
         );
         assert!(matches!(
             queue.act(2).unwrap().action.op,
