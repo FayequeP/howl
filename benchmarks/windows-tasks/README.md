@@ -104,6 +104,10 @@ the first load in a file is its `cold` one.
   had a clock time still get a line, without a time. The profiler lists them as problems.
 - `cold` is the first time the model really loaded, `after_idle` a load after at least 4
   minutes without a request, and any other load is `unknown`, such as one after a crash.
+- `warm` includes commands the fixed rules did alone while the model was loaded, so its
+  p50 mixes milliseconds with many seconds. Compare matched cases instead.
+- The first load of a model in a Windows profile also reads the system prompt and saves
+  its state, which later loads restore. Do not compare that `cold` attempt with later ones.
 - "Howl" in that report includes this suite, which runs in the same program.
 
 ## How an attempt is scored

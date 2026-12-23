@@ -318,8 +318,10 @@ def render(summary):
             parts.append("No ratios: they would not be fair while there are problems, listed below.\n")
         parts.append(table(
             ["Label", "Pairs", "Faster", "Slower", "Lost", "Gained", "Elapsed", "CPU", "Peak WS"],
-            [[label, m["pairs"], *("–" if summary["problems"] else m[side] for side in ("faster", "slower")), len(m["lost"]), len(m["gained"]),
-              *(number(None if summary["problems"] else m[f"{field}_ratio"], 2) for field in ("elapsed", "cpu", "peak_working_set"))]
+            [[label, m["pairs"], *("–" if summary["problems"] else m[side] for side in ("faster", "slower")),
+              len(m["lost"]), len(m["gained"]),
+              *(number(None if summary["problems"] else m[f"{field}_ratio"], 2)
+                for field in ("elapsed", "cpu", "peak_working_set"))]
              for label, m in summary["matched"].items()],
         ))
         for label, m in summary["matched"].items():
