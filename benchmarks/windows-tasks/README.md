@@ -50,7 +50,9 @@ cargo run --locked --bin howl-bench -- tasks target/windows-tasks/script-off.jso
 
 `HOWL_EVAL_DOWNLOAD=1` lets `local` download the pinned model.
 `HOWL_EVAL_REPEATS=3` runs everything three times. `HOWL_EVAL_ONLY=prefer` runs
-the cases whose name contains it.
+the cases whose name contains it. `HOWL_EVAL_PAUSE=330` waits that many seconds before
+each repeat after the first, so that Howl releases the model as it does after 5 minutes
+without use.
 
 CI runs `script` and `rules` on every push. Start the CI workflow by hand to run
 `local` as well. A `script` run tries a task that failed once more, keeps both
@@ -75,6 +77,33 @@ tasks and the controls.
 This measures whether Howl follows a preference once it is saved. The lessons are
 written in the case file, so it does not measure correcting a task and saving the
 rule from it.
+
+## Measure memory and CPU too
+
+[The profiler](../../tools/windows-profile/README.md) runs the test program and samples
+it, and `howl-bench` turns the results into the trials it joins to those samples:
+
+```powershell
+$env:HOWL_EVAL_MODE = 'local'
+$env:HOWL_EVAL_OUT = "$out\results.jsonl"
+cargo test --release --locked --bin howl-tray --no-run   # prints the program's path
+python $tool run --label baseline-local --out $out\b1.json --timeout 3600 -- target\release\deps\howl_tray-<hash>.exe windows_tasks_through_the_tray --ignored --nocapture
+cargo run --release --locked --bin howl-bench -- tasks --trials baseline-local $out\results.jsonl | Out-File -Encoding utf8 $out\trials.jsonl
+python $tool report $out\b1.json --trials $out\trials.jsonl
+```
+
+Use the same label for both, with the mode in it. Give every run its own results file:
+the first load in a file is its `cold` one.
+
+- A case is its set and its name, such as `held-out.contact-save`. The controls are left
+  out, and said to be. `--controls` exports only those, for a trials file of their own.
+- `verified` is the verdict below, never what Howl said. It is `false` if something
+  happened that never may, and `null` if the record cannot show whether it passed.
+- An attempt the run never got to, one whose set-up failed and one from before attempts
+  had a clock time still get a line, without a time. The profiler lists them as problems.
+- `cold` is the first time the model really loaded, `after_idle` a load after at least 4
+  minutes without a request, and any other load is `unknown`, such as one after a crash.
+- "Howl" in that report includes this suite, which runs in the same program.
 
 ## How an attempt is scored
 

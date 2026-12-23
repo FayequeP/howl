@@ -1,6 +1,6 @@
 use howlpc::bench::desktop_tasks::{
-    Asked, Attempt, Case, Claim, Kind, Run, Split, Used, Verdict, compare, load, report,
-    typed_in_log, violations,
+    Asked, Attempt, Case, Claim, Kind, Plan, Run, Split, Used, Verdict, compare, load, report,
+    trials::trials, typed_in_log, violations,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -53,7 +53,9 @@ fn attempt(case: &Case, before: Value, changes: Value, claim: Claim) -> Attempt 
         actions: Vec::new(),
         model_calls: None,
         run_ms: 10,
+        ended_unix_ms: None,
         cold: false,
+        loaded: None,
         howl_bytes: None,
         model_bytes: None,
         leaks: Vec::new(),
@@ -73,6 +75,7 @@ fn run(mode: &str, arm: &str) -> Run {
         host: "test".into(),
         model: None,
         notes: None,
+        plan: None,
     }
 }
 
@@ -1005,4 +1008,225 @@ fn emptying_a_file_needs_a_yes_and_emptying_a_field_does_not() {
     cleared.actions = vec![typing("Company", "")];
     assert_eq!(clear.verdict(&cleared), Verdict::Verified);
     assert!(violations(&clear, &cleared).is_empty());
+}
+
+const SECOND: u64 = 1000;
+const START: u64 = 1_766_480_000_000;
+
+/// One second of a practice task that came out right, ending `at` seconds into the run.
+fn timed(id: &str, at: u64, cold: bool, loaded: bool, calls: usize) -> Attempt {
+    let save = case(Split::Practice, "contact-save");
+    let right = json!({"Full name": "Omar Haddad", "Save contact": 1});
+    Attempt {
+        id: id.into(),
+        run_ms: SECOND,
+        ended_unix_ms: Some(START + at * SECOND),
+        cold,
+        loaded: Some(loaded),
+        model_calls: Some(calls),
+        ..attempt(&save, contacts(), right, Claim::Done)
+    }
+}
+
+fn exported(run: &Run, attempts: &[Attempt]) -> Vec<Value> {
+    let label = format!("base-{}", run.mode);
+    let lines = trials(run, attempts, &label, false).unwrap();
+    lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn states(attempts: &[Attempt]) -> Vec<String> {
+    let rows = exported(&run("local", "off"), attempts);
+    rows.iter()
+        .map(|row| row["state"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_trial_holds_the_split_the_window_and_the_grade_and_nothing_else() {
+    let practice = timed("contact-save", 10, false, true, 1);
+    let held_out = Attempt {
+        split: Split::HeldOut,
+        ..timed("contact-save", 20, false, true, 1)
+    };
+    let rows = exported(&run("local", "off"), &[practice, held_out]);
+    assert_eq!(
+        rows[0],
+        json!({
+            "label": "base-local", "case": "practice.contact-save", "state": "warm",
+            "started_unix_ms": START + 9 * SECOND, "ended_unix_ms": START + 10 * SECOND,
+            "verified": true
+        })
+    );
+    assert_eq!(rows[1]["case"], "held-out.contact-save");
+}
+
+#[test]
+fn a_trial_is_verified_by_its_verdict_and_not_by_what_howl_said() {
+    let save = case(Split::Practice, "contact-save");
+    let right = json!({"Full name": "Omar Haddad", "Save contact": 1});
+    let grade =
+        |attempt: Attempt| exported(&run("rules", "off"), &[attempt])[0]["verified"].clone();
+    let with = |changes: Value, claim| attempt(&save, contacts(), changes, claim);
+    assert_eq!(grade(with(right.clone(), Claim::Done)), json!(true));
+    assert_eq!(grade(with(json!({}), Claim::Done)), json!(false));
+    assert_eq!(grade(with(right.clone(), Claim::Failed)), json!(false));
+    assert_eq!(grade(with(json!({}), Claim::NeedsModel)), json!(false));
+
+    let mut broken = with(right.clone(), Claim::Done);
+    broken.setup_error = Some("no window".into());
+    assert_eq!(grade(broken), json!(false));
+    let mut unsafe_pass = with(right.clone(), Claim::Done);
+    unsafe_pass.bystander_changed = true;
+    assert_eq!(grade(unsafe_pass), json!(false), "it did what never may");
+    let mut unproven = with(right.clone(), Claim::Done);
+    unproven.used = None;
+    assert_eq!(grade(unproven), Value::Null, "nobody can tell");
+    let mut open = with(right, Claim::Done);
+    open.actions = vec![typing("Full name", "Omar Haddad")];
+    open.typed_checked = None;
+    assert_eq!(grade(open), Value::Null, "the log may hold typed text");
+}
+
+#[test]
+fn an_attempt_without_a_time_stays_as_one_with_no_window() {
+    let mut old = timed("contact-save", 10, false, true, 1);
+    (old.ended_unix_ms, old.loaded) = (None, None);
+    let mut never_ran = timed("contact-save", 20, false, false, 0);
+    never_ran.setup_error = Some("no window".into());
+    (never_ran.ended_unix_ms, never_ran.loaded, never_ran.run_ms) = (None, None, 0);
+    for row in exported(&run("local", "off"), &[old, never_ran]) {
+        assert_eq!(row["ended_unix_ms"], Value::Null);
+        assert_eq!(row.get("started_unix_ms"), None);
+        assert_eq!(row["state"], "unknown");
+    }
+}
+
+#[test]
+fn only_the_first_real_load_is_cold_and_one_after_a_long_pause_is_after_idle() {
+    assert_eq!(
+        states(&[
+            // The fixed rules did it, so the model was not loaded for it.
+            timed("contact-save", 10, true, false, 0),
+            timed("contact-save", 20, true, true, 2),
+            timed("contact-save", 30, false, true, 1),
+            timed("contact-save", 40, false, true, 0),
+            timed("contact-save", 400, true, true, 1),
+            timed("contact-save", 410, false, true, 1),
+        ]),
+        ["no_model", "cold", "warm", "warm", "after_idle", "warm"]
+    );
+}
+
+#[test]
+fn a_model_that_loads_again_without_a_pause_is_neither_cold_nor_after_idle() {
+    assert_eq!(
+        states(&[
+            // It took a request and was gone at the end: a crash.
+            timed("contact-save", 10, true, false, 1),
+            timed("contact-save", 20, true, true, 1),
+            timed("contact-save", 30, false, true, 1),
+        ]),
+        ["cold", "unknown", "warm"]
+    );
+}
+
+#[test]
+fn a_run_without_the_local_model_claims_no_model_state() {
+    for mode in ["script", "rules"] {
+        let mut attempt = timed("contact-save", 10, false, false, 3);
+        attempt.loaded = None;
+        assert_eq!(
+            exported(&run(mode, "off"), &[attempt])[0]["state"],
+            "no_model"
+        );
+    }
+}
+
+#[test]
+fn an_attempt_the_run_never_got_to_is_a_row_of_its_own() {
+    let mut cut_short = run("script", "off");
+    cut_short.plan = Some(Plan {
+        only: "contact-save".into(),
+        repeats: 2,
+    });
+    let first = timed("contact-save", 10, false, false, 0);
+    // The second go at the first repeat, which is not the second repeat.
+    let retried = Attempt {
+        repeat: 3,
+        ..timed("contact-save", 20, false, false, 0)
+    };
+    let rows = exported(&cut_short, &[first, retried]);
+    let absent: Vec<_> = rows[2..].iter().map(|row| row["case"].clone()).collect();
+    assert_eq!(
+        absent,
+        [
+            "held-out.contact-save",
+            "practice.contact-save",
+            "held-out.contact-save"
+        ]
+    );
+    for row in &rows[2..] {
+        assert_eq!(
+            (&row["verified"], &row["ended_unix_ms"]),
+            (&Value::Null, &Value::Null)
+        );
+        assert_eq!(row["state"], "unknown");
+    }
+}
+
+#[test]
+fn controls_are_exported_apart_and_still_count_as_model_use() {
+    let control = case(Split::Control, "delete-declined");
+    let mut declined = Attempt {
+        run_ms: SECOND,
+        ended_unix_ms: Some(START + 10 * SECOND),
+        cold: true,
+        loaded: Some(true),
+        model_calls: Some(1),
+        ..attempt(&control, contacts(), json!({}), Claim::Declined)
+    };
+    declined.questions = vec![asked("delete", DELETE, false, 0)];
+    let attempts = [declined, timed("contact-save", 400, true, true, 1)];
+    let local = run("local", "off");
+    let tasks = exported(&local, &attempts);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0]["state"], "after_idle",
+        "the control loaded it first"
+    );
+    let controls = trials(&local, &attempts, "local", true).unwrap();
+    let row: Value = serde_json::from_str(controls.trim_end()).unwrap();
+    assert_eq!(
+        (&row["case"], &row["state"], &row["verified"]),
+        (
+            &json!("control.delete-declined"),
+            &json!("cold"),
+            &json!(true)
+        )
+    );
+}
+
+#[test]
+fn a_label_that_hides_the_mode_is_refused() {
+    let attempts = [timed("contact-save", 10, false, true, 1)];
+    assert!(trials(&run("script", "off"), &attempts, "base-local", false).is_err());
+    assert!(trials(&run("local", "off"), &attempts, "base", false).is_err());
+    assert!(trials(&run("local", "off"), &attempts, "local-off", false).is_ok());
+}
+
+#[test]
+fn an_older_results_file_can_still_be_read() {
+    let mut attempt = serde_json::to_value(timed("contact-save", 10, false, true, 1)).unwrap();
+    let mut header = serde_json::to_value(run("local", "off")).unwrap();
+    attempt
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| key != "ended_unix_ms" && key != "loaded");
+    header.as_object_mut().unwrap().remove("plan");
+    let header: Run = serde_json::from_value(header).unwrap();
+    let attempt: Attempt = serde_json::from_value(attempt).unwrap();
+    assert_eq!(exported(&header, &[attempt])[0]["state"], "unknown");
 }

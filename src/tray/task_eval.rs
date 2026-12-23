@@ -18,8 +18,8 @@ use howlpc::{
     actions::contract::Operation,
     bench::{
         desktop_tasks::{
-            self, Asked, Attempt, Case, Claim, Run, Split, Used, Verdict, report, typed_in_log,
-            unknown, violations,
+            self, Asked, Attempt, Case, Claim, Plan, Run, Split, Used, Verdict, report,
+            typed_in_log, unknown, violations,
         },
         runner::{measure_process_memory, process_memory},
     },
@@ -51,7 +51,7 @@ use std::{
     process::{Child, Command},
     sync::{Mutex, PoisonError},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
@@ -759,7 +759,9 @@ impl Suite {
             actions: Vec::new(),
             model_calls: None,
             run_ms: 0,
+            ended_unix_ms: None,
             cold: false,
+            loaded: None,
             howl_bytes: None,
             model_bytes: None,
             leaks: Vec::new(),
@@ -928,6 +930,11 @@ impl Suite {
             (result, asked)
         };
         attempt.run_ms = started.elapsed().as_millis() as u64;
+        attempt.ended_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|since| since.as_millis() as u64);
+        attempt.loaded = self.local.as_ref().map(|local| local.model().is_loaded());
 
         thread::sleep(SETTLE);
         attempt.front_kept = owner(unsafe { GetForegroundWindow() }) == owner(stage.window);
@@ -1106,7 +1113,7 @@ fn notes_path() -> PathBuf {
     PathBuf::from(env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA")).join("HowlPC/notes.json")
 }
 
-fn describe(mode: &str, arm: &str, local: Option<&Local>) -> Run {
+fn describe(mode: &str, arm: &str, local: Option<&Local>, plan: Plan) -> Run {
     let git = |args: &[&str]| {
         Command::new("git")
             .args(args)
@@ -1136,6 +1143,7 @@ fn describe(mode: &str, arm: &str, local: Option<&Local>) -> Run {
         ),
         model: local.map(|local| format!("{} {}", local.spec.name, &local.spec.sha256[..12])),
         notes,
+        plan: Some(plan),
     }
 }
 
@@ -1265,6 +1273,7 @@ fn windows_tasks_through_the_tray() {
     };
     let repeats: usize = env::var("HOWL_EVAL_REPEATS").map_or(1, |n| n.parse().unwrap());
     let only = env::var("HOWL_EVAL_ONLY").unwrap_or_default();
+    let pause = env::var("HOWL_EVAL_PAUSE").map_or(0, |seconds| seconds.parse().unwrap());
     let out = env::var_os("HOWL_EVAL_OUT").map_or_else(
         || PathBuf::from(format!("target/windows-tasks/{name}-{arm}.jsonl")),
         PathBuf::from,
@@ -1273,7 +1282,15 @@ fn windows_tasks_through_the_tray() {
     fs::create_dir(&root.0).unwrap();
     let exe = compile(&root.0);
     let local = model_for(mode);
-    let run = describe(&name, &arm, local.as_ref());
+    let run = describe(
+        &name,
+        &arm,
+        local.as_ref(),
+        Plan {
+            only: only.clone(),
+            repeats,
+        },
+    );
     let bystander = json!({
         "title": "Private note", "left": 620, "top": 420,
         "controls": [
@@ -1299,6 +1316,9 @@ fn windows_tasks_through_the_tray() {
     let mut attempts = Vec::new();
     let mut problems = Vec::new();
     for repeat in 1..=repeats {
+        if repeat > 1 {
+            thread::sleep(Duration::from_secs(pause));
+        }
         for case in cases.iter().filter(|case| case.id.contains(&only)) {
             // Windows itself can time out, on a menu for one. So a known solution that
             // fails is tried once more, and both attempts stay in the results.

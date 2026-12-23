@@ -202,6 +202,84 @@ class Restarts(unittest.TestCase):
         self.assertEqual(self.problems(trial(6000, 8000, state="after_idle"), measured=measured), [])
 
 
+class RealLoads(unittest.TestCase):
+    """The samples show when a model process ran, whatever the trial says."""
+
+    def problems(self, start, end, state, measured=None):
+        return summarize([measured or released_and_restarted()], [trial(start, end, state=state)])["problems"]
+
+    def test_a_load_that_no_model_process_backs_up_is_a_problem(self):
+        self.assertEqual(
+            self.problems(100, 300, "cold"), ["trial 1: marked cold, but no model ran in its window"],
+        )
+        self.assertEqual(
+            self.problems(4500, 5500, "after_idle"), ["trial 1: marked after_idle, but no model ran in its window"],
+        )
+
+    def test_a_model_that_starts_in_an_attempt_said_to_need_none_is_a_problem(self):
+        self.assertEqual(
+            self.problems(100, 2000, "no_model"),
+            ["trial 1: marked no_model, but the model started in its window"],
+        )
+        self.assertEqual(self.problems(4500, 5500, "no_model"), [])
+        self.assertEqual(self.problems(1000, 2000, "no_model", session(model_from=99_999)), [])
+
+    def test_an_attempt_whose_model_state_is_unknown_is_measured_and_a_problem(self):
+        summary = summarize([session()], [trial(1000, 3000, state="unknown")])
+        self.assertEqual(group(summary, state="unknown")["unmeasured"], 0)
+        self.assertEqual(summary["problems"], ["trial 1: its model state is not known"])
+
+
+class MissingEvidence(unittest.TestCase):
+    untimed = {"label": "base", "case": "T02", "state": "unknown", "ended_unix_ms": None, "verified": None}
+
+    def test_an_attempt_without_a_window_is_counted_and_named(self):
+        summary = summarize([session()], [trial(1000, 3000), self.untimed])
+        got = group(summary, state="unknown")
+        self.assertEqual((got["attempts"], got["ungraded"], got["unmeasured"]), (1, 1, 1))
+        self.assertEqual(summary["problems"], ["trial 2: it has no time window"])
+
+    def test_an_attempt_that_does_not_mention_its_end_is_still_refused(self):
+        row = {key: value for key, value in self.untimed.items() if key != "ended_unix_ms"}
+        for bad in (row, self.untimed | {"started_unix_ms": START}):
+            with self.assertRaises(InputError):
+                summarize([session()], [bad])
+
+    def test_no_times_are_shown_for_a_label_with_an_unmeasured_attempt(self):
+        full = render(summarize([session()], [trial(1000, 3000)]))
+        self.assertIn("| base | warm | 1/1 | 0 | 0 | 2,000 | 2,000 | 2,000 |", full)
+        part = render(summarize([session()], [trial(1000, 3000), self.untimed]))
+        self.assertIn("| base | warm | 1/1 | 0 | 0 | – | – | – |", part)
+        self.assertIn("No times for base", part)
+
+    def test_no_ratios_are_shown_while_there_are_problems(self):
+        def matched(*more):
+            sessions = [session(), session(label="new", started=START + 20_000)]
+            rows = [trial(1000, 3000), trial(21_000, 22_000, label="new"), *more]
+            return render(summarize(sessions, rows, baseline="base"))
+        self.assertIn("| new | 1 | 1 | 0 | 0 | 0 | 0.50 | 0.50 | 1.00 |", matched())
+        withheld = matched(self.untimed)
+        self.assertIn("| new | 1 | – | – | 0 | 0 | – | – | – |", withheld)
+        self.assertIn("No ratios", withheld)
+
+
+class Clocks(unittest.TestCase):
+    def test_a_clock_that_moved_more_than_one_sample_is_a_problem(self):
+        self.assertEqual(summarize([session(clock_drift_ms=100)], [])["problems"], [])
+        self.assertIn("clock moved 101 ms", summarize([session(clock_drift_ms=101)], [])["problems"][0])
+
+    def test_an_older_session_says_nothing_about_its_clock(self):
+        self.assertIn("| 0.20 | – |", render(summarize([session()], [])))
+
+    def test_the_longest_gap_between_samples_is_that_of_the_trials_own_window(self):
+        measured = session()
+        measured["samples"] = [s for s in measured["samples"] if not 2000 < s["at_ms"] < 2700]
+        rows = [trial(1000, 1500), trial(2100, 3000, state="no_model")]
+        summary = summarize([measured], rows)
+        self.assertEqual(group(summary)["longest_gap_ms"], 100)
+        self.assertEqual(group(summary, state="no_model")["longest_gap_ms"], 700)
+
+
 def without_howl(measured):
     for sample in measured["samples"]:
         sample["roles"] = {"other": role(400, sample["at_ms"])}

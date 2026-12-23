@@ -2,6 +2,8 @@
 //! attempt at one is scored from the state the app itself reports. What Howl or a model
 //! says about an attempt never makes it a success. The tray's `task_eval` test runs them.
 
+pub mod trials;
+
 use super::runner::nearest_rank;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -192,8 +194,14 @@ pub struct Attempt {
     pub model_calls: Option<usize>,
     /// From handing Howl the request to its final answer.
     pub run_ms: u64,
-    /// The first request of this process, so the model still had to load.
+    /// The PC's clock at that answer, in Unix milliseconds. Older records, and attempts
+    /// whose set-up failed before the request, have none.
+    pub ended_unix_ms: Option<u64>,
+    /// The local model was not loaded when the request came: it never was, or it was
+    /// released.
     pub cold: bool,
+    /// The local model was loaded at that answer. None without one, and in older records.
+    pub loaded: Option<bool>,
     /// Working set of the test process Howl runs in, and of the model's server.
     pub howl_bytes: Option<u64>,
     pub model_bytes: Option<u64>,
@@ -206,6 +214,14 @@ pub struct Attempt {
     /// The task's program was still in front afterwards.
     pub front_kept: bool,
     pub setup_error: Option<String>,
+}
+
+/// Which attempts a run set out to make.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    /// The part of a case's name that chose it; empty for every case.
+    pub only: String,
+    pub repeats: usize,
 }
 
 /// What a set of attempts was run with.
@@ -221,6 +237,8 @@ pub struct Run {
     pub model: Option<String>,
     /// SHA-256 of the notes file the run could read, if there was one.
     pub notes: Option<String>,
+    /// Older records do not say.
+    pub plan: Option<Plan>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

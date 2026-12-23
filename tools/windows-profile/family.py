@@ -181,9 +181,12 @@ def run(command, interval_ms, timeout=None, stop_after=None):
             raise
 
         def sample():
-            at = (perf_counter() - start) * 1000
+            nonlocal drift_ms
+            at, clock = (perf_counter() - start) * 1000, time() * 1000
+            drift_ms = max(drift_ms, abs(clock - started_unix_ms - at))
             samples.append({"at_ms": round(at), "roles": family.sample()})
 
+        drift_ms = 0
         samples.append({"at_ms": 0, "roles": family.sample()})
         start, started_unix_ms = perf_counter(), time() * 1000
         if resume(thread) == 0xFFFFFFFF:
@@ -211,7 +214,7 @@ def run(command, interval_ms, timeout=None, stop_after=None):
         totals["unattributed_cpu_ms"] = max(0, totals["cpu_ms"] - attributed)
         return {
             "started_unix_ms": round(started_unix_ms), "ended": ended, "exit_code": exit_code, "job": totals,
-            "unreadable_processes": len(family.unreadable), "samples": samples,
+            "unreadable_processes": len(family.unreadable), "clock_drift_ms": round(drift_ms), "samples": samples,
         }
     finally:
         terminate(job, 1)
