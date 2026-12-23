@@ -18158,6 +18158,57 @@ mod tests {
     }
 
     #[test]
+    fn a_save_the_user_will_do_is_no_order_for_howl_to_save() {
+        for (correction, sent) in [
+            ("Do not save it again, I will save it.", 1),
+            ("Do not save it again, I'll check it and save it.", 1),
+            ("Do not save it again. Let me check it, then save it.", 1),
+            ("Do not save it again, will save it later today", 1),
+            ("Do not save it again, will save it.", 1),
+            ("Do not save it again, I can save it", 1),
+            ("Do not save it again, I want to save it", 1),
+            ("I will save it. Just press Refresh.", 1),
+            ("Can you save it again, please?", 2),
+            ("I'd like you to save it again", 2),
+            ("I want you to save it again", 2),
+            ("don't refresh, just save again", 2),
+            ("I changed my mind, save it again", 2),
+        ] {
+            let (mut rig, line) = (Rig::new(), CorrectionLine::default());
+            let controls = &[(Role::Button, "Save shift"), (Role::Button, "Refresh")];
+            rig.desk.windows[0] = Window::new("Shifts", controls, &rig.log);
+            // Given while Howl shows the click on Refresh.
+            rig.correction = Some((line.clone(), 2, correction.into()));
+            let mut model = model(&[
+                &[
+                    r#"{"step":1,"goal":"Saved"}"#,
+                    r#"{"act":1,"step":1,"do":"click","control":1}"#,
+                ],
+                &[
+                    r#"{"step":2,"goal":"Refreshed"}"#,
+                    r#"{"act":2,"step":2,"do":"click","control":2}"#,
+                ],
+                &[
+                    r#"{"cancel":2}"#,
+                    r#"{"step":3,"goal":"Saved"}"#,
+                    r#"{"act":3,"step":3,"do":"click","control":1}"#,
+                ],
+                &[r#"{"done":"Finished."}"#],
+            ]);
+            rig.run_inbox(
+                &mut task("Save the shift once, then refresh"),
+                &mut model,
+                Answer::Declined,
+                usize::MAX,
+                &mut line.clone(),
+                &line,
+            );
+            assert_eq!(saves(&rig.actions()), sent, "{correction}");
+            assert_eq!(asked_to_repeat(&rig.questions), 2 - sent, "{correction}");
+        }
+    }
+
+    #[test]
     fn an_edit_in_another_window_is_no_reason_to_save_this_one_again() {
         let to = |window: &str| format!(r#""do":"switch","window":"{window}""#);
         let (away, back) = (to("Notes pad"), to("Shifts"));

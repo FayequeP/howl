@@ -260,6 +260,7 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   - an instruction orders more, such as "save it twice" or "press Add 3 times", up to
     that many, or a later one orders the action again, such as "save it again". A count
     belongs to the action in its own clause. A question, a mention, a refusal, an "if",
+    what the user says they will do themselves ("I will save it"),
     words in quotation marks, or a clause with words Howl does not know orders nothing;
   - it goes one step further and the screen changed since: a button such as Next, Back,
     More or a digit, or a key such as `backspace` or `ctrl+z`;

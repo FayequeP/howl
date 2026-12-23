@@ -365,6 +365,10 @@ const POLITE: &[&str] = &[
     "please", "now", "also", "just", "ok", "okay", "yes", "can", "could", "would", "will", "you",
     "i", "i'd", "want", "need", "like", "to", "make", "sure", "finally", "first",
 ];
+/// The polite words that say who does it: the user, unless "you" is among them.
+const WHO: &[&str] = &[
+    "can", "could", "would", "will", "i", "i'd", "want", "need", "like",
+];
 /// Verbs that work a control, with its name after them.
 const WORKS: &[&str] = &[
     "click",
@@ -465,7 +469,8 @@ fn said(instruction: &str) -> Vec<Said> {
 }
 
 /// The clauses of `instruction` that may each be an order: none of a question other than
-/// "can you save it?", and nothing that a refusal or an "if" governs.
+/// "can you save it?", and nothing that a refusal, an "if" or what the user
+/// is going to do governs.
 fn orders(instruction: &str) -> Vec<Vec<Said>> {
     let said = said(instruction);
     let mut orders = vec![];
@@ -497,6 +502,7 @@ fn orders(instruction: &str) -> Vec<Vec<Said>> {
             governed |= clause
                 .first()
                 .is_some_and(|part| part.is(&["if", "unless"]));
+            governed |= user_will(&clause);
             governed &= !part.is(&["but"]);
             let ended = std::mem::take(&mut clause);
             if dates {
@@ -511,6 +517,19 @@ fn orders(instruction: &str) -> Vec<Vec<Said>> {
         .filter(|(_, governed)| !governed)
         .map(|(clause, _)| clause)
         .collect()
+}
+
+/// Whether `clause` says what the user is going to do, as in "I'll check it", rather than
+/// what Howl should, as in "I'd like you to check it".
+fn user_will(clause: &[Said]) -> bool {
+    let says = |list: &[&str]| clause.iter().any(|part| part.is(list));
+    let of_user = says(&["i'll", "i'd", "we'll"])
+        || says(&["i", "i'm", "we", "we're", "me"])
+            && says(&["will", "can", "could", "going", "let", "to"]);
+    let of_howl = clause
+        .windows(2)
+        .any(|two| two[0].is(&["you"]) && two[1].is(&["to"]));
+    of_user && !of_howl
 }
 
 fn only_counts(rest: &[Said]) -> bool {
@@ -545,6 +564,10 @@ fn times_ordered(clause: &[Said], name: &[String], elsewhere: &[String]) -> Opti
         .iter()
         .position(|part| !part.is(POLITE) || part.names(name))?;
     let (polite, order) = clause.split_at(start);
+    let says = |list: &[&str]| polite.iter().any(|part| part.is(list));
+    if says(WHO) && !says(&["you"]) {
+        return None;
+    }
     let named = order.iter().position(|part| part.names(name))?;
     if named > 0 && !order[0].is(WORKS) {
         return None;
@@ -571,7 +594,7 @@ fn times_ordered(clause: &[Said], name: &[String], elsewhere: &[String]) -> Opti
     }
     let said_once = order.iter().any(|part| part.is(&["once"]));
     let more = order.iter().any(|part| part.is(&["more", "again"]));
-    if said_once && !more && polite.iter().any(|part| part.is(&["just"])) {
+    if said_once && !more && says(&["just"]) {
         return None;
     }
     let times = (0..order.len()).find_map(|at| count(&order[at..]));
