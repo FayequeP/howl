@@ -8,7 +8,7 @@ import re
 from statistics import median
 
 FORMAT = 1
-STATES = ("cold", "warm", "after_idle", "idle")
+STATES = ("cold", "warm", "after_idle", "no_model", "unknown", "idle")
 HOWL_ROLES = ("howl", "model")
 MEMORY = ("working_set", "private_working_set", "commit")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -42,6 +42,8 @@ def check_trial(number, row):
         raise InputError(f"trial {number}: state must be one of {', '.join(STATES)}")
     if row.get("verified") not in (True, False, None) or type(row.get("verified")) is int:
         raise InputError(f"trial {number}: verified must be true, false or null")
+    if "ended_unix_ms" in row and row["ended_unix_ms"] is None and "started_unix_ms" not in row:
+        return
     end = row.get("ended_unix_ms")
     start = row.get("started_unix_ms", 0)
     if not is_time(end) or not is_time(start) or end <= start:
@@ -69,6 +71,8 @@ def runs(sample, *roles):
 
 def measure(trial, sessions):
     """What the trial used, or None when that is unknown, and the problem with it."""
+    if trial["ended_unix_ms"] is None:
+        return None, "it has no time window"
     fitting = []
     for session in sessions:
         samples = session["samples"]
@@ -83,10 +87,14 @@ def measure(trial, sessions):
     inside = [s for s in samples if start <= s["at_ms"] <= end]
     if not inside or samples[0]["at_ms"] > start:
         return None, "no session with its label sampled its whole window"
-    measured = {"elapsed_ms": end - start, "samples": len(inside)}
+    around = [s["at_ms"] for s in samples]
+    gaps = [after - before for before, after in zip(around, around[1:]) if after > start and before < end]
+    measured = {"elapsed_ms": end - start, "samples": len(inside), "longest_gap_ms": max(gaps)}
+    unknown = {"cpu_ms": None, "memory": {field: [] for field in MEMORY}}
     if not any(runs(s, *HOWL_ROLES) for s in inside):
-        unknown = {"cpu_ms": None, "memory": {field: [] for field in MEMORY}}
         return measured | unknown, "no Howl or model process was seen in its window"
+    if trial.get("model_expected") and not any(runs(s, "model") for s in inside):
+        return measured | unknown, f"marked {trial['state']}, but no model process was seen in its window"
     measured["cpu_ms"] = cpu_at(samples, end) - cpu_at(samples, start)
     measured["memory"] = {
         field: [value for s in inside if (value := total(s, field)) is not None] for field in MEMORY
@@ -103,6 +111,12 @@ def measure(trial, sessions):
         problem = "marked warm, but the model was not running"
     if trial["state"] == "after_idle" and used and not ran:
         problem = "marked after_idle, but the model had not run yet"
+    if trial["state"] in ("cold", "after_idle") and used and not any(runs(s, "model") for s in inside):
+        problem = f"marked {trial['state']}, but no model ran in its window"
+    if trial["state"] == "no_model" and not running and any(runs(s, "model") for s in inside):
+        problem = "marked no_model, but the model started in its window"
+    if trial["state"] == "unknown":
+        problem = "its model state is not known"
     return measured, problem
 
 
@@ -119,6 +133,11 @@ def summarize(sessions, trials, baseline=None):
             problems.append(f"session {number}: ended by {session['ended']}")
         if session["unreadable_processes"]:
             problems.append(f"session {number}: {session['unreadable_processes']} processes could not be read")
+        if session.get("clock_drift_ms", 0) > session["interval_ms"]:
+            problems.append(
+                f"session {number}: the PC's clock moved {session['clock_drift_ms']} ms against the timer, "
+                "so its trials may be matched to the wrong samples"
+            )
     for number, trial in enumerate(trials, 1):
         measured, problem = measure(trial, sessions)
         if problem:
@@ -162,6 +181,7 @@ def summarize_group(rows):
             for field in MEMORY
         },
         "fewest_samples": min((m["samples"] for m in measured), default=0),
+        "longest_gap_ms": max((m["longest_gap_ms"] for m in measured), default=None),
     }
 
 
@@ -255,30 +275,36 @@ def session_row(session):
         session["label"], session["ended"], "–" if session["exit_code"] is None else session["exit_code"],
         number(last["at_ms"] / 1000, 1), job["processes"], seconds(job["cpu_ms"]),
         seconds(last["roles"].get("other", {}).get("cpu_ms", 0)), seconds(job["unattributed_cpu_ms"]),
-        mib(job["peak_commit"]), seconds(session["profiler_cpu_ms"]),
+        mib(job["peak_commit"]), seconds(session["profiler_cpu_ms"]), number(session.get("clock_drift_ms")),
     ]
 
 
 def render(summary):
     parts = ["## Sessions\n", table([
         "Label", "Ended", "Exit code", "Seconds", "Processes", "CPU s, all", "CPU s, other apps",
-        "CPU s, not attributed", "Peak commit MiB, all", "Profiler CPU s",
+        "CPU s, not attributed", "Peak commit MiB, all", "Profiler CPU s", "Clock drift ms",
     ], map(session_row, summary["sessions"]))]
     if summary["groups"]:
         rows = []
+        gaps = {label for (label, _), g in summary["groups"].items() if g["unmeasured"]}
         for (label, state), g in summary["groups"].items():
-            times = g["elapsed_ms"] or dict.fromkeys(("p50", "p95", "max"))
+            times = None if label in gaps else g["elapsed_ms"]
+            times = times or dict.fromkeys(("p50", "p95", "max"))
             rows.append([
                 label, state, f"{g['verified']}/{g['attempts']}", g["ungraded"], g["unmeasured"],
                 *(number(times[key]) for key in ("p50", "p95", "max")),
                 seconds(g["cpu_ms_per_verified"]),
                 *(mib(g[f"peak_{field}"]) for field in MEMORY), g["fewest_samples"],
+                number(g["longest_gap_ms"]),
             ])
         parts.append("## Tasks\n\nTimes are for verified runs only. CPU is what every attempt used, per verified run.\n")
         parts.append(table([
             "Label", "State", "Verified", "Ungraded", "Unmeasured", "p50 ms", "p95 ms", "Max ms",
             "CPU s per verified", "Peak WS MiB", "Peak private WS MiB", "Peak commit MiB", "Fewest samples",
+            "Longest gap ms",
         ], rows))
+        if gaps:
+            parts.append(f"No times for {', '.join(sorted(gaps))}: not every attempt was measured.\n")
         if any(0 < g["timed"] < 20 for g in summary["groups"].values()):
             parts.append("With fewer than 20 verified runs, p95 is the slowest run, not a tail estimate.\n")
     if summary["idle"]:
@@ -290,10 +316,14 @@ def render(summary):
         ))
     if summary["matched"]:
         parts.append("## Matched cases\n\nMedian of per-case ratios to the baseline. Below 1 is less.\n")
+        if summary["problems"]:
+            parts.append("No ratios: they would not be fair while there are problems, listed below.\n")
         parts.append(table(
             ["Label", "Pairs", "Faster", "Slower", "Lost", "Gained", "Elapsed", "CPU", "Peak WS"],
-            [[label, m["pairs"], m["faster"], m["slower"], len(m["lost"]), len(m["gained"]),
-              *(number(m[f"{field}_ratio"], 2) for field in ("elapsed", "cpu", "peak_working_set"))]
+            [[label, m["pairs"], *("–" if summary["problems"] else m[side] for side in ("faster", "slower")),
+              len(m["lost"]), len(m["gained"]),
+              *(number(None if summary["problems"] else m[f"{field}_ratio"], 2)
+                for field in ("elapsed", "cpu", "peak_working_set"))]
              for label, m in summary["matched"].items()],
         ))
         for label, m in summary["matched"].items():
