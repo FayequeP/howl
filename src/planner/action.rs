@@ -129,6 +129,22 @@ impl Op {
         )
     }
 
+    /// Whether seeing this action work shows only that the app reacted to it, never what
+    /// came of it: a button that starts a copy responds before the copy lands. Any other
+    /// action is seen by its own result, such as a field that holds the typed text.
+    pub fn only_seen_to_respond(&self) -> bool {
+        matches!(
+            self,
+            Op::Click { .. }
+                | Op::Double { .. }
+                | Op::Press { .. }
+                | Op::Point {
+                    pointer: Pointer::Click | Pointer::Double | Pointer::Drag(_),
+                    ..
+                }
+        )
+    }
+
     pub fn control(&self) -> Option<ControlId> {
         match self {
             Op::Click { control }

@@ -1650,6 +1650,12 @@ impl State<'_, '_> {
                             Some(StepOutcome::Stopped),
                         );
                     }
+                    // As in [`State::show_at`]: a correction ends the wait, which goes back
+                    // to the model with it.
+                    if self.corrections.waiting() {
+                        self.corrected.set(true);
+                        return (Execution::Failed(STOPPED_BY_USER.into()), None);
+                    }
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         break;
@@ -2512,8 +2518,11 @@ pub struct Ended {
     pub reply: Option<&'static str>,
     /// The task stopped before a step that needs the user's screen.
     pub needs_screen: bool,
-    /// The app the user corrected the task in, when it ended with that app still in
-    /// front. The run view offers a preference for it only if the run is done.
+    /// Every action was seen to work, though what came of a click may not be known.
+    pub carried_out: bool,
+    /// The app the user corrected the task in, when it was carried out and ended with
+    /// that app still in front. The run view offers a preference for it only if the
+    /// model said the task is done.
     pub teaches: Option<String>,
 }
 
@@ -3556,7 +3565,7 @@ pub fn run(
     };
     ended.answer = ended.answer.as_deref().map(mask);
     ended.teaches = program
-        .filter(|_| !planned.corrected_in.is_empty())
+        .filter(|_| ended.carried_out && !planned.corrected_in.is_empty())
         .and_then(|program| notes::one_app(&program))
         .filter(|app| {
             planned
@@ -3760,6 +3769,14 @@ fn ended(
             act.action.step
         ));
     }
+    let carried_out = unconfirmed.is_empty();
+    if carried_out && let Some(act) = queue.last_response() {
+        unconfirmed.push(format!(
+            "Howl saw the {} in step {} respond, not what came of it",
+            act.action.op.verb(),
+            act.action.step
+        ));
+    }
     let progress = match done {
         1 => "1 step done.".to_owned(),
         done => format!("{done} steps done."),
@@ -3922,6 +3939,7 @@ fn ended(
         note,
         reply,
         needs_screen,
+        carried_out,
         teaches: None,
     }
 }
@@ -6028,7 +6046,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -6066,7 +6084,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -6227,7 +6245,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -6358,7 +6376,12 @@ mod tests {
                 );
                 assert_eq!(
                     ended.result.outcome,
-                    StepOutcome::Completed(Verification::Verified),
+                    StepOutcome::Completed(if poll == 3 {
+                        Verification::Verified
+                    } else {
+                        // Clear only responded.
+                        Verification::Unknown
+                    }),
                     "{case}"
                 );
                 for field in ["into Name", "into Email"] {
@@ -7000,7 +7023,7 @@ mod tests {
         let ended = rig.run(&mut task("draw a square"), &mut model, true, usize::MAX);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -8834,8 +8857,7 @@ mod tests {
             let ended = rig.run(&mut plan, &mut second, true, usize::MAX);
             assert!(pointed(&rig), "{retry}");
             assert_eq!(
-                ended.result.outcome == StepOutcome::Completed(Verification::Verified),
-                verified,
+                ended.carried_out, verified,
                 "{retry}: {}",
                 ended.result.message
             );
@@ -8895,8 +8917,7 @@ mod tests {
             let ended = rig.run(&mut plan, &mut second, true, usize::MAX);
             assert!(pointed(&rig), "{retry}");
             assert_eq!(
-                ended.result.outcome == StepOutcome::Completed(Verification::Verified),
-                verified,
+                ended.carried_out, verified,
                 "{retry}: {}",
                 ended.result.message
             );
@@ -9227,7 +9248,10 @@ mod tests {
             usize::MAX,
         );
         assert!(model.prompts[3].image.is_some());
-        assert_eq!(ended.result.message, "Done: Painted it blue.");
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: Howl saw the click in step 2 respond, not what came of it. The model says: Painted it blue."
+        );
     }
 
     #[test]
@@ -9279,7 +9303,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -9370,12 +9394,7 @@ mod tests {
                     .is_some_and(|image| image.zoomed),
                 "{name}"
             );
-            assert_eq!(
-                ended.result.message == "Done: Painted it blue.",
-                done,
-                "{name}: {}",
-                ended.result.message
-            );
+            assert_eq!(ended.carried_out, done, "{name}: {}", ended.result.message);
         }
     }
 
@@ -9459,7 +9478,8 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                ended.result.message, "Done: Painted the square red.",
+                ended.result.message,
+                "Not confirmed: Howl saw the click in step 3 respond, not what came of it. The model says: Painted the square red.",
                 "{name}"
             );
         }
@@ -9665,7 +9685,7 @@ mod tests {
             ],
             &[
                 r#"{"step":1,"goal":"Focus the Name field"}"#,
-                r#"{"act":2,"step":1,"do":"click","control":1}"#,
+                r#"{"act":2,"step":1,"do":"focus","control":1}"#,
             ],
             &[r#"{"done":"Selected Name."}"#],
         ]);
@@ -9675,7 +9695,7 @@ mod tests {
             true,
             usize::MAX,
         );
-        assert_eq!(rig.actions(), ["press Tab", "click Name"]);
+        assert_eq!(rig.actions(), ["press Tab", "focus Name"]);
         assert_eq!(
             ended.result.outcome,
             StepOutcome::Completed(Verification::Verified)
@@ -11141,11 +11161,11 @@ mod tests {
         );
         assert_eq!(
             result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
         assert_eq!(
             result.message,
-            "Done: Typed the text and turned on Word Wrap."
+            "Not confirmed: Howl saw the click in step 3 respond, not what came of it. The model says: Typed the text and turned on Word Wrap."
         );
     }
 
@@ -11525,7 +11545,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
     }
 
@@ -11828,7 +11848,7 @@ mod tests {
         assert_eq!(rig.actions(), ["click Delete"]);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
     }
 
@@ -11878,7 +11898,7 @@ mod tests {
         assert_eq!(rig.actions(), ["click Delete"]);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
     }
 
@@ -11983,7 +12003,7 @@ mod tests {
         assert_eq!(rig.actions(), ["click Clear"]);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -12006,7 +12026,7 @@ mod tests {
         assert_eq!(rig.actions(), ["click Clear"]);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -12080,7 +12100,7 @@ mod tests {
         assert_eq!(rig.actions(), ["click Delete"]);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
     }
 
@@ -14376,7 +14396,7 @@ mod tests {
             let ended = rig.run(&mut { planned }, &mut model, true, usize::MAX);
             assert_eq!(
                 ended.result.outcome,
-                StepOutcome::Completed(Verification::Verified),
+                StepOutcome::Completed(Verification::Unknown),
                 "{}",
                 ended.result.message
             );
@@ -14716,7 +14736,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
 
         let lines = rig.log_lines();
@@ -15513,7 +15533,7 @@ mod tests {
         );
         assert_eq!(
             end.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
         assert!(script.prompts[0].user.contains(CAPTION));
         let lines = rig.log_lines();
@@ -16950,7 +16970,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -17015,6 +17035,196 @@ mod tests {
             "{}",
             ended.result.message
         );
+    }
+
+    /// A window whose button starts work that lands later, as `status` says.
+    fn exporting() -> (Rig, Rc<RefCell<Option<Live>>>) {
+        let mut rig = Rig::new();
+        let controls = &[
+            (Role::Button, "Export"),
+            (Role::Other, "Idle"),
+            (Role::Edit, "Name"),
+        ];
+        rig.desk.windows[0] = Window::new("Reports", controls, &rig.log);
+        let status = Rc::new(RefCell::new(None));
+        let id = rig.desk.windows[0].controls[1].0;
+        rig.desk.windows[0].live = Some((id, status.clone()));
+        (rig, status)
+    }
+
+    const EXPORT: &[&str] = &[
+        r#"{"step":1,"goal":"The report is exported"}"#,
+        r#"{"act":1,"step":1,"do":"click","control":1}"#,
+    ];
+
+    /// A model whose window's status changes right before the given replies, 1-based.
+    struct Landing {
+        inner: ScriptedModel,
+        status: Rc<RefCell<Option<Live>>>,
+        changes: Vec<(usize, &'static str)>,
+    }
+
+    impl Model for Landing {
+        fn reply<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            let reply = self.inner.prompts.len() + 1;
+            for (at, text) in &self.changes {
+                if *at == reply {
+                    *self.status.borrow_mut() = Some(Live::Renamed((*text).into()));
+                }
+            }
+            self.inner.reply(prompt)
+        }
+    }
+
+    #[test]
+    fn a_done_after_a_click_that_only_responded_is_not_confirmed() {
+        // The same reply and the same response, whatever the window says came of it: still
+        // running, failed, or finished. Howl cannot tell which, so it certifies none.
+        for status in ["Exporting, not finished", "Failed", "Finished"] {
+            let (mut rig, live) = exporting();
+            let mut model = Landing {
+                inner: model(&[EXPORT, &[r#"{"done":"Exported the report."}"#]]),
+                status: live,
+                changes: vec![(1, status)],
+            };
+            let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions(), ["click Export"], "{status}");
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(Verification::Unknown),
+                "{status}: {}",
+                ended.result.message
+            );
+            assert_eq!(
+                ended.result.message,
+                "Not confirmed: Howl saw the click in step 1 respond, not what came of it. The model says: Exported the report."
+            );
+            assert_eq!(ended.reply, Some(reply_speech::UNCONFIRMED));
+        }
+    }
+
+    #[test]
+    fn a_later_result_of_another_action_does_not_confirm_a_click() {
+        for (later, happened) in [
+            (r#""do":"wait","ms":1"#, None),
+            (
+                r#""do":"type","control":3,"text":"Asha""#,
+                Some("type \"Asha\" into Name"),
+            ),
+        ] {
+            let (mut rig, _) = exporting();
+            let act = format!(r#"{{"act":2,"step":2,{later}}}"#);
+            let mut model = model(&[
+                EXPORT,
+                &[r#"{"step":2,"goal":"The rest is done"}"#, &act],
+                &[r#"{"done":"Exported the report."}"#],
+            ]);
+            let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            let expected: Vec<_> = ["click Export"].into_iter().chain(happened).collect();
+            assert_eq!(rig.actions(), expected);
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(Verification::Unknown),
+                "{later}: {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_howl_read_back_itself_is_done_at_once() {
+        let (mut rig, _) = exporting();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Name is Asha"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":3,"text":"Asha"}"#,
+            r#"{"done":"Filled in the name."}"#,
+        ]]);
+        let ended = rig.run(&mut task("type Asha"), &mut model, true, usize::MAX);
+        assert_eq!(ended.result.message, "Done: Filled in the name.");
+        assert_eq!(model.prompts.len(), 1);
+    }
+
+    #[test]
+    fn a_wait_shows_the_model_a_late_result_without_clicking_again() {
+        let (mut rig, live) = exporting();
+        let wait = [
+            r#"{"step":2,"goal":"The export has landed"}"#,
+            r#"{"act":2,"step":2,"do":"wait","ms":1}"#,
+        ];
+        let mut model = Landing {
+            inner: model(&[EXPORT, &wait, &[r#"{"done":"Exported the report."}"#]]),
+            status: live,
+            changes: vec![(1, "Exporting, not finished"), (2, "Finished")],
+        };
+        let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+        let prompts = &model.inner.prompts;
+        assert!(prompts[1].user.contains("Exporting, not finished"));
+        assert!(
+            prompts[1]
+                .user
+                .contains("step 1 played (\"Export\" responded, result not checked)"),
+            "the plan does not call it done: {}",
+            prompts[1].user
+        );
+        assert!(prompts[2].user.contains("|Finished"));
+        assert_eq!(rig.actions(), ["click Export"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+    }
+
+    #[test]
+    fn a_correction_or_a_stop_cuts_a_wait_short() {
+        let long = [
+            r#"{"step":1,"goal":"The export has landed"}"#,
+            r#"{"act":1,"step":1,"do":"wait","ms":10000}"#,
+        ];
+        for stops in [false, true] {
+            let (mut rig, _) = exporting();
+            let mut model = model(&[&long, &[r#"{"cancel":1}"#, r#"{"done":"Left it."}"#]]);
+            let line = CorrectionLine::default();
+            line.begin();
+            let began = Instant::now();
+            let user = {
+                let line = line.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    stops || line.push("never mind, leave it")
+                })
+            };
+            let ended = run(
+                &mut task("export the report"),
+                &mut model,
+                &mut rig.desk,
+                People {
+                    presenter: &mut shown(Proceed::Act),
+                    ask: &mut |_: &Question| Some(Answer::Declined),
+                    log: &|_| {},
+                    stopped: &|| stops && began.elapsed() > Duration::from_millis(100),
+                    model_on: &|| true,
+                },
+                &mut line.clone(),
+                &line,
+                &SystemClock::default(),
+                Duration::from_millis(50),
+            );
+            assert!(user.join().unwrap(), "the running task took the correction");
+            assert!(began.elapsed() < Duration::from_secs(5), "stops: {stops}");
+            assert_eq!(
+                ended.result.outcome == StepOutcome::Stopped,
+                stops,
+                "{}",
+                ended.result.message
+            );
+            if !stops {
+                assert!(model.prompts[1].user.contains("never mind, leave it"));
+                assert!(!model.prompts[1].user.contains("waited 10000 ms"));
+            }
+        }
     }
 
     #[test]
@@ -19164,10 +19374,11 @@ mod tests {
         };
         let yes = Answer::Approved;
         let verified = StepOutcome::Completed(Verification::Verified);
+        let responded = StepOutcome::Completed(Verification::Unknown);
         assert_eq!(
             teaches(PREVIEWED, yes, usize::MAX, &|_| {}),
-            (Some("synth".into()), verified),
-            "the same task teaches when it is done"
+            (Some("synth".into()), responded),
+            "the same task teaches when it is carried out"
         );
         // Stopped at the corrected action, after the correction was taken.
         let (offer, outcome) = teaches(PREVIEWED, yes, 2, &|_| {});
@@ -19212,7 +19423,7 @@ mod tests {
             teaches(PREVIEWED, yes, usize::MAX, &|rig| {
                 rig.desk.windows[0].title = "Report - ApplicationFrameHost".into();
             }),
-            (None, verified)
+            (None, responded)
         );
         // Done with no correction.
         let mut rig = synth_rig();
@@ -19222,7 +19433,7 @@ mod tests {
             true,
             usize::MAX,
         );
-        assert_eq!(ended.result.outcome, verified);
+        assert_eq!(ended.result.outcome, responded);
         assert_eq!(offered(&ended), None);
 
         // Stop closed the run before the task's own ending arrived.
@@ -21125,7 +21336,7 @@ mod tray {
             assert!(image.width <= 1280 && image.height <= 1280);
             assert_eq!(
                 ended.result.outcome,
-                StepOutcome::Completed(Verification::Verified),
+                StepOutcome::Completed(Verification::Unknown),
                 "{}: {}",
                 ended.result.message,
                 model

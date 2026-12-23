@@ -195,6 +195,18 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
 - **Proof.** After an action plays, Howl asks its observer for evidence that
   the screen changed as the action intended. The executor saying "done" is
   not proof. An action with no evidence is **unverified**.
+- **Response is not result.** Typing, a toggle, a selection, a scroll, a focus, an
+  opened or switched window and a drag between controls are seen by their own
+  result. A click, a double-click, a key press and a click or drag at a point are
+  seen only to respond: the control raised its event or the window changed, which a
+  button that starts a slow copy does long before the copy lands. Such a step is
+  shown to the model as `played (<what was seen>, result not checked)`, never as
+  done, though it counts as done for the rules here. A task that sent one ends as
+  "Not confirmed: Howl saw the click in step 1 respond, not what came of it", even
+  when the model says done and the window says it finished: Howl cannot check
+  either, and a later wait or a result of another action does not change that.
+- **Late results.** `wait` sends nothing and shows the screen again on the next
+  turn, within the task's limits. Stop or a correction ends it at once.
 - **Holds.** A step is done only when every action in it has evidence and
   the reply has moved past it: a line for another step, a `cancel`, `ask`
   or `done`, or the end of the reply. Until then more actions may still join
@@ -384,6 +396,7 @@ A row leaves out an empty value and an enabled "yes", so most rows end at the
 name; a disabled control keeps both columns.
 
 Later turns add the plan with each step's state (`done (<what was seen>)`,
+`played (<what was seen>, result not checked)`,
 `queued`, `failed: <reason>`, `unverified`, `declined`, `cancelled`), later
 instructions marked as corrections, the last error or refusal, the ids of
 controls that are new since the last reply (such as the items of a menu that

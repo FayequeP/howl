@@ -2395,7 +2395,9 @@ fn a_done_written_before_the_screen_its_last_action_opened_was_seen_waits_for_a_
         "{prompt}"
     );
     assert!(
-        prompt.contains("step 1 done (Refresh was invoked): The form is refreshed"),
+        prompt.contains(
+            "step 1 played (Refresh was invoked, result not checked): The form is refreshed"
+        ),
         "{prompt}"
     );
 }
@@ -2832,10 +2834,10 @@ fn notes_leave_the_local_models_system_message_byte_for_byte_as_it_was_before_no
         "I am Fay.",
         &["\"rename report-1.txt\" (done)"],
     )));
-    // The local model's terse system message, without notes: 4,169 bytes.
+    // The local model's terse system message, without notes: 4,466 bytes.
     assert_eq!(
         (plain.system.len(), fingerprint(&plain.system)),
-        (4169, 0x7056_541f_2cee_de26)
+        (4466, 0x024a_f9e1_96e7_8bfc)
     );
     assert_eq!(with_notes.system, plain.system);
     assert!(plain.user.starts_with("Instruction 1: Reply to Ravi\n"));

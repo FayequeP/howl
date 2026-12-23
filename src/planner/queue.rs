@@ -379,6 +379,14 @@ impl StepQueue {
             .filter(|act| !matches!(act.state, ActState::Verified(_)))
     }
 
+    /// The last action that was seen only to respond: nothing shows what came of it,
+    /// whatever was done or seen after it.
+    pub fn last_response(&self) -> Option<&Act> {
+        self.acts.iter().rev().find(|act| {
+            matches!(act.state, ActState::Verified(_)) && act.action.op.only_seen_to_respond()
+        })
+    }
+
     /// Whether any action of step `step` was handed to the executor.
     pub fn sent_in_step(&self, step: StepId) -> bool {
         self.sent
@@ -589,7 +597,18 @@ impl StepQueue {
                         state: ActState::Verified(seen),
                         ..
                     }),
-                ) => format!("done ({})", seen.replace('\n', " ")),
+                ) => {
+                    let seen = seen.replace('\n', " ");
+                    let responded = step.acts.iter().any(|id| {
+                        self.act(*id)
+                            .is_some_and(|act| act.action.op.only_seen_to_respond())
+                    });
+                    if responded {
+                        format!("played ({seen}, result not checked)")
+                    } else {
+                        format!("done ({seen})")
+                    }
+                }
                 (StepState::Done, _) => "done".to_owned(),
                 (StepState::Cancelled, _) => "cancelled".to_owned(),
                 (StepState::Declined, _) => "declined by the user".to_owned(),
@@ -900,7 +919,7 @@ mod tests {
         queue.seal_all();
         assert_eq!(
             queue.summary(),
-            "Plan:\nstep 2 done (the Save dialog is open)"
+            "Plan:\nstep 2 played (the Save dialog is open, result not checked)"
         );
     }
 
@@ -980,7 +999,7 @@ mod tests {
         );
         assert_eq!(
             queue.summary(),
-            "Plan:\nstep 1 done (clicked): A\nstep 2 queued, no actions yet: B\nstep 3 queued (act 2 to play): C"
+            "Plan:\nstep 1 played (clicked, result not checked): A\nstep 2 queued, no actions yet: B\nstep 3 queued (act 2 to play): C"
         );
         assert!(matches!(
             queue.act(2).unwrap().action.op,

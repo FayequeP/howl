@@ -86,7 +86,9 @@ Know the limits:
   [simulated tasks](../README.md#lfm3-with-a-dflash2-drafter-opt-in), the default
   local model reached the goal in 6 of 21 runs. Try them on copies.
 - **Done** means Howl saw a change, not that the result is what you wanted. If
-  Howl says the change was not confirmed, look before you try again.
+  Howl says the change was not confirmed, look before you try again. A multi-step
+  task that clicked something or pressed a key always ends **Not confirmed**, since
+  Howl sees only that the app responded.
 - **Howl has no undo.** Use the app's own undo, such as Ctrl+Z.
 - Howl asks before actions it recognizes as send, delete, pay, install or
   permission changes, and refuses admin prompts. It recognizes them from English
