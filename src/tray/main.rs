@@ -80,6 +80,9 @@ mod skills;
 mod skills_confirm;
 #[cfg(any(windows, test))]
 mod target_filter;
+#[cfg(all(test, windows))]
+#[allow(unsafe_code)]
+mod task_eval;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod voice;
