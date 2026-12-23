@@ -56,7 +56,8 @@ use howlpc::{
         task::{AppRef, WindowView, process_stem},
     },
     uia::contract::{
-        Bounds, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents, UiReader,
+        Bounds, Element, ElementRef, Role, Snapshot, Toggled, TreeQuality, UiEvent, UiEvents,
+        UiReader,
     },
     verification::{EventVerifier, contract::Verification},
     vision::{self, Area, Frame, View},
@@ -542,6 +543,16 @@ fn role_name(role: Role) -> &'static str {
         Role::Checkbox => "checkbox",
         Role::Document => "document",
         Role::Other => "other",
+    }
+}
+
+/// A checkbox's value in the controls table.
+fn toggled_name(state: Option<Toggled>) -> &'static str {
+    match state {
+        Some(Toggled::On) => "on",
+        Some(Toggled::Off) => "off",
+        Some(Toggled::Indeterminate) => "indeterminate",
+        None => "unknown",
     }
 }
 
@@ -1101,9 +1112,14 @@ impl State<'_, '_> {
         let window_id = scope.window_id();
         self.saw_windows([&window]);
         let desk = &mut *self.desk;
-        let rows = self
+        let mut rows = self
             .ids
             .assign(&snapshot, &mut |element| desk.identity(element));
+        for (reference, control) in &mut rows {
+            if control.role == role_name(Role::Checkbox) {
+                control.value = toggled_name(desk.scope().toggled(*reference)).into();
+            }
+        }
         self.version += 1;
         let refs = rows
             .iter()
@@ -4537,7 +4553,7 @@ mod tests {
             SystemClock,
             fakes::{ScriptedModel, trace},
         },
-        uia::contract::{ChangeKind, Element, UiEvent, UiEvents, UiReader},
+        uia::contract::{ChangeKind, Element, Toggled, UiEvent, UiEvents, UiReader},
     };
     use std::{
         cell::{Cell, RefCell},
@@ -4571,6 +4587,9 @@ mod tests {
         cold: Vec<TreeQuality>,
         /// Text a control already holds, by identity; every other control is empty.
         texts: Vec<(i32, String)>,
+        /// What each checkbox reads as, by identity; the state of every other control
+        /// is unreadable.
+        toggled: Vec<(i32, Toggled)>,
         /// What every control holds now, read at each look, and unreadable when `None`;
         /// unset, `texts` decides.
         live_value: Option<Rc<RefCell<Option<String>>>>,
@@ -4626,6 +4645,7 @@ mod tests {
                 menu: None,
                 cold: Vec::new(),
                 texts: Vec::new(),
+                toggled: Vec::new(),
                 live_value: None,
                 focus: None,
                 typing_fails_after_delivery: false,
@@ -4715,6 +4735,12 @@ mod tests {
                     .map(|(_, text)| text.clone())
                     .unwrap_or_default(),
             )
+        }
+
+        fn toggled(&mut self, element: ElementRef) -> Option<Toggled> {
+            let (id, ..) = self.at(element)?;
+            let (_, state) = self.toggled.iter().find(|(box_id, _)| box_id == id)?;
+            Some(*state)
         }
 
         fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
@@ -17561,6 +17587,41 @@ mod tests {
         assert_eq!(rig.questions.len(), 1);
         assert_eq!(rig.questions[0].reason, Impact::Permissions.reason());
         assert!(rig.actions().is_empty());
+    }
+
+    #[test]
+    fn the_model_sees_what_each_checkbox_reads_as() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Settings",
+            &[
+                (Role::Checkbox, "Dark mode"),
+                (Role::Checkbox, "Notifications"),
+                (Role::Checkbox, "All folders"),
+                (Role::Checkbox, "Sync"),
+                (Role::Button, "Save"),
+            ],
+            &rig.log,
+        );
+        let first = rig.desk.windows[0].controls[0].0;
+        rig.desk.windows[0].toggled = vec![
+            (first, Toggled::On),
+            (first + 1, Toggled::Off),
+            (first + 2, Toggled::Indeterminate),
+        ];
+        let mut model = model(&[&[r#"{"ask":"Which one?"}"#]]);
+        rig.run(&mut task("change a setting"), &mut model, true, usize::MAX);
+        assert!(
+            model.prompts[0].user.contains(
+                "1|checkbox|Dark mode|on\n\
+                 2|checkbox|Notifications|off\n\
+                 3|checkbox|All folders|indeterminate\n\
+                 4|checkbox|Sync|unknown\n\
+                 5|button|Save\n"
+            ),
+            "{}",
+            model.prompts[0].user
+        );
     }
 
     #[test]

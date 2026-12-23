@@ -69,6 +69,7 @@ Rules:
 - Write a step line, then its one action, then the next step. Keep each step small: one field or one click.
 - A click, double, toggle, select, press, scroll, open, switch, drag or wait ends your reply; the next turn shows the new screen. Only typing can be followed by another step.
 - Use only control ids from the Controls table. A row leaves out an empty value and enabled yes. Role "other" covers menus, menu items, links, tabs and labels.
+- A checkbox's value is what it reads as now: on, off, indeterminate, or unknown when Howl cannot read it.
 - A menu's items are not in the table until the menu is open. To choose one, click the menu; the next turn shows its items to click.
 - A key press goes where the keyboard focus is, such as ctrl+a to select all text in the focused field and delete to delete the selection. Howl sees it work when the window, or the focused text or selection, changes.
 - Use the next ids given. Act ids are never reused.

@@ -1,6 +1,6 @@
 use super::contract::{
-    Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, TreeQuality, UiEvent, UiEvents,
-    UiReader,
+    Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, Toggled, TreeQuality, UiEvent,
+    UiEvents, UiReader,
 };
 use crate::actions::{NativeExecutor, gesture::left_its_place};
 use std::{
@@ -1594,6 +1594,16 @@ impl UiReader for NativeUi {
         })?;
         // A rich edit document always ends in a paragraph mark, even when empty.
         Some(text.strip_suffix('\r').unwrap_or(&text).to_owned())
+    }
+
+    #[allow(non_upper_case_globals)]
+    fn toggled(&mut self, element: ElementRef) -> Option<Toggled> {
+        match toggle_state(&self.shared.element(element)?)? {
+            ToggleState_On => Some(Toggled::On),
+            ToggleState_Off => Some(Toggled::Off),
+            ToggleState_Indeterminate => Some(Toggled::Indeterminate),
+            _ => None,
+        }
     }
 
     fn focus_is_password(&mut self) -> Option<bool> {

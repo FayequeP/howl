@@ -13,7 +13,7 @@ use crate::{
         typing_impact, with_typing,
     },
     skills::contract::{ReplayResolution, Skill, SkillReplayer, SkillStep},
-    uia::contract::{Bounds, Element, ElementRef, Snapshot, UiEvent, UiEvents, UiReader},
+    uia::contract::{Bounds, Element, ElementRef, Snapshot, Toggled, UiEvent, UiEvents, UiReader},
     verification::contract::Verification,
 };
 use contract::{
@@ -803,6 +803,10 @@ impl UiReader for SplitScope<'_> {
 
     fn value(&mut self, element: ElementRef) -> Option<String> {
         self.reader.value(element)
+    }
+
+    fn toggled(&mut self, element: ElementRef) -> Option<Toggled> {
+        self.reader.toggled(element)
     }
 
     fn is_save_file_name(&mut self, element: ElementRef) -> bool {
