@@ -38,7 +38,7 @@ const DIALOG_POLL: Duration = Duration::from_millis(25);
 const DIALOG_CLASS: &str = "#32770";
 
 /// The dialogs of `window` showing now: visible, captioned top-level windows it owns,
-/// and standard dialogs of its process.
+/// and standard dialogs of its process that no other document owns.
 #[allow(unsafe_code)]
 pub fn dialogs_of(window: HWND) -> Vec<isize> {
     let mut found = Vec::new();
@@ -68,8 +68,27 @@ fn is_dialog_of(hwnd: HWND, window: HWND, owner_pid: u32) -> bool {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let standard = owner_pid != 0 && pid == owner_pid && class_name(hwnd) == DIALOG_CLASS;
-        (owned && captioned) || standard
+        (owned && captioned) || (standard && !is_of_another_document(hwnd, window))
     }
+}
+
+/// True when the nearest visible owner of `dialog` is neither `window` nor a window that
+/// owns it, and `window` is not further up either. No visible owner says nothing: a dialog
+/// may have none, or only a window its app keeps hidden.
+fn is_of_another_document(dialog: HWND, window: HWND) -> bool {
+    let owners = owners_of(dialog);
+    !owners.contains(&window)
+        && owners
+            .into_iter()
+            .find(|owner| is_shown(*owner))
+            .is_some_and(|owner| !owners_of(window).contains(&owner))
+}
+
+/// The window that owns `window`, the one that owns that, and so on.
+#[allow(unsafe_code)]
+fn owners_of(window: HWND) -> Vec<HWND> {
+    let owner = |window: &HWND| unsafe { GetWindow(*window, GW_OWNER) }.ok();
+    std::iter::successors(owner(&window), owner).collect()
 }
 
 /// Wait up to `wait` for a dialog of `window` that was not in `before`, and return it
