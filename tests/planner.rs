@@ -298,8 +298,41 @@ fn a_correction_mid_task_changes_queued_steps_and_keeps_done_ones() {
     );
     assert!(second.contains("step 1 done (First name is \"Priya\"): First name is Priya"));
     assert!(second.contains("step 2 done (Last name is \"Sharma\"): Last name is Sharma"));
-    assert!(second.contains("step 3 queued (act 3 to play): Address is 12 Old Road"));
+    assert!(second.contains("step 3 queued, not started: the latest instruction came first."));
     assert_eq!(task.queue().act(3).unwrap().state, ActState::Dropped);
+}
+
+#[test]
+fn a_correction_before_a_refused_done_drops_the_actions_behind_the_held_step() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"act":1,"step":1,"do":"type","control":14,"text":"Priya"}"#,
+                r#"{"act":2,"step":2,"do":"type","control":17,"text":"12 Old Road"}"#,
+                r#"{"done":"Filled in the form."}"#,
+            ])
+            .lines(&[
+                r#"{"cancel":1}"#,
+                r#"{"act":3,"step":2,"do":"type","control":17,"text":"5 New Street"}"#,
+                r#"{"done":"Filled in the new address."}"#,
+            ])
+    });
+    rig.screen = rig.screen.clone().ignore(14);
+    // Polls: turn start, before act 1, then at the done.
+    rig.inbox = Box::new(ScriptedInbox::new(&rig.trace, &[(3, "no, 5 New Street")]));
+    let mut task = task("Fill in Priya, 12 Old Road");
+
+    assert_eq!(
+        rig.run(&mut task),
+        Outcome::Done("Filled in the new address.".into())
+    );
+    assert_eq!(
+        rig.executed(),
+        [
+            r#"exec act 1: type 14 "Priya""#,
+            r#"exec act 3: type 17 "5 New Street""#,
+        ]
+    );
 }
 
 #[test]
