@@ -864,6 +864,14 @@ impl Task {
         set.then(|| format!("\"{}\" is already {}", row.name, to.name()))
     }
 
+    /// Confirm `act` by what is already on screen, and tell the model it was not sent.
+    fn send_nothing(&mut self, act: ActId, seen: String) {
+        self.feedback = Some(format!(
+            "{seen}, so act {act} sent nothing. If the task is finished, say done."
+        ));
+        self.queue.record(act, ActState::Verified(seen));
+    }
+
     /// The screen changed by itself before `act` played: stop the rest of the reply.
     fn stop_for_new_plan(&mut self, act: ActId) {
         self.queue.replan(
@@ -953,11 +961,8 @@ impl Task {
         }
 
         if let Some(seen) = self.already_set(&action.op, &before) {
-            self.feedback = Some(format!(
-                "{seen}, so act {act} sent nothing. If the task is finished, say done."
-            ));
             self.attempts.tried.push((signature, screen));
-            self.queue.record(act, ActState::Verified(seen));
+            self.send_nothing(act, seen);
             return Ok(());
         }
 
@@ -990,6 +995,10 @@ impl Task {
                 return Ok(());
             }
             before = now;
+            if let Some(seen) = self.already_set(&action.op, &before) {
+                self.send_nothing(act, seen);
+                return Ok(());
+            }
         }
 
         let (number, steps, goal) = self.progress(action.step);

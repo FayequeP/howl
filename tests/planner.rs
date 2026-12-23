@@ -1,6 +1,6 @@
 use howlpc::planner::{
-    ActState, Action, Approval, Boundaries, Clock, Evidence, Impact, Inbox, Limits, ModelError,
-    Observer, Outcome, Snapshot, StepState, Stuck, Task,
+    ActState, Action, Approval, ApprovalRequest, Approver, Boundaries, Clock, Evidence, Impact,
+    Inbox, Limits, ModelError, Observer, Outcome, Snapshot, StepState, Stuck, Task,
     fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, ScriptedModel, Trace, trace},
     grammar::GRAMMAR,
     notes::{Context, Notes, Recent},
@@ -3016,4 +3016,38 @@ fn a_click_on_a_readable_checkbox_is_turned_into_a_choice_of_state() {
         1,
         "one Howl cannot read may be clicked"
     );
+}
+
+/// Approves, once the user has turned control 1 on by hand.
+struct TurnsItOnFirst(FakeScreen);
+
+impl Approver for TurnsItOnFirst {
+    fn approve(&mut self, _: &ApprovalRequest) -> Approval {
+        self.0 = self.0.clone().holding(1, "on");
+        Approval::Approved
+    }
+}
+
+#[test]
+fn a_checkbox_the_user_sets_while_asked_is_left_as_it_is() {
+    let mut rig = Rig::new(|model| {
+        model
+            .lines(&[
+                r#"{"step":1,"goal":"Dark mode is on"}"#,
+                r#"{"act":1,"step":1,"do":"toggle","control":1,"to":"on","confirm":"Turn it on?"}"#,
+            ])
+            .lines(&[r#"{"done":"Dark mode is on."}"#])
+    });
+    rig.screen = one_box(&rig, "off");
+    let outcome = task("Turn on dark mode").run(&mut Boundaries {
+        model: &mut rig.model,
+        executor: &mut rig.screen.clone(),
+        observer: &mut rig.screen.clone(),
+        approver: &mut TurnsItOnFirst(rig.screen.clone()),
+        inbox: rig.inbox.as_mut(),
+        clock: &rig.clock,
+    });
+    assert_eq!(outcome, Outcome::Done("Dark mode is on.".into()));
+    assert!(rig.executed().is_empty(), "{:?}", rig.executed());
+    assert_eq!(rig.screen.value(1), "on");
 }
