@@ -251,8 +251,9 @@ impl Desktop {
         }
     }
 
-    /// Ask each Notepad that is sure to show one of this run's files to close, and say what came since
-    /// the run began and what of it is still open. Any other window is left as it is.
+    /// Ask each Notepad that is sure to show one of this run's files to close, and say what
+    /// came since the run began and what of it is still open. Any other window is left as it
+    /// is.
     fn clear(&self) -> Result<Vec<NewWindow>, String> {
         let came = self.new_windows()?;
         if came.is_empty() {
