@@ -38,7 +38,7 @@ const DIALOG_POLL: Duration = Duration::from_millis(25);
 const DIALOG_CLASS: &str = "#32770";
 
 /// The dialogs of `window` showing now: visible, captioned top-level windows it owns,
-/// and standard dialogs of its process that no other document owns.
+/// and standard dialogs of its process.
 #[allow(unsafe_code)]
 pub fn dialogs_of(window: HWND) -> Vec<isize> {
     let mut found = Vec::new();
@@ -68,7 +68,7 @@ fn is_dialog_of(hwnd: HWND, window: HWND, owner_pid: u32) -> bool {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let standard = owner_pid != 0 && pid == owner_pid && class_name(hwnd) == DIALOG_CLASS;
-        (owned && captioned) || (standard && !is_of_another_document(hwnd, window))
+        (owned && captioned) || standard
     }
 }
 
@@ -91,16 +91,17 @@ fn owners_of(window: HWND) -> Vec<HWND> {
     std::iter::successors(owner(&window), owner).collect()
 }
 
-/// Wait up to `wait` for a dialog of `window` that was not in `before`, and return it
-/// with its title.
+/// Wait up to `wait` for a dialog of `window` that was not in `before` and is no other
+/// document's, and return it with its title.
 pub fn opened_dialog(window: HWND, before: &[isize], wait: Duration) -> Option<(HWND, String)> {
     let deadline = Instant::now() + wait;
     loop {
         if let Some(hwnd) = dialogs_of(window)
             .into_iter()
-            .find(|hwnd| !before.contains(hwnd))
+            .filter(|hwnd| !before.contains(hwnd))
+            .map(|hwnd| HWND(hwnd as *mut _))
+            .find(|hwnd| !is_of_another_document(*hwnd, window))
         {
-            let hwnd = HWND(hwnd as *mut _);
             let title = window_title(hwnd).unwrap_or_else(|| "Dialog".into());
             return Some((hwnd, title));
         }
