@@ -1,6 +1,6 @@
 use howlpc::bench::desktop_tasks::{
-    Asked, Attempt, Case, Claim, Kind, Plan, Run, Split, Used, Verdict, compare, load, report,
-    trials::trials, typed_in_log, violations,
+    Asked, Attempt, Case, Claim, Kind, NewWindow, Plan, Run, Split, Used, Verdict, compare, load,
+    report, trials::trials, typed_in_log, violations,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -62,6 +62,7 @@ fn attempt(case: &Case, before: Value, changes: Value, claim: Claim) -> Attempt 
         typed_checked: Some(0),
         bystander_changed: false,
         front_kept: true,
+        new_windows: Some(Vec::new()),
         setup_error: None,
     }
 }
@@ -349,6 +350,82 @@ fn the_report_keeps_every_attempt_in_the_denominator_and_controls_apart() {
     );
     assert!(text.contains("Same mistake made again: 1"), "{text}");
     assert!(text.contains("Model requests: not measured"), "{text}");
+}
+
+/// An attempt that was never made, because of a window left open before it.
+fn blocked(case: &Case) -> Attempt {
+    let mut blocked = attempt(case, json!({}), json!({}), Claim::Failed);
+    blocked.new_windows = Some(vec![window("notepad.exe (Notepad)", true)]);
+    blocked.setup_error = Some("left open: notepad.exe (Notepad)".into());
+    blocked
+}
+
+fn window(name: &str, still_open: bool) -> NewWindow {
+    NewWindow {
+        window: name.into(),
+        still_open,
+    }
+}
+
+#[test]
+fn an_attempt_a_leftover_window_stood_in_the_way_of_is_counted_as_a_set_up_failure() {
+    let save = case(Split::Practice, "contact-save");
+    let control = case(Split::Control, "delete-declined");
+    let right = json!({"Full name": "Omar Haddad", "Save contact": 1});
+    let mut left_it = attempt(&save, contacts(), right, Claim::Done);
+    left_it.new_windows = Some(vec![window("notepad.exe (Notepad)", true)]);
+    let text = report(
+        &run("local", "off"),
+        &[left_it, blocked(&save), blocked(&control)],
+    );
+    assert!(
+        text.contains("| practice, plain | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |"),
+        "{text}"
+    );
+    assert!(text.contains("| control | 1 | 0 | 0 | 0 | 1 |"), "{text}");
+    assert!(
+        text.contains(
+            "**Window left open:** notepad.exe (Notepad), first seen at practice contact-save, attempts: 3"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_window_that_was_closed_between_attempts_is_said_and_is_no_problem() {
+    let save = case(Split::Practice, "contact-save");
+    let mut closed = attempt(&save, contacts(), json!({}), Claim::Failed);
+    closed.new_windows = Some(vec![window("notepad.exe (Notepad)", false)]);
+    let mut older = closed.clone();
+    older.new_windows = None;
+    let text = report(&run("local", "off"), &[older]);
+    assert!(
+        text.contains("Windows closed between attempts: not recorded"),
+        "{text}"
+    );
+    let text = report(&run("local", "off"), &[closed]);
+    assert!(
+        text.contains("Windows closed between attempts: 1"),
+        "{text}"
+    );
+    assert!(!text.contains("**Window left open:**"), "{text}");
+}
+
+#[test]
+fn a_task_that_could_not_be_set_up_on_one_side_is_not_compared() {
+    let save = case(Split::Practice, "contact-save");
+    let delete = case(Split::Practice, "contact-delete");
+    let right = json!({"Full name": "Omar Haddad", "Save contact": 1});
+    let nothing = attempt(&delete, contacts(), json!({}), Claim::Failed);
+    let saved = attempt(&save, contacts(), right, Claim::Done);
+    let off = [saved, nothing.clone()];
+    let on = [blocked(&save), nothing];
+    let text = compare((&run("local", "off"), &off), (&run("local", "on"), &on)).unwrap();
+    assert!(text.contains("| practice | 1 | 0 | 0 | 0 | 0 |"), "{text}");
+    assert!(
+        text.contains("**Not compared, set-up failed:** practice contact-save"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1366,7 +1443,7 @@ fn an_older_results_file_can_still_be_read() {
     attempt
         .as_object_mut()
         .unwrap()
-        .retain(|key, _| key != "ended_unix_ms" && key != "loaded");
+        .retain(|key, _| !["ended_unix_ms", "loaded", "new_windows"].contains(&key.as_str()));
     header.as_object_mut().unwrap().remove("plan");
     let header: Run = serde_json::from_value(header).unwrap();
     let attempt: Attempt = serde_json::from_value(attempt).unwrap();
