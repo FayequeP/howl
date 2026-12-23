@@ -246,6 +246,21 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
     pressed again, it moves one further.
 
   Stop or a correction ends either kind of wait at once.
+- **Once means once.** After that look, a click, double-click, key press or click or
+  drag at a point that Howl already sent for the task asks the user before it is sent
+  again: "Howl already did this for your request and cannot tell what came of it." It
+  asks each time, whether or not the app was seen to respond and whatever was sent in
+  between. No, or no answer, sends nothing and stops the task. The same button is the
+  same target by click, double-click, `enter` or `space`, and so is a control the app
+  made anew under the same name. Howl does not ask when:
+  - it confirmed a change since (typed text, a choice, a checkbox or a drag) that no
+    earlier send of the action had;
+  - an instruction asks for more, such as "save it twice" or "press Add 3 times", up to
+    that many, or a later instruction names the action again;
+  - it goes one step further and the screen changed since: a button such as Next, Back,
+    More or a digit, or a key such as `backspace` or `ctrl+z`;
+  - it opens a menu again that has closed;
+  - it was refused before it was sent, or only moves the focus, caret or selection.
 - **Holds.** A step is done only when every action in it has evidence and
   the reply has moved past it: a line for another step, a `cancel`, `ask`
   or `done`, or the end of the reply. Until then more actions may still join

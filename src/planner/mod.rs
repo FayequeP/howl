@@ -17,6 +17,7 @@ pub mod grammar;
 pub mod notes;
 pub mod prompt;
 pub mod queue;
+mod repeat;
 pub mod reply;
 pub mod runner;
 pub mod safety;
