@@ -1218,12 +1218,14 @@ fn paste_from_a_menu_is_refused_into_a_wpf_password_box_behind_another_window() 
     drop(process);
 }
 
+/// The window takes the title tests look for only once its content is rendered: before
+/// that its handle already exists, but its thread may not answer UI Automation yet.
 const WPF_BINDING_FIXTURE: &str = r#"
 Add-Type -AssemblyName PresentationFramework
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Howl WPF binding fixture" Width="420" Height="240"
+        Title="Howl WPF binding fixture loading" Width="420" Height="240"
         WindowStartupLocation="CenterScreen">
   <StackPanel>
     <TextBox Name="Name" AutomationProperties.Name="Name box" Margin="10" Height="30"
@@ -1238,7 +1240,11 @@ $mirror = $window.FindName('Mirror')
 $window.FindName('Save').Add_Click({
     [System.IO.File]::WriteAllText($env:HOWL_SAVED, 'saved:' + $mirror.Text)
 })
-$window.Add_ContentRendered({ [void]$window.Activate(); [void]$mirror.Focus() })
+$window.Add_ContentRendered({
+    [void]$window.Activate()
+    [void]$mirror.Focus()
+    $window.Title = 'Howl WPF binding fixture'
+})
 [void]$window.ShowDialog()
 "#;
 
