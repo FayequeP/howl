@@ -5,6 +5,7 @@ use howlpc::{
         NativeExecutor,
         contract::{Action, ActionError, ActionExecutor, Operation, Route},
     },
+    app::driver::window::{dialogs_of, opened_dialog},
     safety::{contract::Impact, typing_impact},
     uia::{
         NativeUi, NativeUiEvents,
@@ -22,6 +23,16 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsWindowVisible, SW_HIDE, ShowWindow,
+            WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        },
+    },
+    core::w,
 };
 
 const FIXTURE: &str = r#"
@@ -453,12 +464,12 @@ fn the_scope_does_not_move_to_another_documents_dialog() {
     use howlpc::{app::driver::window::WindowScope, core::contract::Scope};
     use windows::{
         Win32::{
-            Foundation::{HWND, LPARAM, WPARAM},
+            Foundation::{LPARAM, WPARAM},
             UI::WindowsAndMessaging::{
-                FindWindowW, GW_OWNER, GetWindow, IsWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
+                FindWindowW, GW_OWNER, GetWindow, IsWindow, PostMessageW, WM_CLOSE,
             },
         },
-        core::{HSTRING, w},
+        core::HSTRING,
     };
 
     let _session = one_session();
@@ -492,6 +503,97 @@ fn the_scope_does_not_move_to_another_documents_dialog() {
     let ours = save_as_of(note);
     assert_eq!(scope.follow_dialog().as_deref(), Some("Save As"));
     assert_eq!(scope.window(), ours);
+}
+
+/// A window of the standard dialog class, opened by this test.
+struct Shown(HWND);
+
+impl Shown {
+    fn new(owner: Option<&Shown>) -> Self {
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("#32770"),
+                w!("Howl owner test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                40,
+                40,
+                300,
+                200,
+                owner.map(|owner| owner.0),
+                None,
+                None,
+                None,
+            )
+        };
+        Self(window.expect("create a window in this process"))
+    }
+
+    fn hide(&self) {
+        let _ = unsafe { ShowWindow(self.0, SW_HIDE) };
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// The dialog an action in `window` is taken to have opened, when `act` is all it did.
+fn opened_by<T>(window: &Shown, act: impl FnOnce() -> T) -> (Option<HWND>, T) {
+    let before = dialogs_of(window.0);
+    let done = act();
+    let opened = opened_dialog(window.0, &before, Duration::ZERO);
+    (opened.map(|(dialog, _)| dialog), done)
+}
+
+#[test]
+fn a_new_dialog_of_another_document_is_not_this_windows() {
+    let _session = one_session();
+    let hidden = Shown::new(None);
+    hidden.hide();
+    let frame = Shown::new(None);
+    let (note, other) = (Shown::new(None), Shown::new(None));
+    let (tool, other_tool) = (Shown::new(Some(&frame)), Shown::new(Some(&frame)));
+    let (prompt, other_prompt) = (Shown::new(Some(&note)), Shown::new(Some(&other)));
+    for (what, window, owner, its_own) in [
+        ("its own", &note, Some(&note), true),
+        ("one its own dialog opened", &note, Some(&prompt), true),
+        ("nobody's", &note, None, true),
+        ("one of the app's hidden window", &note, Some(&hidden), true),
+        ("another document's", &note, Some(&other), false),
+        (
+            "one another's dialog opened",
+            &note,
+            Some(&other_prompt),
+            false,
+        ),
+        ("from a dialog, its document's", &prompt, Some(&note), true),
+        ("from a dialog, another's", &prompt, Some(&other), false),
+        ("their shared frame's", &tool, Some(&frame), true),
+        ("another's in the frame", &tool, Some(&other_tool), false),
+    ] {
+        let (opened, dialog) = opened_by(window, || Shown::new(owner));
+        assert_eq!(opened, its_own.then_some(dialog.0), "{what}");
+    }
+}
+
+/// Hiding a document leaves the dialogs it owns showing. One that was open before the
+/// action is not new because of that; one that opens afterwards is.
+#[test]
+fn hiding_another_document_does_not_make_its_open_dialog_new() {
+    let _session = one_session();
+    let (note, other) = (Shown::new(None), Shown::new(None));
+    let old = Shown::new(Some(&other));
+
+    let (opened, ()) = opened_by(&note, || other.hide());
+    assert!(!unsafe { IsWindowVisible(other.0) }.as_bool());
+    assert!(unsafe { IsWindowVisible(old.0) }.as_bool());
+    assert_eq!(opened, None);
+
+    let (opened, new) = opened_by(&note, || Shown::new(Some(&other)));
+    assert_eq!(opened, Some(new.0));
 }
 
 /// Ctrl+A in an editor changes only its selection, and Delete only its text: neither
