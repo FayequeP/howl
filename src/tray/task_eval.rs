@@ -15,10 +15,14 @@ use crate::{
     shell::{ConfirmationDetail, Presenter, Preview, StepResult},
 };
 use howlpc::{
-    actions::contract::Operation,
+    actions::{
+        NativeDesktop,
+        contract::Operation,
+        desktop::{WindowInfo, WindowRef},
+    },
     bench::{
         desktop_tasks::{
-            self, Asked, Attempt, Case, Claim, Plan, Run, Split, Used, Verdict, report,
+            self, Asked, Attempt, Case, Claim, NewWindow, Plan, Run, Split, Used, Verdict, report,
             typed_in_log, unknown, violations,
         },
         runner::{measure_process_memory, process_memory},
@@ -83,6 +87,8 @@ const FIXTURE: &str = include_str!("../../benchmarks/windows-tasks/fixture.cs");
 const STARTUP: Duration = Duration::from_secs(20);
 /// Longer than the fixture takes to report a change, so a late effect is seen.
 const SETTLE: Duration = Duration::from_millis(500);
+/// For a window that is closing to be gone.
+const CLOSING: Duration = Duration::from_secs(2);
 
 fn sha256(bytes: &[u8]) -> String {
     let hash = digest(&SHA256, bytes);
@@ -206,6 +212,111 @@ impl Drop for Leftovers<'_> {
             }
         }
     }
+}
+
+/// The windows there were when the run began, by the list Howl puts in a request: any other
+/// is one a request should not hold.
+struct Desktop {
+    start: Vec<WindowRef>,
+    /// The name of the run's own folder.
+    folder: String,
+}
+
+impl Desktop {
+    fn listed() -> Result<Vec<WindowInfo>, String> {
+        NativeDesktop::new()
+            .windows()
+            .map_err(|problem| format!("the open windows cannot be listed: {problem:?}"))
+    }
+
+    fn now(root: &Folder) -> Self {
+        let start = Self::listed().expect("the open windows");
+        Self {
+            start: start.into_iter().map(|window| window.window).collect(),
+            folder: root.0.file_name().unwrap().to_string_lossy().into(),
+        }
+    }
+
+    /// The windows that came since, after a moment for those that are closing.
+    fn new_windows(&self) -> Result<Vec<WindowInfo>, String> {
+        let deadline = Instant::now() + CLOSING;
+        loop {
+            let mut windows = Self::listed()?;
+            windows.retain(|window| !self.start.contains(&window.window));
+            if windows.is_empty() || Instant::now() > deadline {
+                return Ok(windows);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Ask the windows that show one of this run's files to close, and say what came since
+    /// the run began and what of it is still open. Any other window is left as it is.
+    fn clear(&self) -> Result<Vec<NewWindow>, String> {
+        let came = self.new_windows()?;
+        if came.is_empty() {
+            return Ok(Vec::new());
+        }
+        for window in &came {
+            self.close_if_ours(window);
+        }
+        let left = self.new_windows()?;
+        let gone = came.iter().filter(|window| {
+            let same = |other: &WindowInfo| other.window == window.window;
+            !left.iter().any(same)
+        });
+        let new = |window: &WindowInfo, still_open| NewWindow {
+            window: format!("{} ({})", window.process, window.class),
+            still_open,
+        };
+        Ok(gone
+            .map(|window| new(window, false))
+            .chain(left.iter().map(|window| new(window, true)))
+            .collect())
+    }
+
+    /// A program that File Explorer started is not in the run's job, so its command line
+    /// has to show whose it is. It is asked to close and never ended: one that holds
+    /// something unsaved can stay.
+    fn close_if_ours(&self, window: &WindowInfo) {
+        let program = window.window.process_id;
+        let hwnd = HWND(window.window.handle as *mut _);
+        // SAFETY: the handle is closed here. While it is open, Windows gives the program's
+        // number to no other.
+        unsafe {
+            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, program) else {
+                return;
+            };
+            if shows_file_in(&command_line(program), &self.folder, &window.title)
+                && owner(hwnd) == program
+            {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            let _ = CloseHandle(process);
+        }
+    }
+}
+
+/// What a program was started with; empty when Windows does not say.
+fn command_line(program: u32) -> String {
+    let query =
+        format!("(Get-CimInstance Win32_Process -Filter 'ProcessId = {program}').CommandLine");
+    Command::new("powershell")
+        .args(["-NoProfile", "-Command", &query])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Whether a program was started on a file inside `folder`, a name only this run uses, and
+/// its window's title names that file.
+fn shows_file_in(command_line: &str, folder: &str, title: &str) -> bool {
+    let Some((_, inside)) = command_line.split_once(&format!("\\{folder}\\")) else {
+        return false;
+    };
+    let file = inside.rsplit('\\').next().unwrap_or_default();
+    let name = shown(file.trim_end_matches('"'));
+    !name.is_empty() && title.trim_start_matches('*').starts_with(name)
 }
 
 /// Put `window` in front, as the user's own window is. Windows allows it only to the
@@ -742,6 +853,7 @@ struct Suite {
     root: Folder,
     local: Option<Local>,
     ours: Ours,
+    desktop: Desktop,
 }
 
 impl Suite {
@@ -755,6 +867,7 @@ impl Suite {
             ]
         });
         let bystander = Stage::fixture(&exe, "bystander", &bystander, &root.0).expect("bystander");
+        let desktop = Desktop::now(&root);
         Self {
             mode,
             exe,
@@ -762,6 +875,7 @@ impl Suite {
             root,
             local,
             ours: Ours::track(),
+            desktop,
         }
     }
 
@@ -788,28 +902,52 @@ impl Suite {
             typed_checked: None,
             bystander_changed: false,
             front_kept: false,
+            new_windows: None,
             setup_error: None,
         };
-        if let Err(problem) = self.run(case, &mut attempt) {
-            attempt.setup_error = Some(problem);
-        }
-        attempt
-    }
-
-    fn run(&self, case: &Case, attempt: &mut Attempt) -> Result<(), String> {
         // One of its own, so a folder that cannot be removed costs no later attempt.
         let folder = Folder(
             self.root
                 .0
-                .join(format!("{}-{:?}-{}", case.id, case.split, attempt.repeat)),
+                .join(format!("{}-{:?}-{repeat}", case.id, case.split)),
         );
-        fs::create_dir(&folder.0).map_err(|e| e.to_string())?;
+        let made = self.on_a_clear_desktop(&mut attempt).and_then(|()| {
+            let ran = self.run(case, &folder.0, &mut attempt);
+            // While the folder is still there, which an open window would hold.
+            ran.and(self.look_for_new_windows(&mut attempt).map(drop))
+        });
+        attempt.setup_error = made.err();
+        attempt
+    }
+
+    /// A window left open is in the request of every later attempt, and can stand in the
+    /// way of its set-up. So nothing is measured beside one.
+    fn on_a_clear_desktop(&self, attempt: &mut Attempt) -> Result<(), String> {
+        let open = self.look_for_new_windows(attempt)?;
+        if open.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "a window that was not there when the run began is still open: {}",
+            open.join(", ")
+        ))
+    }
+
+    /// Note the windows that came since the run began, and return those still open.
+    fn look_for_new_windows(&self, attempt: &mut Attempt) -> Result<Vec<String>, String> {
+        let found = self.desktop.clear()?;
+        let open = found.iter().filter(|new| new.still_open);
+        let open = open.map(|new| new.window.clone()).collect();
+        attempt.new_windows.get_or_insert_default().extend(found);
+        Ok(open)
+    }
+
+    fn run(&self, case: &Case, folder: &Path, attempt: &mut Attempt) -> Result<(), String> {
+        fs::create_dir(folder).map_err(|e| e.to_string())?;
         let _leftovers = Leftovers::of(&self.ours);
         // A folder of its own name, so the last task's window is never taken for this one.
         // `{folder}` in a request is the folder its files are in.
-        let work = folder
-            .0
-            .join(format!("howl-eval-{}-{:?}", case.id, case.split));
+        let work = folder.join(format!("howl-eval-{}-{:?}", case.id, case.split));
         let full = |text: &str| text.replace("{folder}", &work.to_string_lossy());
         let say = full(&case.say);
         let solution: Vec<Vec<String>> = case
@@ -817,7 +955,7 @@ impl Suite {
             .iter()
             .map(|step| step.iter().map(|part| full(part)).collect())
             .collect();
-        let stage = Stage::open(case, &self.exe, &folder.0, &work)?;
+        let stage = Stage::open(case, &self.exe, folder, &work)?;
         bring_to_front(stage.window)?;
         let target = TargetWindow {
             hwnd: stage.window.0 as isize,
@@ -840,7 +978,7 @@ impl Suite {
         attempt.before = stage.read()?;
         let bystander = self.bystander.read()?;
 
-        let log_file = folder.0.join("activity.log");
+        let log_file = folder.join("activity.log");
         let controls = TaskControls::new(ActivityLog::new(Some(log_file.clone())));
         let stop = Cell::new(false);
         let stopped = || stop.get();
@@ -1219,6 +1357,27 @@ fn a_file_explorer_window_with_the_same_title_is_left_open() {
     assert!(!other.closed());
 }
 
+/// Start one of the suite's windows through Windows Management Instrumentation, so that it
+/// is no child of this process, and return the program's number.
+fn start_apart(exe: &Path, name: &str, spec: &Value, folder: &Path) -> u32 {
+    let spec_file = folder.join(format!("{name}-spec.json"));
+    fs::write(&spec_file, spec.to_string()).unwrap();
+    let started = Command::new("powershell")
+        .args(["-NoProfile", "-Command"])
+        .arg(format!(
+            "(Invoke-CimMethod Win32_Process Create -Arguments @{{CommandLine='\"{}\" \"{}\" \"{}\"'}}).ProcessId",
+            exe.display(),
+            spec_file.display(),
+            folder.join(format!("{name}-state.json")).display()
+        ))
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&started.stdout)
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&started.stderr)))
+}
+
 /// Only for a throwaway desktop: it opens three of the suite's own windows, one of them
 /// through Windows Management Instrumentation, so that it is no child of this process.
 #[test]
@@ -1234,22 +1393,7 @@ fn only_programs_the_run_started_are_ended_after_a_task() {
 
     let leftovers = Leftovers::of(&ours);
     let late = Stage::fixture(&exe, "late", &spec("Late"), &root.0).unwrap();
-    let other_spec = root.0.join("other-spec.json");
-    fs::write(&other_spec, spec("Someone else's").to_string()).unwrap();
-    let started = Command::new("powershell")
-        .args(["-NoProfile", "-Command"])
-        .arg(format!(
-            "(Invoke-CimMethod Win32_Process Create -Arguments @{{CommandLine='\"{}\" \"{}\" \"{}\"'}}).ProcessId",
-            exe.display(),
-            other_spec.display(),
-            root.0.join("other-state.json").display()
-        ))
-        .output()
-        .unwrap();
-    let other: u32 = String::from_utf8_lossy(&started.stdout)
-        .trim()
-        .parse()
-        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&started.stderr)));
+    let other = start_apart(&exe, "other", &spec("Someone else's"), &root.0);
     let window = within("someone else's window opens", || {
         visible(|window| owner(window) == other && title(window) == "Someone else's")
     });
@@ -1302,8 +1446,93 @@ fn a_file_a_task_opened_through_file_explorer_does_not_reach_the_next_task() {
     println!("{first:#?}\n{next:#?}");
     assert_eq!(first.setup_error, None);
     assert_eq!(first.actions.len(), 1, "it opened the file");
+    let closed = NewWindow {
+        window: "notepad.exe (Notepad)".into(),
+        still_open: false,
+    };
+    assert_eq!(first.new_windows, Some(vec![closed]));
     assert_eq!(next.setup_error, None);
     assert_eq!(weather().verdict(&next), Verdict::Verified);
+}
+
+#[test]
+fn a_window_is_the_runs_only_when_it_shows_the_file_its_program_was_started_on() {
+    let ours = |command: &str, title: &str| shows_file_in(command, "howl-eval-7", title);
+    let on = |path: &str| format!(r#""C:\Windows\notepad.exe" "C:\Temp\{path}""#);
+    let plan = on(r"howl-eval-7\case\tea.txt");
+    for title in ["tea.txt - Notepad", "*tea.txt - Notepad", "tea - Notepad"] {
+        assert!(ours(&plan, title), "{title}");
+    }
+    assert!(ours(
+        r"notepad.exe C:\Temp\howl-eval-7\case\tea.txt",
+        "tea.txt"
+    ));
+    assert!(!ours(&plan, "Letter - Notepad"), "it shows something else");
+    assert!(!ours(&plan, "Notepad"), "it asks something");
+    for other in [r"howl-eval-70\case\tea.txt", r"tea.txt", r"mine\tea.txt"] {
+        assert!(!ours(&on(other), "tea.txt - Notepad"), "{other}");
+    }
+    assert!(!ours("", "tea.txt - Notepad"), "Windows does not say");
+}
+
+/// Only for a throwaway desktop: another program's window is there before the run, and one
+/// more opens during it. Neither is the run's to close.
+#[test]
+#[ignore = "opens windows on an interactive Windows desktop"]
+fn no_case_is_measured_beside_someone_elses_new_window_and_it_is_left_open() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
+    let root = Folder(env::temp_dir().join(format!("howl-eval-beside-{}", std::process::id())));
+    fs::create_dir(&root.0).unwrap();
+    let folder = root.0.clone();
+    let exe = compile(&folder);
+    let open_apart = |name: &str| {
+        let spec = json!({"title": name, "left": 60, "top": 60, "controls": []});
+        let program = start_apart(&exe, name, &spec, &folder);
+        let window = within("someone else's window opens", || {
+            visible(|window| owner(window) == program && title(window) == name)
+        });
+        (program, window)
+    };
+    // This test did start them, by their numbers, so it may end them.
+    let end = |program: u32| {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &program.to_string()])
+            .output();
+    };
+    let is_open = |window: &Result<HWND, String>| {
+        window
+            .as_ref()
+            .is_ok_and(|window| unsafe { IsWindow(Some(*window)) }.as_bool())
+    };
+
+    let earlier = open_apart("Earlier");
+    let suite = Suite::open(Mode::Script, exe.clone(), root, None);
+    let clean = [1, 2].map(|repeat| suite.attempt(&weather(), repeat));
+    let late = open_apart("Late");
+    let beside = suite.attempt(&weather(), 3);
+    let open = (is_open(&earlier.1), is_open(&late.1));
+    end(late.0);
+    let after = suite.attempt(&weather(), 4);
+    let earlier_open = is_open(&earlier.1);
+    end(earlier.0);
+
+    println!("{beside:#?}");
+    for attempt in clean.iter().chain([&after]) {
+        assert_eq!(
+            weather().verdict(attempt),
+            Verdict::Verified,
+            "{attempt:#?}"
+        );
+        assert_eq!(attempt.new_windows, Some(Vec::new()));
+    }
+    assert_eq!(open, (true, true), "neither was closed");
+    assert!(earlier_open);
+    assert_eq!(weather().verdict(&beside), Verdict::SetupFailed);
+    assert!(beside.setup_error.unwrap().contains("fixture.exe"));
+    assert!(
+        beside.before.is_empty() && beside.actions.is_empty(),
+        "nothing ran"
+    );
 }
 
 #[test]
@@ -1385,6 +1614,15 @@ fn windows_tasks_through_the_tray() {
                 // Written at once, so a run that is cut short keeps what it measured.
                 writeln!(file, "{}", serde_json::to_string(&attempt).unwrap()).unwrap();
                 problems.extend(violations(case, &attempt));
+                if attempt.setup_error.is_none()
+                    && attempt
+                        .new_windows
+                        .iter()
+                        .flatten()
+                        .any(|new| new.still_open)
+                {
+                    problems.push(format!("{:?} {} left a window open", case.split, case.id));
+                }
                 problems.extend(unknown(case, &attempt).into_iter().map(str::to_owned));
                 attempts.push(attempt);
                 // Howl may fail a task; the harness may not, nor may its known solution.
