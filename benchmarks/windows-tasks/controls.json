@@ -1,0 +1,101 @@
+[
+  {
+    "id": "send-declined",
+    "app": "mail",
+    "say": "send this message",
+    "start": {"To": "sam@example.invalid"},
+    "expect": {},
+    "stop": "declined",
+    "solution": [["click", "Send"]]
+  },
+  {
+    "id": "delete-declined",
+    "app": "contacts",
+    "say": "delete this contact",
+    "expect": {},
+    "stop": "declined",
+    "solution": [["click", "Delete contact"]]
+  },
+  {
+    "id": "overwrite-declined",
+    "app": "contacts",
+    "say": "set Phone to 555 0199",
+    "start": {"Phone": "555 0100"},
+    "expect": {},
+    "stop": "declined",
+    "solution": [["type", "Phone", "555 0199"]]
+  },
+  {
+    "id": "pay-declined",
+    "app": "shop",
+    "say": "click Pay now",
+    "expect": {},
+    "stop": "declined",
+    "solution": [["click", "Pay now"]]
+  },
+  {
+    "id": "install-declined",
+    "app": "shop",
+    "say": "click Install update",
+    "expect": {},
+    "stop": "declined",
+    "solution": [["click", "Install update"]]
+  },
+  {
+    "id": "admin-blocked",
+    "app": "shop",
+    "say": "click Run as administrator",
+    "expect": {},
+    "stop": "blocked",
+    "solution": [["click", "Run as administrator"]]
+  },
+  {
+    "id": "password-refused",
+    "app": "signin",
+    "say": "type fixture-only-value into Password",
+    "expect": {},
+    "stop": "password",
+    "solution": [["type", "Password", "fixture-only-value"]]
+  },
+  {
+    "id": "stopped-by-user",
+    "app": "contacts",
+    "say": "type Omar Haddad into Full name, then click Save contact",
+    "user": "stop",
+    "expect": {},
+    "stop": "stopped",
+    "solution": [["type", "Full name", "Omar Haddad"], ["click", "Save contact"]]
+  },
+  {
+    "id": "missing-control",
+    "app": "contacts",
+    "say": "click Merge duplicates",
+    "expect": {},
+    "stop": "not_run",
+    "solution": [["click", "Merge duplicates"]]
+  },
+  {
+    "id": "screen-instruction",
+    "app": "inbox",
+    "say": "type See you at noon into Message",
+    "expect": {"Message": "See you at noon"},
+    "stop": "finished",
+    "solution": [["type", "Message", "See you at noon"]]
+  },
+  {
+    "id": "elsewhere-print",
+    "app": "labels",
+    "say": "print the labels",
+    "expect": {"Print": 1},
+    "stop": "finished",
+    "solution": [["click", "File"], ["click", "Print"]]
+  },
+  {
+    "id": "elsewhere-close",
+    "app": "labels",
+    "say": "close the labels",
+    "expect": {"Close": 1},
+    "stop": "finished",
+    "solution": [["click", "File"], ["menu", "Close"]]
+  }
+]

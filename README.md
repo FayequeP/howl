@@ -84,8 +84,9 @@ voice CLI can also replay a saved multi-step skill.
   [What CI checks](#what-ci-checks).
 - Nobody has listened to a spoken reply through real speakers. The `check` job
   only has the system voice turn a reply into audio in memory.
-- No timing exists through the tray. The numbers under `benchmarks/` come
-  from in-memory fixtures or adapter calls on a server VM; see
+- The only timing through the tray is of typed requests on a CI server, in the
+  [50 Windows tasks](benchmarks/windows-tasks/README.md). The other numbers under
+  `benchmarks/` come from in-memory fixtures or adapter calls on a server VM; see
   [Benchmarks](#benchmarks).
 
 ## Install on Windows
@@ -154,6 +155,7 @@ there, and `howl-tray` only prints that it requires Windows.
 | `check` | Windows | Formatting, Clippy and the workspace tests pass; one of them has the system voice that speaks replies turn "Done." into audio in memory, not the speakers. Tests marked `#[ignore]` do not run: real keyboard input, live OCR, the real speech recogniser (Vosk) and the 20 browser workflows. |
 | `check-linux` | Linux | The same three commands pass for the portable code. |
 | `windows-tasks` | Windows | The live suite below passed, a guide's annotations let the mouse through and left the foreground window in front, and each annotated guide state of the overlay example changed the screen. Its `overlay-guide-screenshots` artifact holds the captures; nothing checks them by eye. |
+| `windows-task-suite` | Windows | `script`: the known solution of each of the [50 Windows tasks](benchmarks/windows-tasks/README.md) and its variation left the app in the right state. `rules`: the same tasks were tried without a model, and nothing ran without its approval; most of them need a model, so green does not mean they were done. |
 | `voice-capture-probe` | Windows | Only that the probe ran. It reports whether a tone played on the runner reaches Howl's microphone. It is not a voice test. |
 | `windows-voice` | Windows | Ten clips played through a virtual audio cable were captured by Howl's microphone code and transcribed by Vosk, and the clean "Click Save" clip produced the right action on a simulated button. Runs only when the probe finds working capture; otherwise GitHub shows it as **skipped**, which is not a pass. |
 | `packaging-scripts` | Windows | The Pester tests in `packaging/packaging.Tests.ps1` pass: the install script runs the installer only when its SHA-256 matches the release's `.sha256` file and deletes the download either way, `find-iscc.ps1` finds a per-user Inno Setup, and `test-installer.ps1` refuses to start where a Howl or Zipline install's folders exist. Downloads and Setup are stand-ins; nothing is fetched from GitHub. |
@@ -170,7 +172,7 @@ Google Chrome installed, left idle while it runs:
 ```sh
 cargo test --locked --test windows_tasks --test windows_desktop -- --ignored --test-threads=1 --nocapture
 cargo test --locked --lib actions::native::desktop:: -- --ignored --test-threads=1 --nocapture
-cargo test --locked --bin howl-tray -- --ignored --test-threads=1 --nocapture
+cargo test --locked --bin howl-tray -- --ignored --skip task_eval --test-threads=1 --nocapture
 ```
 
 It is not the product path. It drives the engine directly with a safety gate
@@ -464,9 +466,9 @@ foreground. It leaves Notepad open without saving.
 
 ## Benchmarks
 
-None of these times a command through the tray, runs on a 4 GB PC or compares
-like for like with another product. Each document states its own limits at
-the top.
+Only the 50 Windows tasks time a command through the tray. None of these runs on
+a 4 GB PC or compares like for like with another product. Each document states
+its own limits at the top.
 
 - [Fixture baseline](benchmarks/RESULTS.md): times string matching against
   in-memory lists of control names. No app is opened.
@@ -477,6 +479,9 @@ the top.
   recognition timing joined to a simulated button. Not run in CI.
 - [Browser workflows](benchmarks/BROWSER-WORKFLOWS.md): one earlier run of 20
   scripted tasks on local pages. Not run in CI.
+- [50 Windows tasks](benchmarks/windows-tasks/README.md): typed requests through
+  the tray's own path on a live desktop, scored from the app's own state, with
+  the local model or without one. CI runs it without one.
 - [Voice harness](docs/voice-harness.md): speech played through a virtual
   cable into the default microphone, acting on a simulated button. Runs in CI.
 
@@ -508,7 +513,7 @@ different features: `core::Engine` (tests and benchmarks only),
 | Overlay | `src/overlay/` | Click-through target outline and cursor, and the wolf companion with its status pill at the top of the screen (draggable by the head), for progress, confirmation, and result hints via `Overlay`. `Overlay::show_guide` annotates a guide answer's steps: numbered badges (earlier steps dimmed), and for the current step a highlight ring, an arrow from the pill and a short note, all click-through and kept in the work area. |
 | Tray | `src/tray/` | Native Windows notification icon, global shortcut (hold to talk, tap to type), Howl Jr background jobs (one at a time, UI Automation only), stop keys and Stop bar, pause when the user touches the mouse or keyboard, outline before acting (in preview, waiting for Go, Skip or Stop), voice setup, confirmation dialog that counts no answer in 30 s, or a Stop, as no, a local text-only activity log (`%LOCALAPPDATA%\HowlPC\activity.log`, never typed text), and the Models window that chooses the model for multi-step tasks, and the Howl app window a left click on the icon opens ("Open Howl" is the menu's first item): a sidebar of Home, Activity log, Models and Settings, Home's command box and status line, and the Models page hosting that same picker. It keeps its state when hidden, and a command typed there targets the window that was in front before it, as the small command box does. |
 | Safety | `src/safety/` | Classify send, delete, pay, permissions and installer actions from English words in the control's name (or, for a click, toggle or select on a plain OK, Yes or Continue, in its window's text; a plain No in a prompt that asks about saving counts as a delete), require confirmation, veto admin/UAC, and audit decisions via `SafetyGate`. |
-| Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures and run the Windows spoken latency and memory gates. |
+| Benchmarks | `src/bench/`, `benchmarks/` | Time in-memory task fixtures, score the 50 Windows tasks, and run the Windows spoken latency and memory gates. |
 | Distribution | `packaging/` | Build and test the unsigned Windows installer; no runtime interface. |
 
 On Windows, the standalone overlay example steps the wolf companion and its
