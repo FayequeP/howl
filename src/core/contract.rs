@@ -8,7 +8,7 @@ use crate::{
         gestures::{GestureResolution, resolve_gesture},
     },
     safety::contract::{Decision, Impact, Proposal, SafetyGate},
-    uia::contract::{Bounds, Element, Snapshot, UiEvents, UiReader},
+    uia::contract::{Bounds, Element, Snapshot, Toggled, UiEvents, UiReader},
     verification::contract::{Verification, Verifier},
 };
 use std::time::Duration;
@@ -278,6 +278,12 @@ pub trait Operator {
         _screen: &Snapshot,
     ) -> AfterWait {
         AfterWait::Act
+    }
+
+    /// Whether the control about to be toggled, read once nothing more waits for the
+    /// user, already `reads` as the action wants it: then nothing is sent.
+    fn already_set(&mut self, _reads: Toggled) -> bool {
+        false
     }
 
     /// The command is paused because the user touched the mouse or keyboard. A drag in

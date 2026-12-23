@@ -238,6 +238,9 @@ pub trait Model {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Execution {
     Performed,
+    /// Nothing was sent: right before it would have been, the control already read as the
+    /// action wants it, as this says.
+    AlreadySet(String),
     /// Nothing was sent, or nothing shows it was.
     Failed(String),
     /// Sent, but it did not finish, such as keys Windows took only part of or a drag

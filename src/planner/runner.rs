@@ -232,7 +232,8 @@ struct Attempts {
     /// The screen the reply being read was asked for and the read before it, until this
     /// reply's first action.
     shown: Option<(Option<Screen>, Screen)>,
-    /// The state each checkbox was confirmed to be set to, and by which step.
+    /// The state each checkbox was last changed to get to, and by which step. Whether it
+    /// got there may be unknown (see [`Act::unread`]).
     set: HashMap<ControlId, (Toggled, StepId)>,
     /// A checkbox change held back because it would undo one of those: written again,
     /// it is meant.
@@ -257,6 +258,22 @@ impl Attempts {
             }
         }
         self.latest = Some(now.clone());
+    }
+
+    /// The name of the checkbox `op` is for and the step that already changed it to get to
+    /// the same state, on a screen that does not show what it came to: another flip could
+    /// undo it.
+    fn done_unread(&self, op: &Op, now: &Snapshot) -> Option<(String, StepId)> {
+        let Op::Toggle {
+            control,
+            to: Some(to),
+        } = *op
+        else {
+            return None;
+        };
+        let row = now.control(control)?;
+        let (state, step) = *self.set.get(&control)?;
+        (state == to && row.toggled().is_none()).then(|| (row.name.clone(), step))
     }
 
     /// The step whose confirmed checkbox change `op` would undo on the screen `now`
@@ -515,6 +532,7 @@ impl Task {
             self.cancel_guesses();
             let table = hands.observer.snapshot();
             self.attempts.show(Screen::of(&table));
+            self.queue.read(&table);
             let windows = hands.observer.windows();
             let notes = self
                 .context
@@ -882,7 +900,7 @@ impl Task {
     fn pending(&self) -> Option<&Act> {
         self.queue
             .unresolved()
-            .next_back()
+            .rfind(|act| act.action.op.only_seen_to_respond())
             .filter(|act| !act.opened)
     }
 
@@ -961,9 +979,8 @@ impl Task {
         self.queue.act(self.unseen_point?)
     }
 
-    /// What shows that a toggle has nothing left to do: its checkbox reads as wanted, or
-    /// cannot be read and the last action sent already set it so.
-    fn already_set(&self, op: &Op, now: &Snapshot) -> Option<String> {
+    /// What shows that a toggle has nothing left to do: its checkbox reads as wanted.
+    fn already_set(op: &Op, now: &Snapshot) -> Option<String> {
         let Op::Toggle {
             control,
             to: Some(to),
@@ -972,11 +989,7 @@ impl Task {
             return None;
         };
         let row = now.control(*control)?;
-        let set = match row.toggled() {
-            Some(state) => state == *to,
-            None => self.queue.just_confirmed(op),
-        };
-        set.then(|| format!("\"{}\" is already {}", row.name, to.name()))
+        (row.toggled() == Some(*to)).then(|| format!("\"{}\" is already {}", row.name, to.name()))
     }
 
     /// Confirm `act` by what is already on screen, and tell the model it was not sent.
@@ -985,6 +998,28 @@ impl Task {
             "{seen}, so act {act} sent nothing. If the task is finished, say done."
         ));
         self.queue.record(act, ActState::Verified(seen));
+    }
+
+    /// What `action`, `seen` to work, came to: for a checkbox, what it reads as now. One
+    /// that cannot be read is only seen to change, not to be as asked.
+    fn came_to(&mut self, action: &Action, seen: String, observer: &mut dyn Observer) -> ActState {
+        if let Op::Toggle { control, to } = action.op {
+            if let Some(state) = toggled(control, to, observer) {
+                return state;
+            }
+            if to.is_some() {
+                self.queue.leave_unread(action.id);
+            }
+        }
+        ActState::Verified(seen)
+    }
+
+    /// Leave `act` out of the plan unsent, and tell the model why on its next turn.
+    fn hold_back(&mut self, act: ActId, why: String) {
+        self.feedback = Some(why);
+        self.queue.drop_guess(act);
+        self.reply_moved = Some(act);
+        self.replan = true;
     }
 
     /// The screen changed by itself before `act` played: stop the rest of the reply.
@@ -1104,19 +1139,30 @@ impl Task {
             })));
         }
 
-        if let Some(seen) = self.already_set(&action.op, &before) {
+        if let Some(seen) = Self::already_set(&action.op, &before) {
             self.attempts.tried.push((signature, screen));
             self.send_nothing(act, seen);
             return Ok(());
         }
 
+        if let Some((name, step)) = self.attempts.done_unread(&action.op, &before) {
+            self.attempts.tried.push((signature, screen));
+            self.hold_back(
+                act,
+                format!(
+                    "Howl cannot read \"{name}\", and step {step} already changed it, so act {act} sent nothing: it could undo that. Go on with the rest of the task, ask the user, or say done."
+                ),
+            );
+            return Ok(());
+        }
+
         if let Some(step) = self.attempts.undoes(&action.op, &before) {
-            self.feedback = Some(format!(
-                "act {act} would undo step {step}, so nothing was sent. If the task is finished, say done; if you mean it, write it again."
-            ));
-            self.queue.drop_guess(act);
-            self.reply_moved = Some(act);
-            self.replan = true;
+            self.hold_back(
+                act,
+                format!(
+                    "act {act} would undo step {step}, so nothing was sent. If the task is finished, say done; if you mean it, write it again."
+                ),
+            );
             return Ok(());
         }
 
@@ -1149,7 +1195,7 @@ impl Task {
                 return Ok(());
             }
             before = now;
-            if let Some(seen) = self.already_set(&action.op, &before) {
+            if let Some(seen) = Self::already_set(&action.op, &before) {
                 self.send_nothing(act, seen);
                 return Ok(());
             }
@@ -1164,7 +1210,7 @@ impl Task {
         if hands.executor.corrected() {
             return Err(Interrupt::Correction);
         }
-        if !matches!(execution, Execution::Failed(_)) {
+        if !matches!(execution, Execution::AlreadySet(_) | Execution::Failed(_)) {
             self.queue.send(act);
             self.sent_in.insert(act, (self.replies, hands.clock.now()));
             if !matches!(action.op, Op::Type { .. }) {
@@ -1178,17 +1224,16 @@ impl Task {
             self.queue.aim_point(act, aim);
         }
         let state = match execution {
+            Execution::AlreadySet(seen) => {
+                self.send_nothing(act, seen);
+                return Ok(());
+            }
             Execution::Failed(reason) | Execution::Unfinished(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
-                Evidence::Changed(seen) => match &action.op {
-                    Op::Toggle { control, to } => {
-                        toggled(*control, *to, hands.observer).unwrap_or(ActState::Verified(seen))
-                    }
-                    _ => ActState::Verified(seen),
-                },
+                Evidence::Changed(seen) => self.came_to(&action, seen, hands.observer),
                 Evidence::Opened(seen) => {
                     self.queue.open_dialog(act);
-                    ActState::Verified(seen)
+                    self.came_to(&action, seen, hands.observer)
                 }
                 Evidence::NoChange | Evidence::Unknown => ActState::Unverified,
             },

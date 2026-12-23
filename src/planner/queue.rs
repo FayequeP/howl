@@ -59,6 +59,9 @@ pub struct Act {
     pub aim: Option<Aim>,
     /// Whether it was seen to open a dialog.
     pub opened: bool,
+    /// Whether it changed a checkbox whose state could not be read afterwards, so nothing
+    /// shows that it came to the state it asked for.
+    pub unread: bool,
 }
 
 /// What may happen next.
@@ -281,6 +284,7 @@ impl StepQueue {
                     state: ActState::Queued,
                     aim: None,
                     opened: false,
+                    unread: false,
                 });
                 Ok(())
             }
@@ -405,23 +409,16 @@ impl StepQueue {
             .filter(|act| !matches!(act.state, ActState::Verified(_)))
     }
 
-    /// Whether the last action Howl sent was `op` and was seen to work.
-    pub fn just_confirmed(&self, op: &Op) -> bool {
-        self.sent
-            .last()
-            .and_then(|id| self.act(*id))
-            .is_some_and(|act| act.action.op == *op && matches!(act.state, ActState::Verified(_)))
+    /// Whether any action was handed to the executor, whatever came of it: a toggle whose
+    /// checkbox already reads as wanted is confirmed without it.
+    pub fn sent_any(&self) -> bool {
+        !self.sent.is_empty()
     }
 
-    /// Whether action `id` was handed to the executor: a toggle whose checkbox already
-    /// reads as wanted is confirmed without it.
-    pub fn was_sent(&self, id: ActId) -> bool {
-        self.sent.contains(&id)
-    }
-
-    /// The clicks and key presses Howl sent whose result nothing shows, in the order they
-    /// were sent, whether they were seen to respond or not. Cancelling or rewriting their
-    /// step does not take them back, and only what [`settles`] says makes one good.
+    /// The clicks, key presses and checkbox changes Howl sent whose result nothing shows,
+    /// in the order they were sent, whether they were seen to respond or not. Cancelling or
+    /// rewriting their step does not take them back, and only what [`settles`] says makes
+    /// one good.
     pub fn unresolved(&self) -> impl DoubleEndedIterator<Item = &Act> {
         self.sent.iter().enumerate().filter_map(|(at, id)| {
             let act = self.act(*id)?;
@@ -429,7 +426,7 @@ impl StepQueue {
                 .iter()
                 .filter_map(|id| self.act(*id))
                 .any(|later| settles(act, later));
-            (act.action.op.only_seen_to_respond() && !settled).then_some(act)
+            ((act.action.op.only_seen_to_respond() || act.unread) && !settled).then_some(act)
         })
     }
 
@@ -497,6 +494,30 @@ impl StepQueue {
     pub fn open_dialog(&mut self, id: ActId) {
         if let Some(act) = self.act_mut(id) {
             act.opened = true;
+        }
+    }
+
+    /// Note that nothing could read what the checkbox changed by action `id` came to.
+    pub fn leave_unread(&mut self, id: ActId) {
+        if let Some(act) = self.act_mut(id) {
+            act.unread = true;
+        }
+    }
+
+    /// Confirm the checkbox changes that `screen` shows came to the state they asked for,
+    /// now that it can be read.
+    pub fn read(&mut self, screen: &Snapshot) {
+        for act in self.acts.iter_mut().filter(|act| act.unread) {
+            if let Op::Toggle {
+                control,
+                to: Some(to),
+            } = act.action.op
+                && let Some(row) = screen.control(control)
+                && row.toggled() == Some(to)
+            {
+                act.unread = false;
+                act.state = ActState::Verified(format!("\"{}\" is now {}", row.name, to.name()));
+            }
         }
     }
 
@@ -740,7 +761,9 @@ const RETRY_REACH: u32 = 16;
 /// neighbour a few pixels further is a different target.
 const CONTAINER_REACH: u32 = 4;
 
-/// Whether `later` shows what `act`, a click or key press, was for, or speaks for it.
+/// Whether `later` shows what `act`, a click, key press or checkbox change, was for, or
+/// speaks for it. A later change of the same checkbox to a state speaks for the earlier
+/// ones.
 /// Text read back from the very field a click was on does, and so does a focus or text
 /// seen after a key that only moves the focus or selection. The same action done again
 /// and seen to respond speaks for one that showed nothing: it is unresolved itself. A
@@ -756,6 +779,13 @@ fn settles(act: &Act, later: &Act) -> bool {
                 control: typed_in, ..
             },
         ) => control == typed_in,
+        (
+            Op::Toggle { control, .. },
+            Op::Toggle {
+                control: again,
+                to: Some(_),
+            },
+        ) => control == again,
         (press, Op::Type { .. } | Op::Focus { .. }) if press.only_navigates() => true,
         (sent, again) => {
             !matches!(act.state, ActState::Verified(_)) && sent.signature() == again.signature()

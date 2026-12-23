@@ -203,11 +203,14 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   confirmed and tells the model so; the same action a third time on the same
   screen stops the task as a repeat. A change that leaves another state, such
   as one step of a three-state checkbox, holds the step, so the model can
-  toggle again or cancel. For an `unknown` checkbox, only the exact repeat of
-  the last confirmed action is left out. A `toggle` that would undo a checkbox
-  change Howl confirmed for the same instruction is dropped once, and the
-  model is told which step it would undo; written again, it plays. A new
-  instruction or a correction lifts this. `click` and `double` with the id of a
+  toggle again or cancel. The state is read once more right before the toggle
+  is sent, after any wait for the user, so a checkbox the user set meanwhile is
+  left alone. A change whose new state cannot be read is only seen to respond
+  (see the next point) until a later read shows the wanted state; until then the
+  same `toggle` is dropped each time it is written, since another flip could undo
+  it. A `toggle` that would undo a checkbox change Howl made for the same
+  instruction is dropped once, and the model is told which step it would undo;
+  written again, it plays. A new instruction or a correction lifts both. `click` and `double` with the id of a
   checkbox Howl can read are refused, since a click does not say which state is
   wanted.
 - **Response is not result.** Typing, a toggle, a selection, a scroll, a focus, an
