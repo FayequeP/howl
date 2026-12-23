@@ -33,6 +33,9 @@ pub struct Limits {
     /// Tries of the same action on an unchanged screen, numbers that move by themselves
     /// aside.
     pub max_repeats: u32,
+    /// How long after a click or key press whose result nothing shows the screen is read
+    /// again before the task goes on without it.
+    pub watch: Duration,
 }
 
 impl Default for Limits {
@@ -43,6 +46,7 @@ impl Default for Limits {
             max_actions: 48,
             max_time: Duration::from_secs(180),
             max_repeats: 2,
+            watch: Duration::from_secs(3),
         }
     }
 }
@@ -323,7 +327,17 @@ pub struct Task {
     /// The screen changed by itself while this reply played, so the rest of it is
     /// planned for a screen that is gone.
     replan: bool,
+    /// Replies asked for so far, for `sent_in`.
+    replies: u32,
+    /// The reply each action was sent in and when, since the latest instruction.
+    sent_in: HashMap<ActId, (u32, Duration)>,
+    /// What already went back to the model once for a look at a result nothing showed
+    /// yet, since the latest instruction: an action's signature, or `DONE`.
+    looked_for: HashSet<String>,
 }
+
+/// The entry in [`Task::looked_for`] for a done.
+const DONE: &str = "done";
 
 impl Task {
     pub fn new(instruction: impl Into<String>, limits: Limits) -> Self {
@@ -354,6 +368,9 @@ impl Task {
             reply_moved: None,
             unseen_point: None,
             replan: false,
+            replies: 0,
+            sent_in: HashMap::new(),
+            looked_for: HashSet::new(),
         }
     }
 
@@ -425,6 +442,8 @@ impl Task {
         self.invalid_in_row = 0;
         self.attempts = Attempts::default();
         self.started = None;
+        self.sent_in.clear();
+        self.looked_for.clear();
     }
 
     pub fn run(&mut self, boundaries: &mut Boundaries<'_>) -> Outcome {
@@ -562,6 +581,7 @@ impl Task {
             }
             self.feedback = None;
             self.turns += 1;
+            self.replies += 1;
             self.reply_seen = None;
             self.reply_moved = None;
             self.replan = false;
@@ -748,13 +768,21 @@ impl Task {
             self.queue.seal_all();
             self.cancel_guesses();
             if let Some(End::Done(summary)) = end {
+                let refusal = self
+                    .queue
+                    .done_refusal()
+                    .or_else(|| self.unseen_result())
+                    .or_else(|| self.late_result(&mut hands));
+                if hands.inbox.stopped() {
+                    return Outcome::Stopped;
+                }
                 // A correction given during the reply gets the model one more turn
                 // with it before the task can finish.
                 if let Some(text) = hands.inbox.poll() {
                     self.correct(text);
                     continue;
                 }
-                match self.queue.done_refusal().or_else(|| self.unseen_result()) {
+                match refusal {
                     None => return Outcome::Done(summary),
                     Some(refusal) => self.feedback = Some(refusal),
                 }
@@ -803,10 +831,11 @@ impl Task {
     /// Whether `act` is a guess whose screen-changing action was not seen to work.
     fn unfounded(&self, act: ActId) -> bool {
         self.guesses.get(&act).is_some_and(|opener| {
-            !matches!(
-                self.queue.act(*opener).map(|opener| &opener.state),
-                Some(ActState::Verified(_))
-            )
+            !matches!(self.queue.act(act), Some(act) if matches!(act.action.op, Op::Wait { .. }))
+                && !matches!(
+                    self.queue.act(*opener).map(|opener| &opener.state),
+                    Some(ActState::Verified(_))
+                )
         })
     }
 
@@ -822,6 +851,68 @@ impl Task {
         Some(format!(
             "Not done yet: you said done before seeing the screen act {act} led to. If this screen shows every step's goal, say done alone; if not, go on.{pixels}"
         ))
+    }
+
+    /// The latest click or key press whose result nothing shows, unless it opened a
+    /// dialog: then what it did is on screen.
+    fn pending(&self) -> Option<&Act> {
+        self.queue
+            .unresolved()
+            .next_back()
+            .filter(|act| !act.opened)
+    }
+
+    /// Read the screen again, sending nothing, until it is no longer the one the model saw
+    /// or the watch after `act` is over. Whether it changed: a reason to look again, never
+    /// a proof. Numbers alone, such as a clock's, are no change.
+    fn watch(&self, act: ActId, hands: &mut Hands<'_>) -> bool {
+        // What this reply played changed the screen itself, so then watch from here.
+        let seen = match (&self.reply_seen, &self.attempts.latest) {
+            (None, Some(shown)) => shown.clone(),
+            _ => Screen::of(&hands.observer.snapshot()),
+        };
+        let sent = self.sent_in.get(&act).map(|(_, at)| *at);
+        let until = sent.map(|at| at + self.limits.watch);
+        loop {
+            if hands.inbox.stopped() {
+                return false;
+            }
+            if !seen.matches(&Screen::of(&hands.observer.snapshot()), |_| true) {
+                return true;
+            }
+            if until.is_none_or(|until| hands.clock.now() >= until) || !hands.observer.pause() {
+                return false;
+            }
+        }
+    }
+
+    /// Why a done must wait for one more look: the screen changed after the model looked,
+    /// while the result of an action was still unknown.
+    fn late_result(&mut self, hands: &mut Hands<'_>) -> Option<String> {
+        let act = self.pending()?.action.id;
+        if self.looked_for.contains(DONE) || !self.watch(act, hands) {
+            return None;
+        }
+        self.looked_for.insert(DONE.to_owned());
+        Some(format!(
+            "Not done yet: the screen changed after you looked, and the result of act {act} was not known. If this screen shows every step's goal, say done alone; if not, go on."
+        ))
+    }
+
+    /// The click or key press sent in an earlier reply that `action`, aimed at its
+    /// control, repeats or whose window it leaves, while nothing shows what that one led
+    /// to, whether the app was seen to take it or not. None for actions planned together,
+    /// for a key that moves one step further, and for one the model planned again after a
+    /// look.
+    fn too_soon(&self, action: &Action) -> Option<ActId> {
+        let pending = self.pending()?;
+        let signature = action.op.signature();
+        let (reply, _) = self.sent_in.get(&pending.action.id)?;
+        let repeats = pending.action.op.signature() == signature && !action.op.steps();
+        ((leaves(&action.op) || repeats)
+            && *reply != self.replies
+            && !self.looked_for.contains(&signature))
+        .then_some(pending.action.id)
     }
 
     /// Whether a screenshot showing `shown`, a window and part of its client area, shows
@@ -872,6 +963,39 @@ impl Task {
             .clone();
         self.queue.seal_before(action.step);
         let mut before = hands.observer.snapshot();
+        let named = action
+            .name
+            .as_ref()
+            .map(|name| named(&action.op, name, &before));
+        if let Some(Ok(control)) = named {
+            action.op.aim(control);
+        }
+        if hands.observer.can_pause()
+            && let Some(pending) = self.too_soon(&action)
+        {
+            let changed = self.watch(pending, hands);
+            if hands.inbox.stopped() {
+                return Err(Interrupt::Stop(Outcome::Stopped));
+            }
+            if let Some(text) = hands.inbox.poll() {
+                self.correct(text);
+                return Err(Interrupt::Correction);
+            }
+            // A next step in another window goes on when there is nothing new to see here.
+            if changed || !leaves(&action.op) {
+                self.looked_for.insert(action.op.signature());
+                self.queue.replan(
+                    act,
+                    format!(
+                        "act {pending} was sent and its result is not known yet: look for it on this screen first, and write this {} again only if the instruction needs it",
+                        action.op.verb()
+                    ),
+                );
+                self.replan = true;
+                return Ok(());
+            }
+            before = hands.observer.snapshot();
+        }
         let screen = Screen::of(&before);
         self.attempts.look(&screen);
         if let Some((previous, seen)) = &self.reply_seen
@@ -881,17 +1005,13 @@ impl Task {
             self.stop_for_new_plan(act);
             return Ok(());
         }
-        if let Some(name) = &action.name {
-            match named(&action.op, name, &before) {
-                Ok(control) => {
-                    action.op.aim(control);
-                    self.queue.aim(act, control);
-                }
-                Err(problem) => {
-                    self.queue.record(act, ActState::Failed(problem));
-                    return Ok(());
-                }
+        match named {
+            Some(Ok(control)) => self.queue.aim(act, control),
+            Some(Err(problem)) => {
+                self.queue.record(act, ActState::Failed(problem));
+                return Ok(());
             }
+            None => {}
         }
         if let Some(problem) = unusable_target(&action.op.controls(), &before) {
             self.queue.record(act, ActState::Failed(problem));
@@ -976,6 +1096,7 @@ impl Task {
         }
         if !matches!(execution, Execution::Failed(_)) {
             self.queue.send(act);
+            self.sent_in.insert(act, (self.replies, hands.clock.now()));
             if !matches!(action.op, Op::Type { .. }) {
                 self.reply_moved = Some(act);
             }
@@ -990,6 +1111,10 @@ impl Task {
             Execution::Failed(reason) | Execution::Unfinished(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
                 Evidence::Changed(seen) => ActState::Verified(seen),
+                Evidence::Opened(seen) => {
+                    self.queue.open_dialog(act);
+                    ActState::Verified(seen)
+                }
                 Evidence::NoChange | Evidence::Unknown => ActState::Unverified,
             },
         };
@@ -1016,6 +1141,11 @@ impl Task {
         let steps = (!self.writing).then_some(live.len());
         (index + 1, steps, goal)
     }
+}
+
+/// Whether `op` may leave the window the task works in.
+fn leaves(op: &Op) -> bool {
+    matches!(op, Op::Open { .. } | Op::Switch { .. })
 }
 
 /// Whether `op` names pixels of the screenshot it was chosen on.
