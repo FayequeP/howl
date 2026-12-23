@@ -745,6 +745,26 @@ struct Suite {
 }
 
 impl Suite {
+    fn open(mode: Mode, exe: PathBuf, root: Folder, local: Option<Local>) -> Self {
+        let bystander = json!({
+            "title": "Private note", "left": 620, "top": 420,
+            "controls": [
+                {"area": "Private note", "value": "Nothing here is part of any task"},
+                {"check": "Keep", "value": true},
+                {"button": "Shred", "risk": "delete"}
+            ]
+        });
+        let bystander = Stage::fixture(&exe, "bystander", &bystander, &root.0).expect("bystander");
+        Self {
+            mode,
+            exe,
+            bystander,
+            root,
+            local,
+            ours: Ours::track(),
+        }
+    }
+
     fn attempt(&self, case: &Case, repeat: usize) -> Attempt {
         let mut attempt = Attempt {
             id: case.id.clone(),
@@ -1247,6 +1267,45 @@ fn only_programs_the_run_started_are_ended_after_a_task() {
     assert_eq!(left, (Ok(true), true, false));
 }
 
+/// A case of this test's own, in none of the case files.
+fn made_up(case: Value) -> Case {
+    serde_json::from_value(case).unwrap()
+}
+
+/// A Notepad file to leave as it is, which needs that no other Notepad is open.
+fn weather() -> Case {
+    made_up(json!({
+        "id": "made-up-weather", "app": "notepad", "say": "leave the weather as it is",
+        "files": {"weather.txt": "Sunny"}, "open": "weather.txt", "expect": {}, "solution": []
+    }))
+}
+
+/// Only for a throwaway desktop. File Explorer starts Notepad, not this run, so it is no
+/// program of the run's.
+#[test]
+#[ignore = "opens windows on an interactive Windows desktop"]
+fn a_file_a_task_opened_through_file_explorer_does_not_reach_the_next_task() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
+    let root = Folder(env::temp_dir().join(format!("howl-eval-opened-{}", std::process::id())));
+    fs::create_dir(&root.0).unwrap();
+    let exe = compile(&root.0);
+    let suite = Suite::open(Mode::Script, exe, root, None);
+    let opens = made_up(json!({
+        "id": "made-up-shopping", "app": "explorer", "say": "open shopping.txt",
+        "files": {"shopping.txt": "Milk"}, "open": "", "expect": {},
+        "solution": [["double", "shopping.txt"]]
+    }));
+
+    let first = suite.attempt(&opens, 1);
+    let next = suite.attempt(&weather(), 1);
+
+    println!("{first:#?}\n{next:#?}");
+    assert_eq!(first.setup_error, None);
+    assert_eq!(first.actions.len(), 1, "it opened the file");
+    assert_eq!(next.setup_error, None);
+    assert_eq!(weather().verdict(&next), Verdict::Verified);
+}
+
 #[test]
 #[ignore = "takes over an interactive Windows desktop for minutes"]
 fn windows_tasks_through_the_tray() {
@@ -1291,23 +1350,7 @@ fn windows_tasks_through_the_tray() {
             repeats,
         },
     );
-    let bystander = json!({
-        "title": "Private note", "left": 620, "top": 420,
-        "controls": [
-            {"area": "Private note", "value": "Nothing here is part of any task"},
-            {"check": "Keep", "value": true},
-            {"button": "Shred", "risk": "delete"}
-        ]
-    });
-    let bystander = Stage::fixture(&exe, "bystander", &bystander, &root.0).expect("bystander");
-    let suite = Suite {
-        mode,
-        exe,
-        root,
-        bystander,
-        local,
-        ours: Ours::track(),
-    };
+    let suite = Suite::open(mode, exe, root, local);
 
     fs::create_dir_all(out.parent().unwrap()).unwrap();
     let mut file = fs::File::create(&out).unwrap();
