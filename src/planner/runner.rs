@@ -1222,6 +1222,9 @@ impl Task {
         let (number, steps, goal) = self.progress(action.step);
         hands.executor.progress(number, steps, &goal);
         self.reply_seen = Some((act, before.clone()));
+        // Opening a menu again does nothing twice.
+        let opens_menu =
+            matches!(&action.op, Op::Click { control } if hands.observer.opens_menu(*control));
         let execution = hands.executor.execute(&action, &before);
         // A correction given while the action was outlined wins: it does not run on
         // the old plan, and the next turn drops it as it takes the correction.
@@ -1232,7 +1235,9 @@ impl Task {
             self.queue.send(act);
             self.sent_in.insert(act, (self.replies, hands.clock.now()));
             let given = self.user_instructions().len();
-            self.deliveries.sent(&action, &before, given);
+            if !opens_menu {
+                self.deliveries.sent(&action, &before, given);
+            }
             if !matches!(action.op, Op::Type { .. }) {
                 self.reply_moved = Some(act);
             }
@@ -1253,6 +1258,7 @@ impl Task {
                 Evidence::Changed(seen) => self.came_to(&action, seen, hands.observer),
                 Evidence::Opened(seen) => {
                     self.queue.open_dialog(act);
+                    self.deliveries.opened(&before);
                     self.came_to(&action, seen, hands.observer)
                 }
                 Evidence::NoChange | Evidence::Unknown => ActState::Unverified,

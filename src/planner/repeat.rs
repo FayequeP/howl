@@ -7,7 +7,7 @@ use super::{
 };
 use crate::commands;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
 };
 
@@ -42,31 +42,45 @@ struct Sent {
     act: ActId,
     target: Target,
     window: Option<u64>,
-    /// The changes Howl had confirmed by then, as in [`Deliveries::content`].
+    /// The changes Howl had confirmed in that window by then, as in
+    /// [`Deliveries::content`].
     content: HashMap<String, u64>,
     /// How many instructions the user had given.
     instructions: usize,
     screen: u64,
-    controls: HashSet<ControlId>,
-    /// The controls that came with the first screen read after it.
-    revealed: Option<HashSet<ControlId>>,
 }
+
+/// A window, by its handle or, where it has none, its title.
+type Place = (Option<u64>, String);
 
 /// The clicks and key presses sent for a task.
 #[derive(Default)]
 pub struct Deliveries {
     sent: Vec<Sent>,
-    /// The latest change Howl confirmed to each field, checkbox and choice, by the
-    /// control's name, as a hash. The same action on other content is another action.
-    content: HashMap<String, u64>,
+    /// The latest change Howl confirmed to each field, checkbox and choice of each window,
+    /// by the control's name, as a hash. The same action on other content is another
+    /// action, but what another window holds says nothing about this one.
+    content: HashMap<Place, HashMap<String, u64>>,
+    /// The window each dialog an action opened belongs to: what is edited in the dialog
+    /// is that window's content.
+    dialogs: HashMap<Place, Place>,
+    /// The window whose dialog the next screen shows.
+    opened_from: Option<Place>,
 }
 
 impl Deliveries {
     /// The screen was read.
     pub fn saw(&mut self, now: &Snapshot) {
-        for sent in self.sent.iter_mut().filter(|sent| sent.revealed.is_none()) {
-            sent.revealed = Some(ids(now).difference(&sent.controls).copied().collect());
+        if let Some(from) = self.opened_from.take()
+            && from != place(now)
+        {
+            self.dialogs.insert(place(now), from);
         }
+    }
+
+    /// An action on the screen `before` shows opened a dialog.
+    pub fn opened(&mut self, before: &Snapshot) {
+        self.opened_from = Some(self.home(before));
     }
 
     /// `action` was handed to the executor on the screen `before` shows, after the user
@@ -77,23 +91,35 @@ impl Deliveries {
                 act: action.id,
                 target,
                 window: before.window_id,
-                content: self.content.clone(),
+                content: self.content_of(before),
                 instructions,
                 screen: screen(before),
-                controls: ids(before),
-                revealed: None,
             });
         }
     }
 
+    fn home(&self, now: &Snapshot) -> Place {
+        let place = place(now);
+        self.dialogs.get(&place).cloned().unwrap_or(place)
+    }
+
+    fn content_of(&self, now: &Snapshot) -> HashMap<String, u64> {
+        self.content
+            .get(&self.home(now))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// `action` was confirmed by its own result, `seen`.
     pub fn changed(&mut self, action: &Action, seen: &str, before: &Snapshot) {
+        let home = self.home(before);
+        let content = self.content.entry(home).or_default();
         let to = match &action.op {
             Op::Type { text, .. } => text,
             Op::Select { option, .. } => option,
             Op::Toggle { .. } => seen,
             Op::Drag { .. } => {
-                self.content.insert(action.op.signature(), 0);
+                content.insert(action.op.signature(), 0);
                 return;
             }
             _ => return,
@@ -105,7 +131,7 @@ impl Deliveries {
             "" => row.id.to_string(),
             name => format!("{} {name}", row.role),
         };
-        self.content.insert(field, hash(to));
+        content.insert(field, hash(to));
     }
 
     /// The latest action that `action` would do over again, on the screen `now` shows,
@@ -123,34 +149,24 @@ impl Deliveries {
             .iter()
             .filter(|sent| sent.window == now.window_id && target.is(&sent.target, now))
             .collect();
-        let last = earlier.iter().rfind(|sent| sent.content == self.content)?;
-        if target.goes_further() && last.screen != screen(now) || last.menu_closed(now) {
+        let content = self.content_of(now);
+        let last = earlier.iter().rfind(|sent| sent.content == content)?;
+        if target.goes_further() && last.screen != screen(now) {
             return None;
         }
-        // The latest instruction that names it is the request this action is for.
+        // The latest instruction that asks for it is the request this action is for.
+        let others: Vec<&str> = now.controls.iter().map(|row| row.name.as_str()).collect();
         let (given, wanted) = (1..=instructions.len())
             .rev()
             .find_map(|given| {
                 Some((
                     given,
-                    times_asked(target.words()?, &instructions[given - 1])?,
+                    times_asked(target.words()?, &instructions[given - 1], &others)?,
                 ))
             })
             .unwrap_or((0, 1));
         let since = earlier.iter().filter(|sent| sent.instructions >= given);
         (since.count() >= wanted).then_some(last.act)
-    }
-}
-
-impl Sent {
-    /// Whether it opened something other than a button does, such as a menu, that is no
-    /// longer there: opening it again does nothing twice.
-    fn menu_closed(&self, now: &Snapshot) -> bool {
-        matches!(&self.target, Target::Control { role, .. } if role != "button")
-            && self
-                .revealed
-                .as_ref()
-                .is_some_and(|revealed| !revealed.is_empty() && revealed.is_disjoint(&ids(now)))
     }
 }
 
@@ -291,41 +307,275 @@ fn target(op: &Op, now: &Snapshot) -> Option<Target> {
     }
 }
 
-/// How often `instruction` asks for the control or keys called `name`: none when it does
-/// not name them. A button is named by its first word, as in "save it" for Save event.
-fn times_asked(name: &str, instruction: &str) -> Option<usize> {
-    let words = |text: &str| -> Vec<String> {
-        text.to_lowercase()
-            .split(|c: char| c.is_whitespace() || ",;".contains(c))
-            .map(|word| {
-                word.trim_matches(|c| ".:!?\"'`()“”‘’&".contains(c))
-                    .replace('’', "'")
-            })
-            .filter(|word| !word.is_empty())
-            .collect()
-    };
-    let name = words(name).into_iter().next()?;
-    let words = words(instruction);
-    let clauses = words.split(|word| matches!(word.as_str(), "and" | "then"));
-    clauses
-        .filter(|clause| clause.contains(&name))
-        .filter(|clause| {
-            let refuses = ["not", "never", "don't", "dont", "without"];
-            !clause.iter().any(|word| refuses.contains(&word.as_str()))
-        })
-        .map(|clause| {
-            let times = clause
-                .iter()
-                .enumerate()
-                .find_map(|(at, word)| match word.as_str() {
-                    "twice" => Some(2),
-                    "thrice" => Some(3),
-                    "times" => number(clause.get(at.checked_sub(1)?)?),
-                    _ => None,
-                });
-            times.unwrap_or(1)
-        })
+/// How often `instruction` asks for the control or keys called `name`, or None when it does
+/// not ask for them. A button is asked for by its first word, as in "save it" for Save
+/// event. `others` are the names on the screen.
+///
+/// Only a clause that is an order for `name` and nothing else counts: one with a word this
+/// does not know may be about something else, so Howl asks the user instead.
+fn times_asked(name: &str, instruction: &str, others: &[&str]) -> Option<usize> {
+    let name = words(name);
+    // What "save the copy" names when there is a Save copy too.
+    let elsewhere: Vec<String> = others
+        .iter()
+        .map(|other| words(other))
+        .filter(|other| other.first() == name.first())
+        .flatten()
+        .filter(|word| !name.contains(word))
+        .collect();
+    orders(instruction)
+        .iter()
+        .filter_map(|clause| times_ordered(clause, &name, &elsewhere))
         .max()
+}
+
+/// A part of an instruction.
+#[derive(Clone, Debug, PartialEq)]
+enum Said {
+    Word(String),
+    /// Words in quotation marks: they name something and ask for nothing.
+    Quoted(Vec<String>),
+    /// A comma, a dash or a colon.
+    Pause,
+    /// The end of a sentence, and whether it was a question.
+    End {
+        asks: bool,
+    },
+}
+
+impl Said {
+    fn is(&self, list: &[&str]) -> bool {
+        matches!(self, Said::Word(word) if list.contains(&word.as_str()))
+    }
+
+    /// Whether it is what the user would call `name`, such as "save" for Save shift.
+    fn names(&self, name: &[String]) -> bool {
+        match self {
+            Said::Word(word) => name.first() == Some(word),
+            Said::Quoted(words) => {
+                words.first() == name.first() && words.iter().all(|word| name.contains(word))
+            }
+            Said::Pause | Said::End { .. } => false,
+        }
+    }
+}
+
+/// Said before an order, and no part of it.
+const POLITE: &[&str] = &[
+    "please", "now", "also", "just", "ok", "okay", "yes", "can", "could", "would", "will", "you",
+    "i", "i'd", "want", "need", "like", "to", "make", "sure", "finally", "first",
+];
+/// Verbs that work a control, with its name after them.
+const WORKS: &[&str] = &[
+    "click",
+    "press",
+    "hit",
+    "tap",
+    "push",
+    "double-click",
+    "select",
+    "choose",
+    "pick",
+    "use",
+    "go",
+    "open",
+    "turn",
+];
+const REFUSES: &[&str] = &["not", "never", "don't", "dont", "without"];
+/// Words that go with a name or a count and change neither.
+const PLAIN: &[&str] = &[
+    "it",
+    "this",
+    "that",
+    "them",
+    "the",
+    "my",
+    "again",
+    "now",
+    "please",
+    "more",
+    "time",
+    "times",
+    "too",
+    "also",
+    "button",
+    "key",
+    "everything",
+    "changes",
+    "to",
+    "a",
+    "second",
+    "third",
+];
+const PLACES: &[&str] = &["in", "on", "at", "from"];
+
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| c.is_whitespace() || ",;".contains(c))
+        .map(|word| {
+            word.trim_matches(|c| ".:!?\"'`()“”‘’&…".contains(c))
+                .replace('’', "'")
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn said(instruction: &str) -> Vec<Said> {
+    let text = instruction.replace('\n', " ; ");
+    let mut parts = vec![];
+    let mut rest = text.trim_start();
+    while let Some(first) = rest.chars().next() {
+        let quote = match first {
+            '“' => Some('”'),
+            '‘' => Some('’'),
+            '"' | '\'' | '`' => Some(first),
+            _ => None,
+        };
+        let inside = &rest[first.len_utf8()..];
+        let closes = |(at, c): (usize, char)| {
+            let next = inside[at + c.len_utf8()..].chars().next();
+            Some(c) == quote && !next.is_some_and(char::is_alphanumeric)
+        };
+        let end = if let Some((at, close)) = inside.char_indices().find(|at| closes(*at)) {
+            parts.push(Said::Quoted(words(&inside[..at])));
+            first.len_utf8() + at + close.len_utf8()
+        } else if ",;—–".contains(first) {
+            parts.push(match first {
+                ';' => Said::End { asks: false },
+                _ => Said::Pause,
+            });
+            first.len_utf8()
+        } else {
+            let end = rest.find(|c: char| c.is_whitespace() || ",;—–".contains(c));
+            let end = end.unwrap_or(rest.len());
+            let word = rest[..end].trim_end_matches(|c: char| ".!?…:)\"'”’".contains(c));
+            parts.extend(words(word).into_iter().map(Said::Word));
+            let after = &rest[word.len()..end];
+            if after.contains(['.', '!', '?', '…']) {
+                let asks = after.contains('?');
+                parts.push(Said::End { asks });
+            } else if after.contains(':') {
+                parts.push(Said::Pause);
+            }
+            end
+        };
+        rest = rest[end..].trim_start();
+    }
+    parts
+}
+
+/// The clauses of `instruction` that may each be an order: none of a question other than
+/// "can you save it?", and nothing that a refusal or an "if" governs.
+fn orders(instruction: &str) -> Vec<Vec<Said>> {
+    let said = said(instruction);
+    let mut orders = vec![];
+    for sentence in said.split_inclusive(|part| matches!(part, Said::End { .. })) {
+        let requests = sentence[0].is(&["can", "could", "would", "will"]);
+        if sentence.last() == Some(&Said::End { asks: true }) && !requests {
+            continue;
+        }
+        let mut governed = false;
+        let mut clause = vec![];
+        for (at, part) in sentence.iter().enumerate() {
+            let joins = part.is(&["and", "or", "then", "but", "so"]);
+            // A clause that says when is no order, and keeps the word that shows it.
+            let dates = part.is(&["before", "after", "until", "while", "when"]);
+            // "Save it, twice" is one clause.
+            let goes_on = *part == Said::Pause && only_counts(&sentence[at + 1..]);
+            if goes_on {
+                continue;
+            }
+            if !(joins || dates || matches!(part, Said::Pause | Said::End { .. })) {
+                clause.push(part.clone());
+                continue;
+            }
+            let refuses = clause.iter().any(|part: &Said| part.is(REFUSES));
+            let bare = clause
+                .iter()
+                .all(|part| part.is(REFUSES) || part.is(&["do"]));
+            governed |= refuses && (bare || part.is(&["and", "or"]));
+            governed |= clause
+                .first()
+                .is_some_and(|part| part.is(&["if", "unless"]));
+            governed &= !part.is(&["but"]);
+            let ended = std::mem::take(&mut clause);
+            if dates {
+                clause.push(part.clone());
+            }
+            orders.push((ended, governed));
+        }
+        orders.push((clause, governed));
+    }
+    orders
+        .into_iter()
+        .filter(|(_, governed)| !governed)
+        .map(|(clause, _)| clause)
+        .collect()
+}
+
+fn only_counts(rest: &[Said]) -> bool {
+    let end = rest
+        .iter()
+        .position(|part| !matches!(part, Said::Word(_)) || part.is(&["and", "or", "then"]));
+    let clause = &rest[..end.unwrap_or(rest.len())];
+    (0..clause.len()).any(|at| count(&clause[at..]).is_some())
+        && (0..clause.len()).all(|at| count(&clause[at..]).is_some() || clause[at].is(PLAIN))
+}
+
+/// The count `rest` starts with, such as "twice", "3 times" or "one more".
+fn count(rest: &[Said]) -> Option<usize> {
+    let Said::Word(word) = rest.first()? else {
+        return None;
+    };
+    match word.as_str() {
+        "once" => Some(1),
+        "twice" => Some(2),
+        "thrice" => Some(3),
+        word => number(word).filter(|_| {
+            let next = rest.get(1);
+            next.is_some_and(|next| next.is(&["time", "times", "more"]))
+        }),
+    }
+}
+
+/// How often `clause` orders the control or keys called `name`, when it does and holds
+/// nothing else. `elsewhere` are the words that would name another control instead.
+fn times_ordered(clause: &[Said], name: &[String], elsewhere: &[String]) -> Option<usize> {
+    let start = clause
+        .iter()
+        .position(|part| !part.is(POLITE) || part.names(name))?;
+    let (polite, order) = clause.split_at(start);
+    let named = order.iter().position(|part| part.names(name))?;
+    if named > 0 && !order[0].is(WORKS) {
+        return None;
+    }
+    // The words after "the" or a place name something: "save the file", "at 5".
+    let mut names_next = false;
+    for at in usize::from(named > 0)..order.len() {
+        let part = &order[at];
+        if part.is(PLACES) {
+            names_next = at > named;
+        } else if part.is(PLAIN) || count(&order[at..]).is_some() {
+            let the = part.is(&["the", "my", "this", "that"]);
+            names_next = the && (names_next || at > named && name.len() == 1);
+        } else {
+            let known = match part {
+                Said::Word(word) => name.contains(word) || names_next && !elsewhere.contains(word),
+                _ => at >= named,
+            };
+            if !known {
+                return None;
+            }
+            names_next = false;
+        }
+    }
+    let said_once = order.iter().any(|part| part.is(&["once"]));
+    let more = order.iter().any(|part| part.is(&["more", "again"]));
+    if said_once && !more && polite.iter().any(|part| part.is(&["just"])) {
+        return None;
+    }
+    let times = (0..order.len()).find_map(|at| count(&order[at..]));
+    Some(times.unwrap_or(1))
 }
 
 fn number(word: &str) -> Option<usize> {
@@ -339,8 +589,11 @@ fn number(word: &str) -> Option<usize> {
         .or_else(|| word.parse().ok())
 }
 
-fn ids(screen: &Snapshot) -> HashSet<ControlId> {
-    screen.controls.iter().map(|control| control.id).collect()
+fn place(now: &Snapshot) -> Place {
+    match now.window_id {
+        Some(id) => (Some(id), String::new()),
+        None => (None, now.window.clone()),
+    }
 }
 
 fn screen(now: &Snapshot) -> u64 {
@@ -417,20 +670,6 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_that_closed_may_be_opened_again_but_its_save_not_chosen_again() {
-        let bar = screen_of(&[(1, "other", "File")]);
-        let menu = screen_of(&[(1, "other", "File"), (2, "other", "Save")]);
-        let mut deliveries = Deliveries::default();
-        deliveries.sent(&click(1), &bar, 1);
-        deliveries.saw(&menu);
-        deliveries.sent(&click(2), &menu, 1);
-        deliveries.saw(&bar);
-        let asked = ["save it".to_owned()];
-        assert_eq!(deliveries.repeats(&click(1), &bar, &asked), None);
-        assert_eq!(deliveries.repeats(&click(2), &menu, &asked), Some(1));
-    }
-
-    #[test]
     fn content_saved_before_is_the_same_save_and_other_content_is_not() {
         let screen = screen_of(&[(1, "button", "Save"), (2, "edit", "Note")]);
         let note = |text: &str| {
@@ -446,6 +685,29 @@ mod tests {
             let repeated = deliveries.repeats(&click(1), &screen, &asked).is_some();
             assert_eq!(repeated, repeats, "{text}");
             deliveries.sent(&click(1), &screen, 1);
+        }
+    }
+
+    #[test]
+    fn an_edit_in_a_dialog_is_content_of_the_window_that_opened_it() {
+        let shifts = screen_of(&[(1, "button", "Save"), (2, "button", "Edit")]);
+        let mut dialog = screen_of(&[(3, "edit", "Note")]);
+        dialog.window_id = Some(8);
+        let note = act(Op::Type {
+            control: 3,
+            text: "Late".into(),
+        });
+        for (opened, repeats) in [(true, false), (false, true)] {
+            let mut deliveries = Deliveries::default();
+            deliveries.sent(&click(1), &shifts, 1);
+            if opened {
+                deliveries.opened(&shifts);
+            }
+            deliveries.saw(&dialog);
+            deliveries.changed(&note, "read back", &dialog);
+            deliveries.saw(&shifts);
+            let repeated = deliveries.repeats(&click(1), &shifts, &["save it".into()]);
+            assert_eq!(repeated.is_some(), repeats, "opened: {opened}");
         }
     }
 
@@ -482,13 +744,34 @@ mod tests {
             ("tick Night and save at 5", Some(1)),
             ("press Add row 3 times and save", Some(1)),
             ("it is saved", None),
+            ("save it as a template", None),
+            ("save it twice a week", None),
+            ("click “Save” twice", Some(2)),
+            ("save it 2 more times", Some(2)),
+            ("I'd like you to save it on Monday", Some(1)),
+            ("don't, whatever I said, save it again", None),
+            ("don't refresh but save it again", Some(1)),
             ("don't save it again", None),
         ] {
             assert_eq!(
-                times_asked("Save shift", instruction),
+                times_asked("Save shift", instruction, &[]),
                 times,
                 "{instruction}"
             );
+        }
+    }
+
+    #[test]
+    fn a_name_of_one_word_takes_the_thing_it_works_on() {
+        for (instruction, times) in [
+            ("save the file twice", Some(2)),
+            ("save the file worked", None),
+            ("save the copy twice", None),
+            ("save a copy twice", None),
+            ("open the menu, save", Some(1)),
+        ] {
+            let times_asked = times_asked("Save", instruction, &["Save", "Save copy", "Open file"]);
+            assert_eq!(times_asked, times, "{instruction}");
         }
     }
 }

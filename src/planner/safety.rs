@@ -47,10 +47,30 @@ impl Impact {
             Impact::Unrequested => "You did not give this text; the model chose it.",
         }
     }
-}
 
-/// Why a repeat asks, whatever else the action may do.
-const REPEATS: &str = "Howl already did this for your request and cannot tell what came of it.";
+    /// [`Impact::reason`] for an action Howl already did for the same request.
+    pub fn repeat_reason(self) -> &'static str {
+        macro_rules! again {
+            ($risk:literal) => {
+                concat!($risk, " ", again!())
+            };
+            () => {
+                "Howl already did this for your request and cannot tell what came of it."
+            };
+        }
+        match self {
+            Impact::Routine => again!(),
+            Impact::Send => again!("This may send something."),
+            Impact::Delete => again!("This may delete something."),
+            Impact::Pay => again!("This may spend money."),
+            Impact::Install => again!("This may install or remove software."),
+            Impact::Permissions => again!("This may change permissions or system settings."),
+            Impact::Move => again!("This may move something, such as a file into another folder."),
+            Impact::Unknown => again!("Howl cannot tell what this control does."),
+            Impact::Unrequested => again!("You did not give this text; the model chose it."),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalRequest {
@@ -73,7 +93,7 @@ pub struct ApprovalRequest {
 impl ApprovalRequest {
     pub fn reason(&self) -> &'static str {
         match self.repeats {
-            true => REPEATS,
+            true => self.impact.repeat_reason(),
             false => self.impact.reason(),
         }
     }
