@@ -1732,37 +1732,107 @@ mod tests {
         }
     }
 
-    #[test]
-    fn job_close_declines_without_activation() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    thread_local! {
+        /// The window in front each time this thread was sent a message.
+        static FRONTS: std::cell::RefCell<Vec<HWND>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "system" fn note_front(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
-            let front = GetForegroundWindow();
-            let job = open(
+            FRONTS.with_borrow_mut(|fronts| fronts.push(GetForegroundWindow()));
+            CallNextHookEx(None, code, wparam, lparam)
+        }
+    }
+
+    /// Opens a question over a text box the user is in and clicks it away. Returns its
+    /// answer and whether the question was ever in front. A window that takes the front
+    /// is sent messages while it has it, so even a brief turn there is seen, and only the
+    /// question's own turn counts: other windows may come and go.
+    fn close_over_a_text_box(activates: bool) -> (Option<bool>, bool) {
+        use windows::Win32::{
+            System::Threading::GetCurrentThreadId, UI::Input::KeyboardAndMouse::GetActiveWindow,
+        };
+        let (opened, text_box) = std::sync::mpsc::channel();
+        // Its own thread, like another app: activating a window here cannot move it.
+        let user = std::thread::spawn(move || unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("the text box opens");
+            opened
+                .send((window.0 as isize, GetCurrentThreadId()))
+                .unwrap();
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                DispatchMessageW(&message);
+            }
+            let _ = DestroyWindow(window);
+        });
+        let (text_box, thread) = text_box.recv().unwrap();
+        let text_box = HWND(text_box as *mut _);
+        unsafe {
+            let started = Instant::now();
+            while GetForegroundWindow() != text_box {
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "the text box comes to the front"
+                );
+                let _ = SetForegroundWindow(text_box);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            FRONTS.take();
+            let hook =
+                SetWindowsHookExW(WH_CALLWNDPROC, Some(note_front), None, GetCurrentThreadId())
+                    .expect("the message hook");
+            let asking = open(
                 None,
                 &question(Kind::Send),
                 Some(CONFIRM_TIMEOUT),
                 &quiet(),
-                false,
+                activates,
                 false,
             )
-            .expect("the job question opens");
-            assert!(
-                !job.state.close_button.is_invalid(),
-                "a background question offers Close"
+            .expect("the question opens");
+            let button = if activates {
+                asking.state.no_button
+            } else {
+                asking.state.close_button
+            };
+            assert!(!button.is_invalid(), "the question offers a way out");
+            assert_eq!(
+                GetActiveWindow() == asking.window(),
+                activates,
+                "only an approval opens active"
             );
-            assert_eq!(GetForegroundWindow(), front, "it stays in the background");
-            assert_ne!(GetActiveWindow(), job.window(), "and never becomes active");
-            let _ = PostMessageW(Some(job.state.close_button), BM_CLICK, WPARAM(0), LPARAM(0));
-            job.pump();
-            assert_eq!(job.answer(), Some(false), "Close declines");
-            assert!(!job.is_open());
-            assert_ne!(
-                GetForegroundWindow(),
-                job.window(),
-                "it never took the front"
-            );
+            let _ = PostMessageW(Some(button), BM_CLICK, WPARAM(0), LPARAM(0));
+            asking.pump();
+            let _ = UnhookWindowsHookEx(hook);
+            let _ = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
+            user.join().unwrap();
+            assert!(!asking.is_open(), "the click closed it");
+            (asking.answer(), FRONTS.take().contains(&asking.window()))
         }
+    }
+
+    #[test]
+    fn job_close_declines_without_activation() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let (answer, in_front) = close_over_a_text_box(false);
+        assert_eq!(answer, Some(false), "Close declines");
+        assert!(!in_front, "a job question never takes the front");
+        let (_, in_front) = close_over_a_text_box(true);
+        assert!(in_front, "an approval does, so taking the front is seen");
     }
 
     #[test]
