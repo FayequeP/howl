@@ -403,6 +403,73 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code)]
+    fn a_standard_dialog_of_another_document_is_not_this_windows() {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+            },
+            core::w,
+        };
+        struct Shown(HWND);
+        impl Drop for Shown {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let open = |owner: Option<&Shown>, visible: WINDOW_STYLE| {
+            let owner = owner.map(|owner| owner.0);
+            let style = WS_OVERLAPPEDWINDOW | visible;
+            let class = w!("#32770");
+            let created = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    class,
+                    w!("Howl owner test"),
+                    style,
+                    40,
+                    40,
+                    300,
+                    200,
+                    owner,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            Shown(created.unwrap())
+        };
+        let show = |owner: Option<&Shown>| open(owner, WS_VISIBLE);
+
+        let hidden = open(None, WINDOW_STYLE(0));
+        let frame = show(None);
+        let (note, other) = (show(None), show(None));
+        let (tool, other_tool) = (show(Some(&frame)), show(Some(&frame)));
+        let (prompt, other_prompt) = (show(Some(&note)), show(Some(&other)));
+        for (what, window, owner, its_own) in [
+            ("its own", &note, Some(&note), true),
+            ("one its own dialog opened", &note, Some(&prompt), true),
+            ("nobody's", &note, None, true),
+            ("one of the app's hidden window", &note, Some(&hidden), true),
+            ("another document's", &note, Some(&other), false),
+            (
+                "one another's dialog opened",
+                &note,
+                Some(&other_prompt),
+                false,
+            ),
+            ("from a dialog, its document's", &prompt, Some(&note), true),
+            ("from a dialog, another's", &prompt, Some(&other), false),
+            ("their shared frame's", &tool, Some(&frame), true),
+            ("another's in the frame", &tool, Some(&other_tool), false),
+        ] {
+            let dialog = show(owner);
+            let listed = dialogs_of(window.0).contains(&(dialog.0.0 as isize));
+            assert_eq!(listed, its_own, "{what}");
+        }
+    }
+
+    #[test]
     fn can_open_dialog_is_true_for_a_double_click() {
         assert!(can_open_dialog(&Operation::DoubleClick));
     }

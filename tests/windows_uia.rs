@@ -338,6 +338,26 @@ fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+fn click(scope: &mut howlpc::app::driver::window::WindowScope, name: &str) {
+    use howlpc::core::contract::Scope;
+
+    let element = until(name, || {
+        scope
+            .snapshot()
+            .elements
+            .into_iter()
+            .find(|element| element.role == Role::Button && element.name == name)
+    });
+    let action = Action {
+        target: element.reference,
+        operation: Operation::Invoke,
+    };
+    scope.before_action(&action, &element);
+    scope
+        .execute(&action, Route::BackgroundOnly)
+        .expect("dispatch InvokePattern");
+}
+
 const DIALOG_FIXTURE: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $form = New-Object Windows.Forms.Form
@@ -371,23 +391,6 @@ fn the_scope_goes_back_to_the_window_when_a_followed_dialog_closes() {
         unsafe { FindWindowW(None, &HSTRING::from(owner_title)) }.ok()
     });
     let mut scope = WindowScope::attach(owner, owner_title.into()).expect("attach");
-    let click = |scope: &mut WindowScope, name: &str| {
-        let element = until(name, || {
-            scope
-                .snapshot()
-                .elements
-                .into_iter()
-                .find(|element| element.role == Role::Button && element.name == name)
-        });
-        let action = Action {
-            target: element.reference,
-            operation: Operation::Invoke,
-        };
-        scope.before_action(&action, &element);
-        scope
-            .execute(&action, Route::BackgroundOnly)
-            .expect("dispatch InvokePattern");
-    };
 
     click(&mut scope, "Open dialog");
     until("the dialog opens", || {
@@ -415,6 +418,80 @@ fn the_scope_goes_back_to_the_window_when_a_followed_dialog_closes() {
             .any(|element| element.name == "Open dialog"),
         "{snapshot:?}"
     );
+}
+
+const TWO_DOCUMENTS_FIXTURE: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$note = New-Object Windows.Forms.Form
+$note.Text = 'Howl first document'
+$other = New-Object Windows.Forms.Form
+$other.Text = 'Howl second document'
+$timer = New-Object Windows.Forms.Timer
+$timer.Interval = 1
+$timer.Add_Tick({
+    $timer.Stop()
+    [void](New-Object Windows.Forms.SaveFileDialog).ShowDialog($script:asks)
+})
+$there = New-Object Windows.Forms.Button
+$there.Text = 'Save the second'
+$there.Dock = 'Top'
+$there.Add_Click({ $script:asks = $other; $timer.Start() })
+$here = New-Object Windows.Forms.Button
+$here.Text = 'Save the first'
+$here.Dock = 'Top'
+$here.Add_Click({ $script:asks = $note; $timer.Start() })
+$note.Controls.Add($there)
+$note.Controls.Add($here)
+$other.Show()
+[Windows.Forms.Application]::Run($note)
+"#;
+
+/// A Save As that another document of the same app opens is not where the click led, and
+/// Howl stays in the document it was asked about. That document's own Save As is.
+#[test]
+fn the_scope_does_not_move_to_another_documents_dialog() {
+    use howlpc::{app::driver::window::WindowScope, core::contract::Scope};
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                FindWindowW, GW_OWNER, GetWindow, IsWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
+            },
+        },
+        core::{HSTRING, w},
+    };
+
+    let _session = one_session();
+    let _window = launch(TWO_DOCUMENTS_FIXTURE);
+    let document = |title: &str| {
+        until("the fixture's documents open", || {
+            unsafe { FindWindowW(None, &HSTRING::from(title)) }.ok()
+        })
+    };
+    let note = document("Howl first document");
+    let other = document("Howl second document");
+    let save_as_of = |owner: HWND| {
+        until("Save As opens", || {
+            let dialog = unsafe { FindWindowW(w!("#32770"), w!("Save As")) }.ok()?;
+            let its_own = unsafe { GetWindow(dialog, GW_OWNER) }.ok() == Some(owner);
+            (its_own && unsafe { IsWindowVisible(dialog) }.as_bool()).then_some(dialog)
+        })
+    };
+    let mut scope = WindowScope::attach(note, "Howl first document".into()).expect("attach");
+
+    click(&mut scope, "Save the second");
+    let theirs = save_as_of(other);
+    assert_eq!(scope.follow_dialog(), None);
+    assert_eq!(scope.window(), note);
+    unsafe { PostMessageW(Some(theirs), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    until("the second document's Save As closes", || {
+        (!unsafe { IsWindow(Some(theirs)) }.as_bool()).then_some(())
+    });
+
+    click(&mut scope, "Save the first");
+    let ours = save_as_of(note);
+    assert_eq!(scope.follow_dialog().as_deref(), Some("Save As"));
+    assert_eq!(scope.window(), ours);
 }
 
 /// Ctrl+A in an editor changes only its selection, and Delete only its text: neither
