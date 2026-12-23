@@ -17863,9 +17863,11 @@ mod tests {
             (Role::Button, "Next"),
             (Role::Edit, "Note"),
             (Role::Other, "File"),
+            (Role::Checkbox, "Night"),
         ];
         rig.desk.windows[0] = Window::new("Shifts", controls, &rig.log);
         let window = &mut rig.desk.windows[0];
+        window.toggled = vec![(window.controls[7].0, Toggled::Off)];
         window.silent_clicks = shows == Shows::Nothing;
         if shows == Shows::Status {
             let status = Rc::new(RefCell::new(None));
@@ -17975,6 +17977,8 @@ mod tests {
     fn work_that_is_not_the_same_save_again_is_not_asked_about() {
         let (early, late) = (write("Early"), write("Late"));
         let copy = r#""do":"click","name":"Save copy""#;
+        let tick = r#""do":"toggle","name":"Night","to":"on""#;
+        let untick = r#""do":"toggle","name":"Night","to":"off""#;
         let next = r#""do":"click","name":"Next""#;
         let (ctrl_s, down) = (
             r#""do":"press","keys":"ctrl+s""#,
@@ -17986,6 +17990,13 @@ mod tests {
             (
                 "note Early, save, note Late, save",
                 vec![early.as_str(), SAVE, &late, SAVE, SAVE],
+                Shows::Event,
+                4,
+            ),
+            // Unticking goes back to the model once, as it undoes the first tick.
+            (
+                "tick Night, save, untick Night, save",
+                vec![tick, SAVE, untick, untick, SAVE, SAVE],
                 Shows::Event,
                 4,
             ),
