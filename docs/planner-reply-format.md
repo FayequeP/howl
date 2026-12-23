@@ -213,6 +213,18 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   written again, it plays. A new instruction or a correction lifts both. `click` and `double` with the id of a
   checkbox Howl can read are refused, since a click does not say which state is
   wanted.
+- **Where to save.** When the user's words ask to save to a full path, such as
+  `C:\...` or `\\server\...`, the latest order names the one place. That whole path may
+  go only into the file-name box of the standard Save As dialog, by what Windows
+  says of the box and not by its label; no other field may take it as text, and Save
+  may run only while the box holds it. The first action of each kind that breaks
+  this is not sent and goes back with what is wrong, naming no path; the next one
+  asks the user. Howl never fills in the path. Words that leave the place open ask
+  at once: two paths, a new name without its folder, or a later instruction Howl
+  cannot follow, which may be a correction. So does a box only labelled File name.
+  A dialog with another title than "Save As", as on Windows in another language, is
+  not recognised, so there even the right path asks and Save is not checked. A bare
+  file name, saving in place and text the user asked to type are not affected.
 - **Response is not result.** Typing, a toggle, a selection, a scroll, a focus, an
   opened or switched window and a drag between controls are seen by their own
   result. A click, a double-click, a key press and a click or drag at a point are

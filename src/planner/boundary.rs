@@ -335,6 +335,13 @@ pub trait Observer {
         false
     }
 
+    /// The file-name box of the standard Save As dialog the latest snapshot shows, and
+    /// what it holds, `None` when that cannot be read. By what Windows says of the dialog
+    /// and the box: a control that is only labelled so is none.
+    fn save_name(&mut self) -> Option<(ControlId, Option<String>)> {
+        None
+    }
+
     /// Wait a bounded time for the change `action` should cause, compared
     /// with `before`.
     fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence;

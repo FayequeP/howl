@@ -1,0 +1,313 @@
+//! Where a path the user asks to save to may go: whole, into the file-name box of the
+//! real Save As dialog, and nowhere else without a question.
+
+use howlpc::planner::{
+    Approval, Boundaries, Limits, Model, ModelError, Outcome, Prompt, Task,
+    fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, trace},
+};
+use std::collections::VecDeque;
+
+const NOTE: u32 = 3;
+const NAME: u32 = 5;
+const SAVE: u32 = 6;
+const SAVE_JUNE: &str = r"save this note to C:\w\june.txt";
+const SAVE_PLAN: &str = r"save this note to C:\w\garden plan.txt";
+const JUNE: &str = r"C:\w\june.txt";
+const JULY: &str = r"C:\w\july.txt";
+
+struct Ran {
+    outcome: Outcome,
+    questions: Vec<(String, &'static str)>,
+    prompts: Vec<String>,
+    screen: FakeScreen,
+}
+
+impl Ran {
+    /// The note, the file name and how often Save was clicked.
+    fn left(&self) -> (String, String, usize) {
+        let saves = self
+            .screen
+            .invoked()
+            .into_iter()
+            .filter(|name| *name == "Save");
+        (
+            self.screen.value(NOTE),
+            self.screen.value(NAME),
+            saves.count(),
+        )
+    }
+
+    fn asked(&self) -> usize {
+        self.questions.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Do<'a> {
+    Type(u32, &'a str),
+    Save,
+}
+use Do::{Save, Type};
+
+/// Writes one action a reply, each its own step, cancelling a step that did not finish.
+struct Planner {
+    acts: VecDeque<String>,
+    prompts: Vec<String>,
+}
+
+impl Model for Planner {
+    fn reply<'a>(
+        &'a mut self,
+        prompt: &Prompt,
+    ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+        self.prompts.push(prompt.user.clone());
+        let held: String = prompt
+            .user
+            .lines()
+            .filter_map(|line| line.strip_prefix("step ")?.split_once(' '))
+            .filter(|(_, state)| state.starts_with("failed") || state.starts_with("queued"))
+            .map(|(step, _)| format!("{{\"cancel\":{step}}}\n"))
+            .collect();
+        let (step, act) = prompt
+            .user
+            .rsplit_once("Next ids: step ")
+            .and_then(|(_, ids)| ids.trim().split_once(", act "))
+            .expect("the prompt gives the next ids");
+        let reply = match self.acts.pop_front() {
+            Some(what) => format!("{held}{{\"act\":{act},\"step\":{step},{what}}}\n"),
+            None => "{\"ask\":\"What now?\"}\n".to_owned(),
+        };
+        Box::new(std::iter::once(Ok(reply)))
+    }
+}
+
+/// Notepad with its Save As dialog, one reply for each of `acts`, each its own step.
+/// `said` are the user's later words at the given polls; there are two for each reply.
+/// Every question is refused.
+fn run(request: &str, said: &[(usize, &str)], acts: &[Do]) -> Ran {
+    run_on(request, said, acts, Approval::Declined, |screen| {
+        screen.save_name(NAME)
+    })
+}
+
+fn run_on(
+    request: &str,
+    said: &[(usize, &str)],
+    acts: &[Do],
+    answer: Approval,
+    screen: impl Fn(FakeScreen) -> FakeScreen,
+) -> Ran {
+    let trace = trace();
+    let mut model = Planner {
+        acts: acts
+            .iter()
+            .map(|act| match act {
+                Type(control, text) => {
+                    let text = serde_json::json!(text);
+                    format!(r#""do":"type","control":{control},"text":{text}"#)
+                }
+                Save => format!(r#""do":"click","control":{SAVE}"#),
+            })
+            .collect(),
+        prompts: Vec::new(),
+    };
+    let rows = [
+        (NOTE, "document", "Text editor"),
+        (NAME, "edit", "File name:"),
+        (SAVE, "button", "Save"),
+    ];
+    let screen = screen(FakeScreen::new(&trace, "Save As", &rows));
+    let mut approver = ScriptedApprover::new(&trace, &[answer; 8]);
+    let outcome = Task::new(request, Limits::default()).run(&mut Boundaries {
+        model: &mut model,
+        executor: &mut screen.clone(),
+        observer: &mut screen.clone(),
+        approver: &mut approver,
+        inbox: &mut ScriptedInbox::new(&trace, said),
+        clock: &FakeClock::default(),
+    });
+    Ran {
+        outcome,
+        questions: approver
+            .requests
+            .iter()
+            .map(|request| (request.description.clone(), request.reason()))
+            .collect(),
+        prompts: model.prompts,
+        screen,
+    }
+}
+
+fn left(note: &str, name: &str, saves: usize) -> (String, String, usize) {
+    (note.into(), name.into(), saves)
+}
+
+#[test]
+fn a_path_to_save_to_goes_back_once_then_asks_before_it_is_typed_as_text() {
+    let ran = run(SAVE_JUNE, &[], &[Type(NOTE, JUNE), Type(NOTE, JUNE)]);
+    assert_eq!(ran.left(), left("", "", 0));
+    assert_eq!(ran.asked(), 1);
+    assert!(
+        ran.questions[0].1.contains("asked to save"),
+        "{:?}",
+        ran.questions
+    );
+    assert!(matches!(ran.outcome, Outcome::Declined(_)));
+    assert!(
+        ran.prompts[1].contains("act 1 was not sent"),
+        "{}",
+        ran.prompts[1]
+    );
+}
+
+#[test]
+fn a_proposal_put_right_saves_without_a_question() {
+    let ran = run(
+        SAVE_PLAN,
+        &[],
+        &[
+            Type(NOTE, r"C:\w\garden plan.txt"),
+            Type(NAME, "garden plan.txt"),
+            Type(NAME, r"C:\w\garden plan.txt"),
+            Save,
+        ],
+    );
+    assert_eq!(ran.left(), left("", r"C:\w\garden plan.txt", 1));
+    assert_eq!(ran.asked(), 0);
+}
+
+#[test]
+fn only_the_whole_path_is_typed_as_the_file_name() {
+    for part in ["plan.txt", r"C:\w\garden", "garden plan.txt", r"C:\w"] {
+        let ran = run(SAVE_PLAN, &[], &[Type(NAME, part), Type(NAME, part)]);
+        assert_eq!(ran.left(), left("", "", 0), "{part}");
+        assert_eq!(ran.asked(), 1, "{part}");
+    }
+    for whole in [r"C:\w\garden plan.txt", r"c:\W\Garden Plan.txt"] {
+        let ran = run(SAVE_PLAN, &[], &[Type(NAME, whole), Save]);
+        assert_eq!((ran.left(), ran.asked()), (left("", whole, 1), 0));
+    }
+}
+
+#[test]
+fn a_corrected_away_path_is_neither_typed_nor_saved() {
+    let july = r"no, save it as C:\w\july.txt instead";
+    // Before the name was typed.
+    let ran = run(SAVE_JUNE, &[(2, july)], &[Type(NAME, JUNE); 3]);
+    assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1));
+    // After it was typed, while the dialog still holds it.
+    let ran = run(
+        SAVE_JUNE,
+        &[(4, july)],
+        &[Type(NAME, JUNE), Save, Save, Save],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", JUNE, 0), 1));
+    let ran = run(
+        SAVE_JUNE,
+        &[(4, july)],
+        &[Type(NAME, JUNE), Save, Save, Type(NAME, JULY), Save],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", JULY, 1), 0));
+}
+
+#[test]
+fn an_unclear_destination_asks_at_once() {
+    let ran = run(
+        SAVE_JUNE,
+        &[(4, "no, call it july.txt")],
+        &[Type(NAME, JUNE), Save, Save],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", JUNE, 0), 1));
+    let ran = run(
+        SAVE_JUNE,
+        &[(2, "no, call it july.txt")],
+        &[Type(NAME, JUNE), Type(NAME, "july.txt")],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1));
+}
+
+#[test]
+fn a_name_the_user_approved_is_not_asked_about_again_at_save() {
+    let acts = [Type(NAME, "june.txt"), Type(NAME, "june.txt"), Save];
+    let ran = run_on(SAVE_JUNE, &[], &acts, Approval::Approved, |screen| {
+        screen.save_name(NAME)
+    });
+    assert_eq!((ran.left(), ran.asked()), (left("", "june.txt", 1), 1));
+    let acts = [
+        Type(NAME, "june.txt"),
+        Type(NAME, "june.txt"),
+        Save,
+        Save,
+        Save,
+    ];
+    let july = [(6, r"no, save it as C:\w\july.txt instead")];
+    let ran = run_on(SAVE_JUNE, &july, &acts, Approval::Approved, |screen| {
+        screen.save_name(NAME)
+    });
+    let same = ran
+        .questions
+        .iter()
+        .all(|(_, why)| *why == ran.questions[0].1);
+    assert!(
+        ran.asked() == 2 && same,
+        "a correction takes the approval back"
+    );
+}
+
+#[test]
+fn a_box_only_labelled_file_name_asks_even_for_the_whole_path() {
+    let ran = run_on(
+        SAVE_JUNE,
+        &[],
+        &[Type(NAME, JUNE)],
+        Approval::Declined,
+        |screen| screen,
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1));
+}
+
+#[test]
+fn the_question_keeps_the_graver_reason_and_the_retry_names_no_path() {
+    let ran = run(SAVE_JUNE, &[], &[Type(NOTE, "a\nb")]);
+    assert_eq!(ran.questions[0].1, howlpc::planner::Impact::Send.reason());
+    let ran = run(
+        SAVE_JUNE,
+        &[],
+        &[Type(NAME, "june.txt"), Type(NAME, "june.txt")],
+    );
+    let plan = ran.prompts[1].split_once("Plan:").unwrap().1;
+    assert!(!plan.contains("june"), "{plan}");
+}
+
+#[test]
+fn what_is_not_a_place_to_save_types_as_before() {
+    for (request, control, text) in [
+        (r"type C:\w\june.txt into the note", NOTE, JUNE),
+        (r"write C:\w\june.txt in the note", NOTE, JUNE),
+        (r"put the path C:\w\june.txt in the note", NOTE, JUNE),
+        (
+            r"type C:\w\june.txt here and save it to C:\w\july.txt",
+            NOTE,
+            JUNE,
+        ),
+        (
+            r"save this to C:\w\june.txt and type Buy milk",
+            NOTE,
+            "Buy milk",
+        ),
+        (
+            r"save this to C:\w\new notes and type Buy milk",
+            NOTE,
+            "Buy milk",
+        ),
+        ("save this as june.txt", NAME, "june.txt"),
+        (r"open C:\w\june.txt", NAME, JUNE),
+        (r"go to C:\w", NAME, r"C:\w"),
+    ] {
+        let ran = run(request, &[], &[Type(control, text)]);
+        assert_eq!(ran.screen.value(control), text, "{request}");
+        assert_eq!(ran.asked(), 0, "{request}");
+    }
+    let ran = run("save my changes", &[], &[Save]);
+    assert_eq!((ran.left(), ran.asked()), (left("", "", 1), 0));
+}

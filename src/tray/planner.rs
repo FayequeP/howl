@@ -2366,6 +2366,17 @@ impl Observer for Bridge<'_, '_, '_> {
             .is_some_and(|row| row.role == Role::Other && state.desk.scope().opens_menu(row))
     }
 
+    fn save_name(&mut self) -> Option<(howlpc::planner::action::ControlId, Option<String>)> {
+        let state = &mut *self.0.borrow_mut();
+        let read = state.last.as_ref()?;
+        let scope = state.desk.scope();
+        let (&id, &at) = read
+            .refs
+            .iter()
+            .find(|(_, at)| scope.is_save_file_name(**at))?;
+        Some((id, scope.value(at)))
+    }
+
     fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
         // Only the change the action should cause counts: an event from the acted
         // control, a dialog it opened, or a window it opened. Anything else on the
@@ -4710,6 +4721,8 @@ mod tests {
         cold: Vec<TreeQuality>,
         /// Text a control already holds, by identity; every other control is empty.
         texts: Vec<(i32, String)>,
+        /// The window is a Save As dialog and the control with this name its file-name box.
+        save_name: Option<&'static str>,
         /// What each checkbox reads as, by identity; the state of every other control
         /// is unreadable.
         toggled: Vec<(i32, Toggled)>,
@@ -4781,6 +4794,7 @@ mod tests {
                 opens_menu: None,
                 cold: Vec::new(),
                 texts: Vec::new(),
+                save_name: None,
                 toggled: Vec::new(),
                 cycle: &[Toggled::Off, Toggled::On],
                 reads_for: usize::MAX,
@@ -4895,6 +4909,11 @@ mod tests {
 
         fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
             self.at(element).map(|(id, ..)| vec![*id])
+        }
+
+        fn is_save_file_name(&mut self, element: ElementRef) -> bool {
+            let name = self.at(element).map(|(_, _, name)| name.as_str());
+            name.is_some() && name == self.save_name
         }
 
         fn focus_is_password(&mut self) -> Option<bool> {
@@ -14331,6 +14350,38 @@ mod tests {
             Duration::from_millis(50),
         );
         (rig, questions)
+    }
+
+    #[test]
+    fn the_save_dialog_is_saved_only_while_its_own_box_holds_the_whole_path() {
+        for (held, box_name, questions, saves) in [
+            (r"C:\w\june.txt", Some("File name:"), 0, 1),
+            (r"C:\w\march.txt", Some("File name:"), 1, 0),
+            (r"C:\w\march.txt", None, 0, 1),
+        ] {
+            let mut rig = Rig::new();
+            let rows = [(Role::Edit, "File name:"), (Role::Button, "Save")];
+            let mut dialog = Window::new("Save As", &rows, &rig.log);
+            dialog.texts = vec![(dialog.controls[0].0, held.into())];
+            dialog.save_name = box_name;
+            rig.desk.windows[0] = dialog;
+            let save = r#"{"act":1,"step":1,"do":"click","control":2}"#;
+            let again = r#"{"act":2,"step":1,"do":"click","control":2}"#;
+            let goal = r#"{"step":1,"goal":"It is saved"}"#;
+            let after = if questions == 0 {
+                [r#"{"done":"Saved."}"#; 2]
+            } else {
+                [goal, again]
+            };
+            rig.run(
+                &mut task(r"save this to C:\w\june.txt"),
+                &mut model(&[&[goal, save], &after]),
+                false,
+                usize::MAX,
+            );
+            assert_eq!(rig.questions.len(), questions, "{held} {box_name:?}");
+            assert_eq!(rig.actions().len(), saves, "{held} {box_name:?}");
+        }
     }
 
     #[test]

@@ -86,18 +86,27 @@ pub struct ApprovalRequest {
     /// Whether Howl already did this for the same request, with nothing to show what came
     /// of it.
     pub repeats: bool,
+    /// Whether it would save somewhere other than where the user asked, or type that place
+    /// as text.
+    pub misplaced: bool,
     /// The action asked about, so a record of the answer can leave out text it types.
     pub op: Op,
 }
 
 impl ApprovalRequest {
     pub fn reason(&self) -> &'static str {
+        if self.misplaced && matches!(self.impact, Impact::Routine | Impact::Unrequested) {
+            return MISPLACED;
+        }
         match self.repeats {
             true => self.impact.repeat_reason(),
             false => self.impact.reason(),
         }
     }
 }
+
+/// The reason a misplaced destination asks for, unless the action risks something graver.
+const MISPLACED: &str = "This may not be where you asked to save: Howl expects the full path you gave, in the File name box.";
 
 const INSTALL: &[&str] = &[
     "install",
@@ -842,6 +851,7 @@ pub fn request(action: &Action, snapshot: &Snapshot, impact: Impact) -> Approval
         description: describe(action, snapshot),
         model_note: action.confirm.clone(),
         repeats: false,
+        misplaced: false,
         op: action.op.clone(),
     }
 }
@@ -849,7 +859,7 @@ pub fn request(action: &Action, snapshot: &Snapshot, impact: Impact) -> Approval
 /// Whether `text` is the user's own words: blank, or, without the quotes and
 /// brackets around it and with or without one trailing sentence mark, a whole run
 /// of one instruction, ignoring case and runs of whitespace.
-fn given(text: &str, instructions: &[String]) -> bool {
+pub(super) fn given(text: &str, instructions: &[String]) -> bool {
     let text = text.trim();
     if text.is_empty() {
         return true;
