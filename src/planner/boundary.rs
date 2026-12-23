@@ -290,10 +290,12 @@ pub struct AimEnd {
     pub click_target: bool,
 }
 
-/// What the observer saw after an action. Only `Changed` counts as progress.
+/// What the observer saw after an action. Only `Changed` and `Opened` count as progress.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Evidence {
     Changed(String),
+    /// The action opened a dialog, which the task now works in.
+    Opened(String),
     NoChange,
     Unknown,
 }
@@ -328,6 +330,18 @@ pub trait Observer {
     /// Wait a bounded time for the change `action` should cause, compared
     /// with `before`.
     fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence;
+
+    /// Whether [`Observer::pause`] can let time pass. Only then is an action held back
+    /// for another look at the screen.
+    fn can_pause(&self) -> bool {
+        false
+    }
+
+    /// Let a moment pass before the screen is read again, sending nothing. False when no
+    /// more time may pass, such as once the user stopped or corrected the task.
+    fn pause(&mut self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

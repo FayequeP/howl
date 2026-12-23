@@ -733,6 +733,9 @@ struct Read {
     table: Table,
 }
 
+/// How often the window is read again while the result of an action is not known.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+
 struct State<'d, 'p> {
     desk: &'d mut dyn Desk,
     people: People<'p>,
@@ -744,6 +747,8 @@ struct State<'d, 'p> {
     progress: String,
     /// What was seen to change after the last action.
     seen: Option<String>,
+    /// Whether that was a dialog it opened.
+    opened_dialog: bool,
     /// Where the last point action was aimed, for the planner's queue.
     aimed: Option<Aim>,
     /// The window and end of every point action this task aimed, as in [`Aim`].
@@ -1133,6 +1138,21 @@ impl State<'_, '_> {
         table
     }
 
+    /// Let `time` pass. False when the user stopped or corrected the task before then.
+    fn rest(&self, time: Duration) -> bool {
+        let deadline = Instant::now() + time;
+        loop {
+            if Instant::now() >= deadline {
+                return true;
+            }
+            if self.stopped() || self.corrections.waiting() {
+                return false;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(left.min(Duration::from_millis(25)));
+        }
+    }
+
     /// Show a window-level action for the outline's second, or until the user picks Go
     /// or Skip in preview.
     fn show(&mut self, text: String) -> Proceed {
@@ -1519,6 +1539,7 @@ impl State<'_, '_> {
             .filter(|(act, _)| *act == action.id)
             .map(|(_, impact)| impact);
         self.seen = None;
+        self.opened_dialog = false;
         self.aimed = None;
         if self.stopped() {
             return Execution::Failed(STOPPED_BY_USER.into());
@@ -1646,22 +1667,17 @@ impl State<'_, '_> {
                 if let Some(held_back) = held_back(shown) {
                     return held_back;
                 }
-                let deadline = Instant::now() + Duration::from_millis(u64::from(*ms));
-                loop {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
+                if !self.rest(Duration::from_millis(u64::from(*ms))) {
                     if self.stopped() {
                         return (
                             Execution::Failed(STOPPED_BY_USER.into()),
                             Some(StepOutcome::Stopped),
                         );
                     }
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    std::thread::sleep(left.min(Duration::from_millis(25)));
+                    // As in [`State::show_at`]: a correction ends the wait, which goes back
+                    // to the model with it.
+                    self.corrected.set(true);
+                    return (Execution::Failed(STOPPED_BY_USER.into()), None);
                 }
                 self.seen = Some(format!("waited {ms} ms"));
                 (
@@ -1978,6 +1994,7 @@ impl State<'_, '_> {
             .unwrap_or_default();
         match report.outcome {
             StepOutcome::Completed(verification) => {
+                self.opened_dialog = report.dialog.is_some();
                 self.seen = match (&report.dialog, verification) {
                     (Some(title), _) => Some(format!("the dialog \"{title}\" opened")),
                     (None, Verification::Verified) => Some(match typed_text {
@@ -2316,10 +2333,21 @@ impl Observer for Bridge<'_, '_, '_> {
         // Only the change the action should cause counts: an event from the acted
         // control, a dialog it opened, or a window it opened. Anything else on the
         // screen, such as a clock, is no proof.
-        match self.0.borrow_mut().seen.take() {
+        let mut state = self.0.borrow_mut();
+        match state.seen.take() {
+            Some(seen) if state.opened_dialog => Evidence::Opened(seen),
             Some(seen) => Evidence::Changed(seen),
             None => Evidence::NoChange,
         }
+    }
+
+    fn can_pause(&self) -> bool {
+        true
+    }
+
+    fn pause(&mut self) -> bool {
+        let state = self.0.borrow();
+        state.rest(LOOK_AGAIN)
     }
 }
 
@@ -2519,8 +2547,11 @@ pub struct Ended {
     pub reply: Option<&'static str>,
     /// The task stopped before a step that needs the user's screen.
     pub needs_screen: bool,
-    /// The app the user corrected the task in, when it ended with that app still in
-    /// front. The run view offers a preference for it only if the run is done.
+    /// Every action was seen to work, though what came of a click may not be known.
+    pub carried_out: bool,
+    /// The app the user corrected the task in, when it was carried out and ended with
+    /// that app still in front. The run view offers a preference for it only if the
+    /// model said the task is done.
     pub teaches: Option<String>,
 }
 
@@ -3446,6 +3477,7 @@ pub fn run(
         approved: None,
         progress: "Step 1".into(),
         seen: None,
+        opened_dialog: false,
         aimed: None,
         pointed: std::mem::take(&mut planned.pointed),
         launched: None,
@@ -3563,7 +3595,7 @@ pub fn run(
     };
     ended.answer = ended.answer.as_deref().map(mask);
     ended.teaches = program
-        .filter(|_| !planned.corrected_in.is_empty())
+        .filter(|_| ended.carried_out && !planned.corrected_in.is_empty())
         .and_then(|program| notes::one_app(&program))
         .filter(|app| {
             planned
@@ -3736,13 +3768,21 @@ fn ended(
     // A point action sent with no change seen, or held and never sent, stays unconfirmed,
     // even if its step was cancelled afterwards, unless a later action of its step had a
     // confirmed effect. So does the last action sent, of any kind, when it showed no change
-    // or failed once sent, and a point action no screenshot shown to the model showed since.
+    // or failed once sent, a click or key press like that nothing settled since, and a
+    // point action no screenshot shown to the model showed since.
     let mut named = Vec::new();
     let mut unconfirmed = Vec::new();
     // A point action that was held back and never sent: "Sent, but not confirmed"
     // would be false about it.
     let mut unsent = false;
-    for act in queue.unconfirmed_points().chain(queue.unproven_last()) {
+    let silent = queue.unresolved().rfind(|act| {
+        !matches!(act.state, ActState::Verified(_)) && !matches!(act.action.op, Op::Point { .. })
+    });
+    for act in queue
+        .unconfirmed_points()
+        .chain(queue.unproven_last())
+        .chain(silent)
+    {
         if named.contains(&act.action.id) {
             continue;
         }
@@ -3766,6 +3806,16 @@ fn ended(
             act.action.op.verb(),
             act.action.step
         ));
+    }
+    let carried_out = unconfirmed.is_empty();
+    if carried_out && let Some(act) = queue.unresolved().next_back() {
+        let (verb, step) = (act.action.op.verb(), act.action.step);
+        // The dialog's title stays out: it may hold private text no masker knows.
+        unconfirmed.push(if act.opened {
+            format!("Howl saw the {verb} in step {step} open a dialog, not whether that is all you asked for")
+        } else {
+            format!("Howl saw the {verb} in step {step} respond, not what came of it")
+        });
     }
     let progress = match done {
         1 => "1 step done.".to_owned(),
@@ -3929,6 +3979,7 @@ fn ended(
         note,
         reply,
         needs_screen,
+        carried_out,
         teaches: None,
     }
 }
@@ -4553,6 +4604,20 @@ mod tests {
 
     type Log = Rc<RefCell<Vec<String>>>;
 
+    /// A fresh task that reads the screen again only once after an action, so a test
+    /// waits only when it is about the watch.
+    fn task(instruction: &str) -> PlanTask {
+        watching(instruction, Duration::ZERO)
+    }
+
+    fn watching(instruction: &str, watch: Duration) -> PlanTask {
+        let limits = Limits {
+            watch,
+            ..Limits::default()
+        };
+        task_within(instruction, limits)
+    }
+
     /// A window that changes what it is told to and reports each change as an event.
     /// Its element references are positions in the latest read, as UI Automation's are;
     /// each control also has an identity that stays with it.
@@ -4567,6 +4632,12 @@ mod tests {
         log: Log,
         /// Report no event for any action.
         silent: bool,
+        /// Report no event for a click.
+        silent_clicks: bool,
+        /// Clicking the first named control opens a dialog with this title, followed as
+        /// the live window's is.
+        dialog: Option<(&'static str, &'static str)>,
+        opened: Option<String>,
         /// A label that changes at every read, like a clock.
         clock: Option<u32>,
         /// Remove the first control after the first action.
@@ -4631,6 +4702,9 @@ mod tests {
                 pending: Vec::new(),
                 log: log.clone(),
                 silent: false,
+                silent_clicks: false,
+                dialog: None,
+                opened: None,
                 clock: None,
                 remove_first_after_action: false,
                 menu: None,
@@ -4824,10 +4898,21 @@ mod tests {
                 source: action.target,
                 kind,
             };
-            if !self.silent {
+            if let Some((_, title)) = self
+                .dialog
+                .take_if(|(opener, _)| kind == ChangeKind::Invoked && *opener == name)
+            {
+                self.title = title.into();
+                self.opened = Some(title.into());
+            }
+            if !self.silent && !(self.silent_clicks && kind == ChangeKind::Invoked) {
                 self.pending.push(expected);
             }
             Ok(Receipt { expected })
+        }
+
+        fn follow_dialog(&mut self) -> Option<String> {
+            self.opened.take()
         }
 
         fn title(&mut self) -> Option<String> {
@@ -6054,7 +6139,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -6092,7 +6177,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -6253,7 +6338,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -6384,7 +6469,12 @@ mod tests {
                 );
                 assert_eq!(
                     ended.result.outcome,
-                    StepOutcome::Completed(Verification::Verified),
+                    StepOutcome::Completed(if poll == 3 {
+                        Verification::Verified
+                    } else {
+                        // Clear only responded.
+                        Verification::Unknown
+                    }),
                     "{case}"
                 );
                 for field in ["into Name", "into Email"] {
@@ -7026,7 +7116,7 @@ mod tests {
         let ended = rig.run(&mut task("draw a square"), &mut model, true, usize::MAX);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -8860,8 +8950,7 @@ mod tests {
             let ended = rig.run(&mut plan, &mut second, true, usize::MAX);
             assert!(pointed(&rig), "{retry}");
             assert_eq!(
-                ended.result.outcome == StepOutcome::Completed(Verification::Verified),
-                verified,
+                ended.carried_out, verified,
                 "{retry}: {}",
                 ended.result.message
             );
@@ -8921,8 +9010,7 @@ mod tests {
             let ended = rig.run(&mut plan, &mut second, true, usize::MAX);
             assert!(pointed(&rig), "{retry}");
             assert_eq!(
-                ended.result.outcome == StepOutcome::Completed(Verification::Verified),
-                verified,
+                ended.carried_out, verified,
                 "{retry}: {}",
                 ended.result.message
             );
@@ -9253,7 +9341,10 @@ mod tests {
             usize::MAX,
         );
         assert!(model.prompts[3].image.is_some());
-        assert_eq!(ended.result.message, "Done: Painted it blue.");
+        assert_eq!(
+            ended.result.message,
+            "Not confirmed: Howl saw the click in step 2 respond, not what came of it. The model says: Painted it blue."
+        );
     }
 
     #[test]
@@ -9305,7 +9396,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -9396,12 +9487,7 @@ mod tests {
                     .is_some_and(|image| image.zoomed),
                 "{name}"
             );
-            assert_eq!(
-                ended.result.message == "Done: Painted it blue.",
-                done,
-                "{name}: {}",
-                ended.result.message
-            );
+            assert_eq!(ended.carried_out, done, "{name}: {}", ended.result.message);
         }
     }
 
@@ -9485,7 +9571,8 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                ended.result.message, "Done: Painted the square red.",
+                ended.result.message,
+                "Not confirmed: Howl saw the click in step 3 respond, not what came of it. The model says: Painted the square red.",
                 "{name}"
             );
         }
@@ -9691,7 +9778,7 @@ mod tests {
             ],
             &[
                 r#"{"step":1,"goal":"Focus the Name field"}"#,
-                r#"{"act":2,"step":1,"do":"click","control":1}"#,
+                r#"{"act":2,"step":1,"do":"focus","control":1}"#,
             ],
             &[r#"{"done":"Selected Name."}"#],
         ]);
@@ -9701,7 +9788,7 @@ mod tests {
             true,
             usize::MAX,
         );
-        assert_eq!(rig.actions(), ["press Tab", "click Name"]);
+        assert_eq!(rig.actions(), ["press Tab", "focus Name"]);
         assert_eq!(
             ended.result.outcome,
             StepOutcome::Completed(Verification::Verified)
@@ -11167,11 +11254,11 @@ mod tests {
         );
         assert_eq!(
             result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
         assert_eq!(
             result.message,
-            "Done: Typed the text and turned on Word Wrap."
+            "Not confirmed: Howl saw the click in step 3 respond, not what came of it. The model says: Typed the text and turned on Word Wrap."
         );
     }
 
@@ -11551,7 +11638,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
     }
 
@@ -11854,7 +11941,7 @@ mod tests {
         assert_eq!(rig.actions(), ["click Delete"]);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
     }
 
@@ -11904,7 +11991,7 @@ mod tests {
         assert_eq!(rig.actions(), ["click Delete"]);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
     }
 
@@ -12009,7 +12096,7 @@ mod tests {
         assert_eq!(rig.actions(), ["click Clear"]);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -12032,7 +12119,7 @@ mod tests {
         assert_eq!(rig.actions(), ["click Clear"]);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -12106,7 +12193,7 @@ mod tests {
         assert_eq!(rig.actions(), ["click Delete"]);
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
     }
 
@@ -14402,7 +14489,7 @@ mod tests {
             let ended = rig.run(&mut { planned }, &mut model, true, usize::MAX);
             assert_eq!(
                 ended.result.outcome,
-                StepOutcome::Completed(Verification::Verified),
+                StepOutcome::Completed(Verification::Unknown),
                 "{}",
                 ended.result.message
             );
@@ -14742,7 +14829,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
 
         let lines = rig.log_lines();
@@ -15539,7 +15626,7 @@ mod tests {
         );
         assert_eq!(
             end.result.outcome,
-            StepOutcome::Completed(Verification::Verified)
+            StepOutcome::Completed(Verification::Unknown)
         );
         assert!(script.prompts[0].user.contains(CAPTION));
         let lines = rig.log_lines();
@@ -16976,7 +17063,7 @@ mod tests {
         );
         assert_eq!(
             ended.result.outcome,
-            StepOutcome::Completed(Verification::Verified),
+            StepOutcome::Completed(Verification::Unknown),
             "{}",
             ended.result.message
         );
@@ -17041,6 +17128,755 @@ mod tests {
             "{}",
             ended.result.message
         );
+    }
+
+    /// A window whose button starts work that lands later, as `status` says.
+    fn exporting() -> (Rig, Rc<RefCell<Option<Live>>>) {
+        let mut rig = Rig::new();
+        let controls = &[
+            (Role::Button, "Export"),
+            (Role::Other, "Idle"),
+            (Role::Edit, "Name"),
+        ];
+        rig.desk.windows[0] = Window::new("Reports", controls, &rig.log);
+        let status = Rc::new(RefCell::new(None));
+        let id = rig.desk.windows[0].controls[1].0;
+        rig.desk.windows[0].live = Some((id, status.clone()));
+        (rig, status)
+    }
+
+    const EXPORT: &[&str] = &[
+        r#"{"step":1,"goal":"The report is exported"}"#,
+        r#"{"act":1,"step":1,"do":"click","control":1}"#,
+    ];
+
+    /// A model whose window's status changes right before the given replies, 1-based.
+    struct Landing {
+        inner: ScriptedModel,
+        status: Rc<RefCell<Option<Live>>>,
+        changes: Vec<(usize, &'static str)>,
+    }
+
+    impl Model for Landing {
+        fn reply<'a>(
+            &'a mut self,
+            prompt: &Prompt,
+        ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+            let reply = self.inner.prompts.len() + 1;
+            for (at, text) in &self.changes {
+                if *at == reply {
+                    *self.status.borrow_mut() = Some(Live::Renamed((*text).into()));
+                }
+            }
+            self.inner.reply(prompt)
+        }
+    }
+
+    #[test]
+    fn a_done_after_a_click_that_only_responded_is_not_confirmed() {
+        // The same reply and the same response, whatever the window says came of it: still
+        // running, failed, or finished. Howl cannot tell which, so it certifies none.
+        for status in ["Exporting, not finished", "Failed", "Finished"] {
+            let (mut rig, live) = exporting();
+            let mut model = Landing {
+                inner: model(&[EXPORT, &[r#"{"done":"Exported the report."}"#]]),
+                status: live,
+                changes: vec![(1, status)],
+            };
+            let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions(), ["click Export"], "{status}");
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(Verification::Unknown),
+                "{status}: {}",
+                ended.result.message
+            );
+            assert_eq!(
+                ended.result.message,
+                "Not confirmed: Howl saw the click in step 1 respond, not what came of it. The model says: Exported the report."
+            );
+            assert_eq!(ended.reply, Some(reply_speech::UNCONFIRMED));
+        }
+    }
+
+    #[test]
+    fn a_later_result_of_another_action_does_not_confirm_a_click() {
+        for (later, happened) in [
+            (r#""do":"wait","ms":1"#, None),
+            (
+                r#""do":"type","control":3,"text":"Asha""#,
+                Some("type \"Asha\" into Name"),
+            ),
+        ] {
+            let (mut rig, _) = exporting();
+            let act = format!(r#"{{"act":2,"step":2,{later}}}"#);
+            let mut model = model(&[
+                EXPORT,
+                &[r#"{"step":2,"goal":"The rest is done"}"#, &act],
+                &[r#"{"done":"Exported the report."}"#],
+            ]);
+            let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            let expected: Vec<_> = ["click Export"].into_iter().chain(happened).collect();
+            assert_eq!(rig.actions(), expected);
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(Verification::Unknown),
+                "{later}: {}",
+                ended.result.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_howl_read_back_itself_is_done_at_once() {
+        let (mut rig, _) = exporting();
+        let mut model = model(&[&[
+            r#"{"step":1,"goal":"Name is Asha"}"#,
+            r#"{"act":1,"step":1,"do":"type","control":3,"text":"Asha"}"#,
+            r#"{"done":"Filled in the name."}"#,
+        ]]);
+        let ended = rig.run(&mut task("type Asha"), &mut model, true, usize::MAX);
+        assert_eq!(ended.result.message, "Done: Filled in the name.");
+        assert_eq!(model.prompts.len(), 1);
+    }
+
+    #[test]
+    fn a_wait_shows_the_model_a_late_result_without_clicking_again() {
+        let (mut rig, live) = exporting();
+        let wait = [
+            r#"{"step":2,"goal":"The export has landed"}"#,
+            r#"{"act":2,"step":2,"do":"wait","ms":1}"#,
+        ];
+        let mut model = Landing {
+            inner: model(&[EXPORT, &wait, &[r#"{"done":"Exported the report."}"#]]),
+            status: live,
+            changes: vec![(1, "Exporting, not finished"), (2, "Finished")],
+        };
+        let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+        let prompts = &model.inner.prompts;
+        assert!(prompts[1].user.contains("Exporting, not finished"));
+        assert!(
+            prompts[1]
+                .user
+                .contains("step 1 played (\"Export\" responded, result not checked)"),
+            "the plan does not call it done: {}",
+            prompts[1].user
+        );
+        assert!(prompts[2].user.contains("|Finished"));
+        assert_eq!(rig.actions(), ["click Export"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+    }
+
+    const TYPE_NAME: &[&str] = &[
+        r#"{"step":2,"goal":"Name is Asha"}"#,
+        r#"{"act":2,"step":2,"do":"type","control":3,"text":"Asha"}"#,
+    ];
+
+    fn outcome_of(rig: &mut Rig, instruction: &str, replies: &[&[&str]]) -> (Verification, String) {
+        let ended = rig.run(
+            &mut task(instruction),
+            &mut model(replies),
+            true,
+            usize::MAX,
+        );
+        match ended.result.outcome {
+            StepOutcome::Completed(verification) => (verification, ended.result.message),
+            other => panic!("{other:?}: {}", ended.result.message),
+        }
+    }
+
+    #[test]
+    fn a_click_that_opened_a_dialog_says_so_without_its_title() {
+        for silent in [true, false] {
+            let (mut rig, _) = exporting();
+            rig.desk.windows[0].silent_clicks = silent;
+            rig.desk.windows[0].dialog = Some(("Export", "Payroll for Asha"));
+            let mut model = model(&[EXPORT, &[r#"{"done":"Exported the report."}"#]]);
+            let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            assert!(
+                model.prompts[1]
+                    .user
+                    .contains("step 1 played (the dialog \"Payroll for Asha\" opened):"),
+                "{}",
+                model.prompts[1].user
+            );
+            assert_eq!(
+                ended.result.message,
+                "Not confirmed: Howl saw the click in step 1 open a dialog, not whether that is all you asked for. The model says: Exported the report."
+            );
+        }
+    }
+
+    #[test]
+    fn text_read_back_settles_only_a_click_on_its_own_field() {
+        let done: &[&str] = &[r#"{"done":"Name is Asha."}"#];
+        for (control, silent, verified) in [
+            (3, false, true),
+            (3, true, true),
+            (1, false, false),
+            (1, true, false),
+        ] {
+            let (mut rig, _) = exporting();
+            rig.desk.windows[0].silent_clicks = silent;
+            let click = format!(r#"{{"act":1,"step":1,"do":"click","control":{control}}}"#);
+            let first = [r#"{"step":1,"goal":"First"}"#, click.as_str()];
+            let mut second = TYPE_NAME.to_vec();
+            if silent {
+                second.insert(0, r#"{"cancel":1}"#);
+            }
+            let (verification, message) =
+                outcome_of(&mut rig, "type Asha", &[&first, &second, done]);
+            assert_eq!(rig.actions().len(), 2);
+            assert_eq!(
+                verification == Verification::Verified,
+                verified,
+                "control {control}, silent {silent}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_typed_before_a_click_on_its_field_does_not_settle_the_click() {
+        let (mut rig, _) = exporting();
+        let (verification, message) = outcome_of(
+            &mut rig,
+            "type Asha",
+            &[
+                TYPE_NAME,
+                &[
+                    r#"{"step":3,"goal":"Clicked"}"#,
+                    r#"{"act":3,"step":3,"do":"click","control":3}"#,
+                ],
+                &[r#"{"done":"Name is Asha."}"#],
+            ],
+        );
+        assert_eq!(verification, Verification::Unknown, "{message}");
+    }
+
+    #[test]
+    fn a_sent_action_nothing_showed_outlives_its_cancelled_or_rewritten_step() {
+        let rewritten: &[&str] = &[
+            r#"{"step":1,"goal":"Name is Asha"}"#,
+            r#"{"act":2,"step":1,"do":"type","control":3,"text":"Asha"}"#,
+        ];
+        let cancelled = [&[r#"{"cancel":1}"#], TYPE_NAME].concat();
+        for (what, verb) in [
+            (r#""do":"click","control":1"#, "click"),
+            (r#""do":"press","keys":"ctrl+s""#, "press"),
+        ] {
+            for second in [cancelled.as_slice(), rewritten] {
+                let (mut rig, _) = exporting();
+                rig.desk.windows[0].silent_clicks = true;
+                let act = format!(r#"{{"act":1,"step":1,{what}}}"#);
+                let (verification, message) = outcome_of(
+                    &mut rig,
+                    "export and type Asha",
+                    &[
+                        &[r#"{"step":1,"goal":"Exported"}"#, &act],
+                        second,
+                        &[r#"{"done":"Exported it."}"#],
+                    ],
+                );
+                assert_eq!(rig.actions().len(), 2);
+                assert_eq!(verification, Verification::Unknown);
+                assert_eq!(
+                    message,
+                    format!(
+                        "Not confirmed: Howl saw no change after the {verb} in step 1. The model says: Exported it."
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_that_only_moves_the_focus_leaves_typed_text_done() {
+        for seen in [true, false] {
+            let (mut rig, _) = exporting();
+            rig.desk.press_changes = seen;
+            let mut second = TYPE_NAME.to_vec();
+            if !seen {
+                second.insert(0, r#"{"cancel":1}"#);
+            }
+            let (verification, message) = outcome_of(
+                &mut rig,
+                "type Asha",
+                &[
+                    &[
+                        r#"{"step":1,"goal":"Name has the focus"}"#,
+                        r#"{"act":1,"step":1,"do":"press","keys":"tab"}"#,
+                    ],
+                    &second,
+                    &[r#"{"done":"Name is Asha."}"#],
+                ],
+            );
+            assert_eq!(verification, Verification::Verified, "{seen}: {message}");
+        }
+    }
+
+    #[test]
+    fn an_action_a_correction_or_a_refusal_kept_from_being_sent_is_not_held_against_the_task() {
+        let done: &[&str] = &[r#"{"done":"Name is Asha."}"#];
+        let second = [&[r#"{"cancel":1}"#], TYPE_NAME].concat();
+        for corrected in [true, false] {
+            let (mut rig, _) = exporting();
+            let line = CorrectionLine::default();
+            if corrected {
+                rig.correction = Some((line.clone(), 1, "no, only type Asha".into()));
+            } else {
+                rig.desk.windows[0].refuses = Some("Export");
+            }
+            let ended = rig.run_inbox(
+                &mut task("export the report"),
+                &mut model(&[EXPORT, &second, done]),
+                Answer::Approved,
+                usize::MAX,
+                &mut line.clone(),
+                &line,
+            );
+            assert_eq!(rig.actions(), ["type \"Asha\" into Name"]);
+            assert_eq!(ended.result.message, "Done: Name is Asha.");
+        }
+    }
+
+    #[test]
+    fn a_done_too_early_gets_one_more_look_when_the_window_changes() {
+        let (mut rig, status) = exporting();
+        let done: &[&str] = &[r#"{"done":"Exported the report."}"#];
+        let mut model = Landing {
+            inner: model(&[EXPORT, done, done]),
+            status,
+            changes: vec![(2, "Finished")],
+        };
+        let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+        let prompts = &model.inner.prompts;
+        assert!(!prompts[1].user.contains("|Finished"));
+        assert!(prompts[2].user.contains("|Finished"));
+        assert!(
+            prompts[2]
+                .user
+                .contains("the screen changed after you looked")
+        );
+        assert_eq!(rig.actions(), ["click Export"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "a changed window proves nothing"
+        );
+    }
+
+    #[test]
+    fn a_done_after_a_click_is_watched_for_a_bounded_time_and_typed_text_not_at_all() {
+        let watch = Duration::from_millis(600);
+        let done: &[&str] = &[r#"{"done":"Finished."}"#];
+        for (first, watched) in [(EXPORT, true), (TYPE_NAME, false)] {
+            let (mut rig, _) = exporting();
+            let mut model = model(&[first, done]);
+            let began = Instant::now();
+            rig.run(&mut watching("do it", watch), &mut model, true, usize::MAX);
+            assert_eq!(began.elapsed() >= watch, watched);
+            assert!(began.elapsed() < Duration::from_secs(5));
+            assert_eq!(model.prompts.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_repeat_of_an_action_whose_result_is_unknown_goes_back_to_the_model_once() {
+        let again: &[&str] = &[
+            r#"{"step":2,"goal":"The report is exported"}"#,
+            r#"{"act":2,"step":2,"do":"click","control":1}"#,
+        ];
+        let meant: &[&str] = &[
+            r#"{"step":2,"goal":"Exported twice"}"#,
+            r#"{"act":3,"step":2,"do":"click","control":1}"#,
+        ];
+        let third: &[&str] = &[
+            r#"{"step":3,"goal":"Exported three times"}"#,
+            r#"{"act":4,"step":3,"do":"click","control":1}"#,
+        ];
+        let done: &[&str] = &[r#"{"done":"Exported."}"#];
+        let left: &[&str] = &[r#"{"cancel":2}"#, r#"{"done":"Exported."}"#];
+        for (replies, clicks) in [
+            (vec![EXPORT, again, left], 1),
+            (vec![EXPORT, again, meant, third, done], 3),
+        ] {
+            let (mut rig, _) = exporting();
+            let mut model = model(&replies);
+            let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions().len(), clicks, "{}", ended.result.message);
+            assert!(
+                model.prompts[2]
+                    .user
+                    .contains("its result is not known yet")
+            );
+            assert_eq!(
+                ended.result.outcome,
+                StepOutcome::Completed(Verification::Unknown)
+            );
+        }
+    }
+
+    /// A second click on Export, by its id or its name, however the model plans it.
+    const REPEATS: [&[&str]; 4] = [
+        &[
+            r#"{"step":1,"goal":"The report is exported"}"#,
+            r#"{"act":2,"step":1,"do":"click","control":1}"#,
+        ],
+        &[
+            r#"{"step":1,"goal":"The report is exported"}"#,
+            r#"{"act":2,"step":1,"do":"click","name":"Export"}"#,
+        ],
+        &[
+            r#"{"cancel":1}"#,
+            r#"{"step":2,"goal":"The report is exported"}"#,
+            r#"{"act":2,"step":2,"do":"click","control":1}"#,
+        ],
+        &[
+            r#"{"cancel":1}"#,
+            r#"{"step":2,"goal":"The report is exported"}"#,
+            r#"{"act":2,"step":2,"do":"click","name":"Export"}"#,
+        ],
+    ];
+
+    #[test]
+    fn a_click_that_showed_nothing_is_not_sent_again_before_the_model_looks() {
+        for repeat in REPEATS {
+            for (landed, slow) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (mut rig, status) = exporting();
+                rig.desk.windows[0].silent_clicks = true;
+                let left: &[&str] = &[
+                    r#"{"cancel":1}"#,
+                    r#"{"step":2,"goal":"Nothing more"}"#,
+                    r#"{"cancel":2}"#,
+                    r#"{"done":"Exported."}"#,
+                ];
+                let mut model = Landing {
+                    inner: model(&[EXPORT, repeat, left]),
+                    status,
+                    changes: if landed {
+                        vec![(2, "Finished")]
+                    } else {
+                        vec![]
+                    },
+                };
+                // Whether the watch is over when the repeat comes or still to run.
+                let watch = Duration::from_millis(if slow { 0 } else { 300 });
+                let mut planned = watching("export the report once", watch);
+                rig.run(&mut planned, &mut model, true, usize::MAX);
+                let prompt = &model.inner.prompts[2].user;
+                assert_eq!(rig.actions(), ["click Export"], "{repeat:?}");
+                assert!(prompt.contains("its result is not known yet"), "{prompt}");
+                assert_eq!(prompt.contains("|Finished"), landed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_named_a_second_way_is_still_the_same_target() {
+        let act = |act: u32, target: &str| {
+            [
+                format!(r#"{{"step":{act},"goal":"Go on"}}"#),
+                format!(r#"{{"act":{act},"step":{act},"do":"click",{target}}}"#),
+            ]
+        };
+        let (id, name) = (r#""control":1"#, r#""name":"Export""#);
+        for (first, second, sent) in [
+            (id, name, vec!["click Export"]),
+            (name, id, vec!["click Export"]),
+            (name, name, vec!["click Export"]),
+            (
+                id,
+                r#""name":"Preview""#,
+                vec!["click Export", "click Preview"],
+            ),
+        ] {
+            let mut rig = Rig::new();
+            let buttons = &[(Role::Button, "Export"), (Role::Button, "Preview")];
+            rig.desk.windows[0] = Window::new("Reports", buttons, &rig.log);
+            let (first, second) = (act(1, first), act(2, second));
+            let held = sent.len() == 1;
+            let done = r#"{"done":"Finished."}"#;
+            let last: &[&str] = if held {
+                &[r#"{"cancel":2}"#, done]
+            } else {
+                &[done]
+            };
+            let mut model = model(&[
+                &[first[0].as_str(), &first[1]],
+                &[second[0].as_str(), &second[1]],
+                last,
+            ]);
+            rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions(), sent);
+            assert_eq!(
+                model.prompts[2]
+                    .user
+                    .contains("its result is not known yet"),
+                held
+            );
+        }
+    }
+
+    #[test]
+    fn a_click_two_buttons_answer_to_goes_to_neither() {
+        let mut rig = Rig::new();
+        let buttons = &[(Role::Button, "Export"), (Role::Button, "Export")];
+        rig.desk.windows[0] = Window::new("Reports", buttons, &rig.log);
+        let named: &[&str] = &[
+            r#"{"step":2,"goal":"The other one"}"#,
+            r#"{"act":2,"step":2,"do":"click","name":"Export"}"#,
+        ];
+        let by_id: &[&str] = &[
+            r#"{"step":2,"goal":"The other one"}"#,
+            r#"{"act":3,"step":2,"do":"click","control":2}"#,
+        ];
+        let done: &[&str] = &[r#"{"done":"Exported both."}"#];
+        let mut model = model(&[EXPORT, named, by_id, done]);
+        rig.run(&mut task("export both"), &mut model, true, usize::MAX);
+        assert!(model.prompts[2].user.contains("2 controls are named"));
+        assert_eq!(rig.actions().len(), 2, "the other Export plays at once");
+        assert_eq!(model.prompts.len(), 4);
+    }
+
+    #[test]
+    fn a_click_that_showed_nothing_is_retried_after_one_look_until_the_repeat_guard() {
+        let retry = |act: u32| {
+            [
+                r#"{"step":1,"goal":"The report is exported"}"#.to_owned(),
+                format!(r#"{{"act":{act},"step":1,"do":"click","control":1}}"#),
+            ]
+        };
+        // On a screen that stays the same the guard stops the third try; where each reply
+        // finds something new, as on a page that turns late, the retries go on.
+        for (changes, sent, prompts) in [
+            (vec![], 2, 4),
+            (vec![(2, "Page 1 of a"), (3, "b"), (4, "c"), (5, "d")], 4, 6),
+        ] {
+            let (mut rig, status) = exporting();
+            rig.desk.windows[0].silent_clicks = true;
+            let replies: Vec<_> = (1..=5).map(retry).collect();
+            let replies: Vec<Vec<&str>> = replies
+                .iter()
+                .map(|lines| lines.iter().map(String::as_str).collect())
+                .collect();
+            let mut lines: Vec<&[&str]> = replies.iter().map(Vec::as_slice).collect();
+            lines.push(&[r#"{"ask":"Export does nothing. What now?"}"#]);
+            let mut model = Landing {
+                inner: model(&lines),
+                status,
+                changes,
+            };
+            let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions().len(), sent, "{}", ended.result.message);
+            assert_eq!(model.inner.prompts.len(), prompts);
+        }
+    }
+
+    #[test]
+    fn a_key_that_moves_one_step_is_pressed_again_without_a_look_and_a_save_is_not() {
+        for (keys, sent) in [
+            ("down", 2),
+            ("shift+tab", 2),
+            ("ctrl+s", 1),
+            ("alt+left", 1),
+        ] {
+            for seen in [false, true] {
+                let (mut rig, _) = exporting();
+                rig.desk.press_changes = seen;
+                let press = |act: u32| {
+                    format!(r#"{{"act":{act},"step":{act},"do":"press","keys":"{keys}"}}"#)
+                };
+                let (first, second) = (press(1), press(2));
+                let mut again = vec![r#"{"step":2,"goal":"One further"}"#, &second];
+                if !seen {
+                    again.insert(0, r#"{"cancel":1}"#);
+                }
+                let mut model = model(&[
+                    &[r#"{"step":1,"goal":"One further"}"#, &first],
+                    &again,
+                    &[r#"{"cancel":2}"#, r#"{"ask":"Which one?"}"#],
+                ]);
+                rig.run(&mut task("move on"), &mut model, true, usize::MAX);
+                assert_eq!(rig.actions().len(), sent, "{keys}, seen {seen}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_refused_before_it_was_sent_is_retried_without_a_look() {
+        let (mut rig, _) = exporting();
+        rig.desk.windows[0].refuses = Some("Export");
+        let tries = Rc::new(Cell::new(0));
+        let counted = tries.clone();
+        rig.desk.windows[0].at_action = Some(Rc::new(move || counted.set(counted.get() + 1)));
+        let left: &[&str] = &[r#"{"cancel":1}"#, r#"{"ask":"Export is refused."}"#];
+        let mut model = model(&[EXPORT, REPEATS[0], left]);
+        rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+        assert_eq!(tries.get(), 2);
+        assert!(rig.actions().is_empty());
+        assert!(
+            !model.prompts[2]
+                .user
+                .contains("its result is not known yet")
+        );
+    }
+
+    #[test]
+    fn repeats_planned_together_play_at_once() {
+        let (mut rig, _) = exporting();
+        let twice = [
+            EXPORT,
+            &[
+                r#"{"step":2,"goal":"Exported twice"}"#,
+                r#"{"act":2,"step":2,"do":"click","control":1}"#,
+            ],
+        ]
+        .concat();
+        let mut model = model(&[&twice, &[r#"{"done":"Exported twice."}"#]]);
+        rig.run(&mut task("export twice"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["click Export", "click Export"]);
+        assert_eq!(model.prompts.len(), 2);
+    }
+
+    #[test]
+    fn leaving_the_window_waits_for_a_look_only_when_something_new_shows() {
+        let switch: &[&str] = &[
+            r#"{"step":2,"goal":"The other window is in front"}"#,
+            r#"{"act":2,"step":2,"do":"switch","window":"Other"}"#,
+        ];
+        let left: &[&str] = &[r#"{"cancel":2}"#, r#"{"done":"Exported."}"#];
+        let done: &[&str] = &[r#"{"done":"Exported and switched."}"#];
+        for (lands, silent) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (mut rig, status) = exporting();
+            rig.desk.windows[0].silent_clicks = silent;
+            let mut switch = switch.to_vec();
+            if silent {
+                switch.insert(0, r#"{"cancel":1}"#);
+            }
+            rig.desk.windows[1] = Window::new("Other", &[(Role::Button, "Go")], &rig.log);
+            let mut model = Landing {
+                inner: model(&[EXPORT, &switch, if lands { left } else { done }]),
+                status,
+                changes: if lands { vec![(2, "Finished")] } else { vec![] },
+            };
+            rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            assert_eq!(rig.actions().len(), if lands { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn a_wait_plays_behind_a_click_that_showed_nothing() {
+        let (mut rig, _) = exporting();
+        rig.desk.windows[0].silent_clicks = true;
+        let wait = [
+            r#"{"step":2,"goal":"The export has landed"}"#,
+            r#"{"act":2,"step":2,"do":"wait","ms":1}"#,
+        ];
+        let together = [EXPORT, &wait].concat();
+        let left: &[&str] = &[r#"{"cancel":1}"#, r#"{"done":"Exported."}"#];
+        for replies in [vec![EXPORT, &wait, left], vec![&together, left]] {
+            let mut model = model(&replies);
+            let ended = rig.run(&mut task("export the report"), &mut model, true, usize::MAX);
+            let last = &model.prompts.last().unwrap().user;
+            assert!(last.contains("waited 1 ms"), "{last}");
+            assert_eq!(
+                ended.result.message,
+                "Not confirmed: Howl saw no change after the click in step 1. The model says: Exported."
+            );
+        }
+        assert_eq!(rig.actions(), ["click Export", "click Export"]);
+    }
+
+    #[test]
+    fn a_correction_or_a_stop_cuts_the_watch_after_a_done_short() {
+        for stops in [false, true] {
+            let (mut rig, _) = exporting();
+            let done: &[&str] = &[r#"{"done":"Exported."}"#];
+            let mut model = model(&[EXPORT, done, &[r#"{"done":"Left it."}"#]]);
+            let line = CorrectionLine::default();
+            line.begin();
+            let began = Instant::now();
+            let user = {
+                let line = line.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(400));
+                    stops || line.push("never mind, leave it")
+                })
+            };
+            let ended = run(
+                &mut watching("export the report", Duration::from_secs(60)),
+                &mut model,
+                &mut rig.desk,
+                People {
+                    presenter: &mut shown(Proceed::Act),
+                    ask: &mut |_: &Question| Some(Answer::Declined),
+                    log: &|_| {},
+                    stopped: &|| stops && began.elapsed() > Duration::from_millis(400),
+                    model_on: &|| true,
+                },
+                &mut line.clone(),
+                &line,
+                &SystemClock::default(),
+                Duration::from_millis(50),
+            );
+            assert!(user.join().unwrap(), "the running task took the correction");
+            assert!(began.elapsed() < Duration::from_secs(10), "stops: {stops}");
+            assert_eq!(ended.result.outcome == StepOutcome::Stopped, stops);
+            assert_eq!(model.prompts.len(), if stops { 2 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn a_correction_or_a_stop_cuts_a_wait_short() {
+        let long = [
+            r#"{"step":1,"goal":"The export has landed"}"#,
+            r#"{"act":1,"step":1,"do":"wait","ms":10000}"#,
+        ];
+        for stops in [false, true] {
+            let (mut rig, _) = exporting();
+            let mut model = model(&[&long, &[r#"{"cancel":1}"#, r#"{"done":"Left it."}"#]]);
+            let line = CorrectionLine::default();
+            line.begin();
+            let began = Instant::now();
+            let user = {
+                let line = line.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    stops || line.push("never mind, leave it")
+                })
+            };
+            let ended = run(
+                &mut task("export the report"),
+                &mut model,
+                &mut rig.desk,
+                People {
+                    presenter: &mut shown(Proceed::Act),
+                    ask: &mut |_: &Question| Some(Answer::Declined),
+                    log: &|_| {},
+                    stopped: &|| stops && began.elapsed() > Duration::from_millis(100),
+                    model_on: &|| true,
+                },
+                &mut line.clone(),
+                &line,
+                &SystemClock::default(),
+                Duration::from_millis(50),
+            );
+            assert!(user.join().unwrap(), "the running task took the correction");
+            assert!(began.elapsed() < Duration::from_secs(5), "stops: {stops}");
+            assert_eq!(
+                ended.result.outcome == StepOutcome::Stopped,
+                stops,
+                "{}",
+                ended.result.message
+            );
+            if !stops {
+                assert!(model.prompts[1].user.contains("never mind, leave it"));
+                assert!(!model.prompts[1].user.contains("waited 10000 ms"));
+            }
+        }
     }
 
     #[test]
@@ -17650,6 +18486,62 @@ mod tests {
         let ended = rig.run(&mut task("turn on dark mode"), &mut again, true, usize::MAX);
         assert_eq!(rig.actions().len(), 1, "it was on already");
         assert!(!ended.result.executed_any, "this task sent nothing");
+    }
+
+    #[test]
+    fn a_checkbox_that_is_already_set_leaves_the_look_after_a_click_as_it_was() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Settings",
+            &[(Role::Checkbox, "Dark mode"), (Role::Button, "Apply")],
+            &rig.log,
+        );
+        let id = rig.desk.windows[0].controls[0].0;
+        rig.desk.windows[0].toggled = vec![(id, Toggled::Off)];
+        let mut model = model(&[
+            &[r#"{"act":1,"step":1,"do":"click","control":2}"#],
+            &[r#"{"act":2,"step":2,"do":"toggle","control":1,"to":"on"}"#],
+            &[r#"{"act":3,"step":3,"do":"toggle","control":1,"to":"on"}"#],
+            &[r#"{"act":4,"step":4,"do":"click","control":2}"#],
+            &[r#"{"cancel":4}"#, r#"{"done":"Dark mode is applied."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("turn on dark mode and apply"),
+            &mut model,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions(), ["click Apply", "Toggle Dark mode"]);
+        assert!(
+            model.prompts[4]
+                .user
+                .contains("act 1 was sent and its result is not known yet"),
+            "the second click still waits for a look: {}",
+            model.prompts[4].user
+        );
+        assert_eq!(rig.desk.windows[0].toggled, [(id, Toggled::On)]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown),
+            "a set checkbox does not vouch for the click"
+        );
+    }
+
+    #[test]
+    fn a_repeated_click_on_a_checkbox_howl_cannot_read_waits_for_a_look() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Settings", &[(Role::Checkbox, "Sync")], &rig.log);
+        let mut model = model(&[
+            &[r#"{"act":1,"step":1,"do":"click","control":1}"#],
+            &[r#"{"act":2,"step":2,"do":"click","control":1}"#],
+            &[r#"{"cancel":2}"#, r#"{"done":"Sync is on."}"#],
+        ]);
+        let ended = rig.run(&mut task("turn on sync"), &mut model, true, usize::MAX);
+        assert_eq!(rig.actions(), ["click Sync"]);
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
     }
 
     #[test]
@@ -19253,10 +20145,11 @@ mod tests {
         };
         let yes = Answer::Approved;
         let verified = StepOutcome::Completed(Verification::Verified);
+        let responded = StepOutcome::Completed(Verification::Unknown);
         assert_eq!(
             teaches(PREVIEWED, yes, usize::MAX, &|_| {}),
-            (Some("synth".into()), verified),
-            "the same task teaches when it is done"
+            (Some("synth".into()), responded),
+            "the same task teaches when it is carried out"
         );
         // Stopped at the corrected action, after the correction was taken.
         let (offer, outcome) = teaches(PREVIEWED, yes, 2, &|_| {});
@@ -19301,7 +20194,7 @@ mod tests {
             teaches(PREVIEWED, yes, usize::MAX, &|rig| {
                 rig.desk.windows[0].title = "Report - ApplicationFrameHost".into();
             }),
-            (None, verified)
+            (None, responded)
         );
         // Done with no correction.
         let mut rig = synth_rig();
@@ -19311,7 +20204,7 @@ mod tests {
             true,
             usize::MAX,
         );
-        assert_eq!(ended.result.outcome, verified);
+        assert_eq!(ended.result.outcome, responded);
         assert_eq!(offered(&ended), None);
 
         // Stop closed the run before the task's own ending arrived.
@@ -21214,7 +22107,7 @@ mod tray {
             assert!(image.width <= 1280 && image.height <= 1280);
             assert_eq!(
                 ended.result.outcome,
-                StepOutcome::Completed(Verification::Verified),
+                StepOutcome::Completed(Verification::Unknown),
                 "{}: {}",
                 ended.result.message,
                 model

@@ -438,11 +438,11 @@ impl RunLog {
         self.touch();
     }
 
-    /// Offer to write a preference for `app` after run `id`, when it is done: a run
+    /// Offer to write a preference for `app` after run `id`, when its model said done: a run
     /// closed as stopped offers nothing, whatever its task said later.
     pub fn offer(&mut self, id: u64, app: &str) {
         if let Some(run) = self.runs.iter_mut().find(|run| run.id == id)
-            && run.end == End::Done
+            && matches!(run.end, End::Done | End::NotConfirmed)
         {
             run.teaches = Some(app.to_owned());
             self.touch();
