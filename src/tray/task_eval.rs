@@ -1519,7 +1519,7 @@ fn a_file_a_task_opened_through_file_explorer_does_not_reach_the_next_task() {
 #[test]
 fn a_notepad_shows_the_runs_file_only_when_its_command_line_title_and_text_all_say_so() {
     let temp = Folder(env::temp_dir().join(format!("howl-eval-says-{}", std::process::id())));
-    let [root, twin] = ["run", "other/run"].map(|name| temp.0.join(name));
+    let [root, twin] = ["run", r"other\run"].map(|name| temp.0.join(name));
     for folder in [&root, &twin] {
         fs::create_dir_all(folder.join("case")).unwrap();
         for (name, text) in [("tea.txt", "Green\nBlack"), ("empty.txt", "")] {
@@ -1528,7 +1528,7 @@ fn a_notepad_shows_the_runs_file_only_when_its_command_line_title_and_text_all_s
     }
     let [tea, empty] = ["tea.txt", "empty.txt"].map(|name| root.join("case").join(name));
     let [tea, empty] = [tea.display(), empty.display()];
-    let outside = twin.join("case/tea.txt");
+    let outside = twin.join("case").join("tea.txt");
     let outside = outside.display();
     let (title, text) = ("tea.txt - Notepad", "Green\r\nBlack");
 
@@ -1640,8 +1640,8 @@ fn a_notepad_is_closed_only_when_it_is_sure_to_show_the_runs_own_file() {
     let elsewhere = Folder(env::temp_dir().join(format!("{name}-elsewhere")));
     let root = Folder(env::temp_dir().join(&name));
     // The same names below another folder.
-    let outside = elsewhere.0.join(&name).join("made-up/tea.txt");
-    let inside = root.0.join("made-up/tea.txt");
+    let outside = elsewhere.0.join(&name).join("made-up").join("tea.txt");
+    let inside = root.0.join("made-up").join("tea.txt");
     for file in [&outside, &inside] {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "Green").unwrap();
