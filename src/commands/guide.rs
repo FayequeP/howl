@@ -353,7 +353,7 @@ fn bare_item(target: &str) -> String {
 }
 
 /// A menu item's name without the shortcut after a tab or in final brackets.
-fn without_shortcut(name: &str) -> &str {
+pub(crate) fn without_shortcut(name: &str) -> &str {
     let name = name.split('\t').next().unwrap_or(name).trim_end();
     match name
         .strip_suffix(')')

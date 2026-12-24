@@ -4,6 +4,7 @@ use super::{
         Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Image, Inbox,
         ModelError, Observer, Snapshot,
     },
+    closing::{self, Asked, Closer},
     destination::{Destination, Misplaced},
     grammar::{ACTS_PER_REPLY, Blocked},
     notes::Context,
@@ -384,6 +385,11 @@ pub struct Task {
     /// and the file-name box they approved it for, since the latest instruction: saving
     /// under it asks nothing more.
     approved_name: Option<(ControlId, String)>,
+    /// The window the task started in.
+    home: Option<Option<u64>>,
+    /// How many instructions there were when an order to close was last carried out: one
+    /// order closes one window.
+    closed_for: usize,
 }
 
 /// The file-name box of the Save As dialog on screen and what it holds, if there is one.
@@ -391,6 +397,8 @@ type SaveName = Option<(ControlId, Option<String>)>;
 
 /// The entry in [`Task::looked_for`] for a done.
 const DONE: &str = "done";
+/// The entry in [`Task::looked_for`] for closing a window the user did not ask to close.
+const CLOSE: &str = "close";
 
 impl Task {
     pub fn new(instruction: impl Into<String>, limits: Limits) -> Self {
@@ -426,6 +434,8 @@ impl Task {
             looked_for: HashSet::new(),
             deliveries: Deliveries::default(),
             approved_name: None,
+            home: None,
+            closed_for: 0,
         }
     }
 
@@ -549,6 +559,7 @@ impl Task {
             self.attempts.show(Screen::of(&table));
             self.queue.read(&table);
             self.deliveries.saw(&table);
+            self.home.get_or_insert(table.window_id);
             let windows = hands.observer.windows();
             let notes = self
                 .context
@@ -980,6 +991,44 @@ impl Task {
             .repeats(action, now, self.user_instructions())
     }
 
+    /// Whether the user asked for the close, when `action` works a control that closes the
+    /// window on the screen `now` shows. An order covers one close, of the window the task
+    /// started in. Closing a dialog the task opened is a step like any other.
+    fn closes(
+        &self,
+        action: &Action,
+        now: &Snapshot,
+        observer: &mut dyn Observer,
+    ) -> Option<(Closer, Asked)> {
+        let name = |id: ControlId| now.control(id).map(|row| row.name.as_str());
+        let name = match &action.op {
+            Op::Click { control }
+            | Op::Double { control }
+            | Op::Toggle { control, .. }
+            | Op::Select { control, .. } => name(*control),
+            // Enter always asks.
+            Op::Press { control, keys } if keys == "space" => control.or(now.focus).and_then(name),
+            Op::Point {
+                pointer: Pointer::Click | Pointer::Double,
+                what,
+                ..
+            } => Some(what.as_str()),
+            _ => None,
+        };
+        let closer = closing::closer(name?).filter(|_| !self.deliveries.in_dialog(now))?;
+        let ordered = self.closed_for < self.instructions.len()
+            && now.window_id.is_some()
+            && self.home == Some(now.window_id)
+            && self.user_instructions().last().is_some_and(|latest| {
+                closing::ordered(latest, closer, observer.program().as_deref())
+            });
+        let asked = match ordered {
+            true => Asked::Ordered,
+            false => closing::said(&self.instructions),
+        };
+        Some((closer, asked))
+    }
+
     /// What is wrong with `action` as to where the user asked to save, by what the real
     /// Save As dialog on the screen `now` shows holds, and that dialog's file-name box.
     /// Nothing when they named no place.
@@ -1272,6 +1321,22 @@ impl Task {
                 .get_or_insert_with(|| safety::request(&action, &before, Impact::Routine))
                 .repeats = true;
         }
+        // Last, so that a question asked for another reason is never put off.
+        let close = self.closes(&action, &before, hands.observer);
+        if let Some((closer, asked @ (Asked::No | Asked::Unclear))) = close {
+            if asked == Asked::No && request.is_none() && self.looked_for.insert(CLOSE.to_owned()) {
+                self.hold_back(
+                    act,
+                    format!(
+                        "act {act} was not sent: the user did not ask to close this window. If everything they asked for is done, say done; if not, go on without closing it."
+                    ),
+                );
+                return Ok(());
+            }
+            request
+                .get_or_insert_with(|| safety::request(&action, &before, Impact::Routine))
+                .closes = Some(closer == Closer::All);
+        }
         if let Some(request) = request {
             if hands.approver.approve(&request) == Approval::Declined {
                 self.queue.record(act, ActState::Declined);
@@ -1325,6 +1390,9 @@ impl Task {
         // the old plan, and the next turn drops it as it takes the correction.
         if hands.executor.corrected() {
             return Err(Interrupt::Correction);
+        }
+        if close.is_some() {
+            self.closed_for = self.instructions.len();
         }
         if !matches!(execution, Execution::AlreadySet(_) | Execution::Failed(_)) {
             self.queue.send(act);

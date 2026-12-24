@@ -237,6 +237,17 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   C:\...". Any other later message with a path, such as "I have C:\... open", leaves the
   place unclear, so Save asks whichever path the box holds. A yes to a name settles it for
   that name.
+- **Closing a window.** Working a control called Close, Exit or Quit, whatever its shortcut,
+  plays without a question only in a dialog an action of the task opened, or on an exact
+  order. An exact order is the user's whole latest message: "close it", "exit Notepad" or
+  "save it as july.txt and close", with or without "please", "can you", "could you",
+  "yes," or "now". It covers one close, of the window the task started in. Close does not
+  cover Exit, and a program goes by its file name, as in `notepad.exe`, never by the
+  window's title. A file name must be in quotes or end in its extension.
+  When the user never spoke of closing, or plainly refused it, the first such action is
+  not sent and goes back once; the next one asks. Any other words on closing ask at once,
+  and so does an order that a later message follows. A question asked for another reason,
+  such as a `confirm`, is asked first. "Close all windows" always needs a yes.
 - **Response is not result.** Typing, a toggle, a selection, a scroll, a focus, an
   opened or switched window and a drag between controls are seen by their own
   result. A click, a double-click, a key press and a click or drag at a point are

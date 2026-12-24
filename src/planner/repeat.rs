@@ -98,6 +98,11 @@ impl Deliveries {
         }
     }
 
+    /// Whether an action of the task opened the window on screen as a dialog.
+    pub fn in_dialog(&self, now: &Snapshot) -> bool {
+        self.dialogs.contains_key(&place(now))
+    }
+
     fn home(&self, now: &Snapshot) -> Place {
         let place = place(now);
         self.dialogs.get(&place).cloned().unwrap_or(place)
