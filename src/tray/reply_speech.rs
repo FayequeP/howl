@@ -312,6 +312,13 @@ pub fn delivered(step: Option<&'static str>, task: Option<&'static str>) -> Opti
     task.or(step)
 }
 
+/// What starting a Howl Jr background job says aloud: that it started, never that
+/// it finished, because the job runs on after this request ends. A job that did not
+/// start says the ordinary failure sentence.
+pub fn job_started(started: bool) -> &'static str {
+    if started { JOB_STARTED } else { FAILED }
+}
+
 /// The short sentence for how a request ended, always true of that outcome whatever
 /// caused it: it never names an administrator refusal, a missing control or a model
 /// error the outcome does not distinguish.
@@ -588,6 +595,7 @@ pub fn step_question(reason: &str) -> &'static str {
 }
 
 pub const DONE: &str = "Done.";
+pub const JOB_STARTED: &str = "Started a Howl Jr job in the background.";
 pub const UNCONFIRMED: &str = "Sent, but I couldn't confirm it.";
 pub const FAILED: &str = "That didn't work.";
 pub const STOPPED: &str = "Stopped.";
@@ -648,9 +656,9 @@ impl Speaker for howlpc::voice::windows::Speech {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activity_log::Typed;
+    use crate::activity_log::{Entry, Typed};
     use howlpc::{
-        actions::contract::Operation,
+        actions::contract::{ActionError, Operation},
         core::contract::Planned,
         uia::contract::{Element, ElementRef, Role, Snapshot, TreeQuality},
     };
@@ -735,6 +743,172 @@ mod tests {
             dialog: None,
             menu_opened: false,
             changed_while_waiting: false,
+        }
+    }
+
+    /// A step on an edit box, as the activity log's edit and password fixtures build it.
+    fn typed_report(outcome: StepOutcome, role: Role, name: &str, operation: Operation) -> Report {
+        let mut report = report(outcome, Some(name));
+        report.target.as_mut().expect("a target").role = role;
+        report.operation = Some(operation);
+        report
+    }
+
+    fn fragments(value: &str) -> Vec<String> {
+        value
+            .to_lowercase()
+            .split(['-', ' ', ','])
+            .filter(|part| part.len() > 3)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn assert_unspoken_and_unlogged(
+        value: &str,
+        role: Role,
+        name: &str,
+        outcome: StepOutcome,
+        expected: &str,
+    ) {
+        let report = typed_report(outcome, role, name, Operation::SetValue(value.into()));
+        let mut typed = Typed::default();
+        typed.note(report.operation.as_ref());
+        let clause = format!("type {value} into {name}");
+        let line = Entry::step_after(&clause, &report, &typed).line();
+        let said = sentence(Some(outcome), step_outcome(outcome, false), false);
+        assert_eq!(said, expected, "{outcome:?}");
+        for leak in fragments(value) {
+            assert!(
+                !line.to_lowercase().contains(&leak),
+                "{leak} in log: {line}"
+            );
+            assert!(
+                !said.to_lowercase().contains(&leak),
+                "{leak} spoken: {said}"
+            );
+        }
+    }
+
+    #[test]
+    fn spoken_text_excludes_the_activity_log_password_and_typed_fixtures() {
+        let password = "Hunter2-Correct-Horse";
+        let typed = "SECRET-7731";
+        for (value, name, outcome, expected) in [
+            (password, "Password", StepOutcome::PasswordField, PASSWORD),
+            (password, "Password", StepOutcome::Stopped, STOPPED),
+            (
+                typed,
+                "Notes",
+                StepOutcome::Completed(Verification::Verified),
+                DONE,
+            ),
+            (
+                typed,
+                "Notes",
+                StepOutcome::ActionFailed(ActionError::Unavailable),
+                FAILED,
+            ),
+        ] {
+            assert_unspoken_and_unlogged(value, Role::Edit, name, outcome, expected);
+        }
+        // A password box's name is never the password: the log says only edit box.
+        let report = typed_report(
+            StepOutcome::PasswordField,
+            Role::Edit,
+            "Password",
+            Operation::SetValue(password.into()),
+        );
+        let mut typed = Typed::default();
+        typed.note(report.operation.as_ref());
+        let line =
+            Entry::step_after(&format!("type {password} into Password"), &report, &typed).line();
+        assert!(line.contains("control: edit box"), "{line}");
+    }
+
+    #[test]
+    fn spoken_text_excludes_an_edit_boxes_echoed_contents() {
+        use crate::{activity_log::Answer, shell::ConfirmationDetail};
+        let echoed = "meet me at 5, code 4417";
+        let clause = format!("type {echoed} into {echoed}");
+        for (outcome, expected) in [
+            (StepOutcome::Completed(Verification::Verified), DONE),
+            (StepOutcome::ActionFailed(ActionError::Unavailable), FAILED),
+            (StepOutcome::Stopped, STOPPED),
+        ] {
+            let report = typed_report(
+                outcome,
+                Role::Edit,
+                echoed,
+                Operation::SetValue(echoed.into()),
+            );
+            let mut typed = Typed::default();
+            typed.note(report.operation.as_ref());
+            let line = Entry::step_after(&clause, &report, &typed).line();
+            assert!(line.contains("control: edit box"), "{line}");
+            let said = sentence(Some(outcome), step_outcome(outcome, false), false);
+            assert_eq!(said, expected, "{outcome:?}");
+            for leak in fragments(echoed) {
+                assert!(
+                    !line.to_lowercase().contains(&leak),
+                    "{leak} in log: {line}"
+                );
+                assert!(
+                    !said.to_lowercase().contains(&leak),
+                    "{leak} spoken: {said}"
+                );
+            }
+        }
+
+        // The risky step on the echoing edit asks the fixed approval question aloud,
+        // and the log keeps neither the box's content nor the clause naming it.
+        let report = typed_report(
+            StepOutcome::NeedsConfirmation(Impact::Send),
+            Role::Edit,
+            echoed,
+            Operation::SetValue(echoed.into()),
+        );
+        let mut typed = Typed::default();
+        typed.note(report.operation.as_ref());
+        let said = Recorded::default();
+        let mut inner = Inner {
+            stopped: false,
+            paused: false,
+            drive: false,
+            calls: Recorded::default(),
+        };
+        let say = |text: &'static str| said.note(text);
+        Speaking::new(&mut inner, &say).step_done("click Send", &report, &typed);
+        let heard = said.take();
+        assert_eq!(heard, [approval(Impact::Send)]);
+        for leak in fragments(echoed) {
+            assert!(!approval(Impact::Send).to_lowercase().contains(&leak));
+            assert!(
+                heard
+                    .iter()
+                    .all(|line| !line.to_lowercase().contains(&leak))
+            );
+        }
+
+        let detail = ConfirmationDetail {
+            earlier: Default::default(),
+            impact: Impact::Send,
+            target: echoed.into(),
+            role: Role::Edit,
+            operation: Operation::SetValue(echoed.into()),
+            clause,
+            remaining: String::new(),
+            clarification: None,
+            gesture: None,
+            typed: Typed::default(),
+        };
+        for answer in [Answer::Approved, Answer::Declined, Answer::TimedOut] {
+            let line = Entry::answer(&detail, answer, 30).line();
+            for leak in fragments(echoed) {
+                assert!(
+                    !line.to_lowercase().contains(&leak),
+                    "{leak} in log: {line}"
+                );
+            }
         }
     }
 
@@ -1513,6 +1687,7 @@ mod tests {
             VOICE_UNAVAILABLE,
             NOT_STARTED,
             DELETE_SAVED,
+            JOB_STARTED,
         ];
         for (index, reason) in reasons.iter().enumerate() {
             assert!(!reason.is_empty());
@@ -1523,5 +1698,30 @@ mod tests {
         }
         assert!(!PASSWORD.contains("administrator"), "{PASSWORD}");
         assert!(!MODEL_ERROR.contains("control"), "{MODEL_ERROR}");
+    }
+
+    #[test]
+    fn starting_a_background_job_says_it_started_and_never_that_it_finished() {
+        // The tray's request for a job ends with no step outcome and only the shown
+        // start message; the spoken sentence says the job started, not that it failed.
+        let said = job_started(true);
+        assert_eq!(said, JOB_STARTED);
+        assert_ne!(said, FAILED, "a shown start message is not a failure");
+        assert_eq!(sentence(None, Some(said), false), JOB_STARTED);
+        assert_eq!(sentence(None, None, false), FAILED, "no start, no claim");
+        let lower = said.to_lowercase();
+        for claim in ["done", "finished", "complete", "completed", "succeeded"] {
+            assert!(
+                !lower.contains(claim),
+                "a started job is not {claim}: {said}"
+            );
+        }
+        assert!(said.ends_with('.'), "{said}");
+        assert!(said.split_whitespace().count() <= 12, "{said}");
+        assert_eq!(
+            job_started(false),
+            FAILED,
+            "a job that did not start still fails"
+        );
     }
 }
