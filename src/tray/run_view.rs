@@ -811,18 +811,6 @@ mod ui {
     #[cfg(test)]
     const PATH_ELLIPSIS: u32 = DT_PATH_ELLIPSIS.0;
 
-    #[cfg(test)]
-    mod flag_tests {
-        use super::*;
-
-        #[test]
-        fn prose_uses_end_ellipsis_not_path_ellipsis() {
-            // DT_PATH_ELLIPSIS (0x4000) drops the start of prose; the end is 0x8000.
-            assert_eq!(END_ELLIPSIS, 0x8000);
-            assert_ne!(END_ELLIPSIS, PATH_ELLIPSIS);
-        }
-    }
-
     struct Fonts {
         strong: HFONT,
         body: HFONT,
@@ -2045,6 +2033,18 @@ mod ui {
                 _ => return DefWindowProcW(hwnd, message, wparam, lparam),
             }
             LRESULT(0)
+        }
+    }
+
+    #[cfg(test)]
+    mod flag_tests {
+        use super::*;
+
+        #[test]
+        fn prose_uses_end_ellipsis_not_path_ellipsis() {
+            // DT_PATH_ELLIPSIS (0x4000) drops the start of prose; the end is 0x8000.
+            assert_eq!(END_ELLIPSIS, 0x8000);
+            assert_ne!(END_ELLIPSIS, PATH_ELLIPSIS);
         }
     }
 }

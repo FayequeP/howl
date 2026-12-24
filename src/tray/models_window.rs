@@ -528,763 +528,6 @@ pub fn local_error(error: &LocalModelError) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use howlpc::llm::catalog::{MINISTRAL_3_3B, QWEN3_5_4B};
-
-    // The tests that save or forget keys use the in-memory credential store, which
-    // exists only off Windows; on Windows the store is the user's Credential Manager.
-    #[cfg(not(windows))]
-    fn settings_file(name: &str) -> SettingsFile {
-        let dir = std::env::temp_dir().join(format!(
-            "howlpc-models-window-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        SettingsFile::at(dir.join("models.json"))
-    }
-
-    #[cfg(not(windows))]
-    fn key_form() -> Form {
-        let mut form = Form::default();
-        form.choose(Provider::OpenAiKey);
-        form.model = "gpt-test".into();
-        form
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn nothing_is_switched_on_until_the_privacy_notice_is_accepted() {
-        let file = settings_file("notice");
-        let credentials = CredentialStore::default();
-        let mut form = key_form();
-        form.key = "sk-test".into();
-        let mut shown = String::new();
-        let status = apply(&form, &file, &credentials, |notice| {
-            shown = notice.to_owned();
-            false
-        });
-        assert_eq!(status, Ok("Nothing was switched on.".into()));
-        assert!(shown.contains("https://api.openai.com/v1"), "{shown}");
-        assert_eq!(file.load(), Ok(ModelSettings::Off));
-        assert!(
-            !models::has_api_key(&credentials, KeyProvider::OpenAiCompatible, OPENAI_BASE_URL)
-                .unwrap(),
-            "a declined notice saves no key"
-        );
-
-        let status = apply(&form, &file, &credentials, |_| true).unwrap();
-        assert!(status.starts_with("Switched on:"), "{status}");
-        assert_eq!(file.load().unwrap(), form.settings().unwrap());
-        assert_eq!(
-            form.key_status(&credentials),
-            "A key is saved. Leave the box empty to keep it."
-        );
-
-        let mut off = form.clone();
-        off.choose(Provider::Off);
-        assert_eq!(
-            apply(&off, &file, &credentials, |_| panic!("no notice for off")),
-            Ok("Models are off. Nothing is sent anywhere.".into())
-        );
-        assert_eq!(file.load(), Ok(ModelSettings::Off));
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn missing_or_wrong_entries_are_explained_in_plain_words() {
-        let file = settings_file("errors");
-        let credentials = CredentialStore::default();
-        let never = |_: &str| panic!("no notice for an invalid form");
-
-        let mut form = key_form();
-        form.model.clear();
-        assert_eq!(
-            apply(&form, &file, &credentials, never),
-            Err("Enter the name of the model to use.".into())
-        );
-        let form = key_form();
-        assert_eq!(
-            apply(&form, &file, &credentials, never),
-            Err("Paste your API key, then press Use this model.".into())
-        );
-        let mut form = key_form();
-        form.address = "http://example.com/v1".into();
-        assert!(
-            apply(&form, &file, &credentials, never)
-                .unwrap_err()
-                .contains("https://")
-        );
-
-        let mut form = Form::default();
-        form.choose(Provider::LocalServer);
-        form.model = "qwen".into();
-        assert_eq!(form.address, LOCAL_SERVER);
-        form.address = "https://example.com/v1".into();
-        assert!(
-            apply(&form, &file, &credentials, never)
-                .unwrap_err()
-                .contains("on this PC")
-        );
-
-        let mut form = Form::default();
-        form.choose(Provider::ChatGpt);
-        form.model = "gpt-test".into();
-        assert_eq!(
-            apply(&form, &file, &credentials, never),
-            Err("Sign in with ChatGPT first.".into())
-        );
-
-        let mut form = key_form();
-        form.key = "has a space".into();
-        assert_eq!(
-            apply(&form, &file, &credentials, |_| true),
-            Err(ModelFailure::WrongKey.message().into())
-        );
-        assert_eq!(file.load(), Ok(ModelSettings::Off));
-    }
-
-    #[test]
-    fn switching_to_local_and_back_restores_the_server_settings() {
-        let mut form = Form::default();
-        form.choose(Provider::LocalServer);
-        form.model = "qwen3.5:4b".into();
-        form.address = "http://127.0.0.1:8080/v1".into();
-        let mut remembered = Remembered::default();
-        // Picking a local model switches the provider off so the local model is the one in use.
-        switch(&mut form, &mut remembered, Provider::Off);
-        assert_eq!(form.provider, Provider::Off);
-        // A provider picked later starts empty.
-        switch(&mut form, &mut remembered, Provider::AnthropicKey);
-        assert_eq!(form.model, "");
-        form.model = "claude-custom-9".into();
-        // Picking the server again brings back what it held.
-        switch(&mut form, &mut remembered, Provider::LocalServer);
-        assert_eq!(form.provider, Provider::LocalServer);
-        assert_eq!(form.address, "http://127.0.0.1:8080/v1");
-        assert_eq!(form.model, "qwen3.5:4b");
-        switch(&mut form, &mut remembered, Provider::AnthropicKey);
-        assert_eq!(form.model, "claude-custom-9");
-        // The key box never carries a key between providers.
-        form.key = "sk-secret".into();
-        switch(&mut form, &mut remembered, Provider::OpenAiKey);
-        assert!(form.key.is_empty());
-    }
-
-    #[test]
-    fn todays_models_json_round_trips_unchanged() {
-        let dir =
-            std::env::temp_dir().join(format!("howlpc-models-round-trip-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let file = SettingsFile::at(dir.join("models.json"));
-        let saved = [
-            ModelSettings::Off,
-            ModelSettings::ChatGpt {
-                account: "account".into(),
-                model: "gpt-5-mini".into(),
-            },
-            ModelSettings::OpenAiCompatible {
-                base_url: "https://api.openai.com/v1".into(),
-                model: "gpt-5-mini".into(),
-            },
-            ModelSettings::Anthropic {
-                model: "claude-haiku-4-5".into(),
-            },
-            ModelSettings::OpenCode {
-                model: "kimi-k3".into(),
-                go: true,
-            },
-            ModelSettings::Local {
-                url: "http://127.0.0.1:11434/v1".into(),
-                model: "qwen3.5:4b".into(),
-            },
-        ];
-        for settings in saved {
-            file.save(&settings).unwrap();
-            let today = std::fs::read_to_string(file.path()).unwrap();
-            let loaded = file.load().unwrap();
-            assert_eq!(loaded, settings);
-            file.save(&loaded).unwrap();
-            assert_eq!(
-                std::fs::read_to_string(file.path()).unwrap(),
-                today,
-                "{settings:?}"
-            );
-        }
-        // The owner's file, as today's app writes it, is saved back byte for byte.
-        let today = "{\n  \"provider\": \"local\",\n  \"url\": \"http://127.0.0.1:11434/v1\",\n  \"model\": \"qwen3.5:4b\"\n}";
-        std::fs::write(file.path(), today).unwrap();
-        file.save(&file.load().unwrap()).unwrap();
-        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), today);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_remembered_provider_survives_a_restart() {
-        let dir =
-            std::env::temp_dir().join(format!("howlpc-models-remember-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let file = SettingsFile::at(dir.join("models.json"));
-        let server = ModelSettings::Local {
-            url: "http://127.0.0.1:11434/v1".into(),
-            model: "qwen3.5:4b".into(),
-        };
-        file.save_with_last(&ModelSettings::Off, Some(&server))
-            .unwrap();
-        let remembered = std::fs::read_to_string(file.path()).unwrap();
-
-        // A new window, as after a restart, reads the same file.
-        let (saved, last) = file.load_with_last().unwrap();
-        assert_eq!(saved, ModelSettings::Off);
-        assert_eq!(last, Some(server));
-        // Reading changes nothing, and saving the same choice keeps the file.
-        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), remembered);
-        file.save_with_last(&saved, last.as_ref()).unwrap();
-        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), remembered);
-        // A caller that only wants the choice still gets it.
-        assert_eq!(file.load().unwrap(), ModelSettings::Off);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_older_build_reads_a_remembered_file_as_off() {
-        // An older Howl has today's choice format: it ignores the extra field,
-        // so it starts from Off instead of failing.
-        let text = "{\n  \"provider\": \"off\",\n  \"last\": {\n    \"provider\": \"local\",\n    \"url\": \"http://127.0.0.1:11434/v1\",\n    \"model\": \"qwen3.5:4b\"\n  }\n}";
-        let older: Result<ModelSettings, _> = serde_json::from_str(text);
-        assert_eq!(older.unwrap(), ModelSettings::Off);
-
-        let dir = std::env::temp_dir().join(format!("howlpc-models-older-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = SettingsFile::at(dir.join("models.json"));
-        std::fs::write(file.path(), text).unwrap();
-        // The local model's own file, which a read of models.json must not touch.
-        let local = howlpc::llm::LocalSettingsFile::at(dir.join("local-model.json"));
-        local
-            .save(&LocalSettings {
-                enabled: true,
-                model: QWEN3_5_4B.name.to_owned(),
-            })
-            .unwrap();
-        let local_text = std::fs::read_to_string(dir.join("local-model.json")).unwrap();
-
-        // This build reads the choice as off and never rewrites the file.
-        assert_eq!(file.load().unwrap(), ModelSettings::Off);
-        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), text);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("local-model.json")).unwrap(),
-            local_text
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn turning_models_off_keeps_the_last_provider_after_a_restart() {
-        let file = settings_file("turn-off");
-        let server = ModelSettings::Local {
-            url: "http://127.0.0.1:11434/v1".into(),
-            model: "qwen3.5:4b".into(),
-        };
-        file.save(&server).unwrap();
-        // The one write on the switch-off path.
-        keep_last_and_turn_off(&file, &server).unwrap();
-        let after = std::fs::read_to_string(file.path()).unwrap();
-        // A new window, as after a restart, reads both back.
-        let (saved, last) = file.load_with_last().unwrap();
-        assert_eq!(saved, ModelSettings::Off);
-        assert_eq!(last, Some(server));
-        // Already off: a second turn-off leaves the remembered provider alone.
-        keep_last_and_turn_off(&file, &ModelSettings::Off).unwrap();
-        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), after);
-    }
-
-    #[test]
-    fn a_cancel_after_the_runtime_says_the_runtime_is_installed() {
-        assert_eq!(
-            canceled_message(false),
-            "Download canceled. Nothing was kept."
-        );
-        assert!(canceled_message(true).contains("runtime is installed"));
-        assert!(!canceled_message(true).contains("Nothing was kept"));
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn a_saved_choice_fills_the_form_and_a_key_can_be_forgotten() {
-        let file = settings_file("reload");
-        let credentials = CredentialStore::default();
-        let mut form = Form::default();
-        form.choose(Provider::AnthropicKey);
-        form.model = "claude-test".into();
-        form.key = "sk-ant-test".into();
-        apply(&form, &file, &credentials, |_| true).unwrap();
-
-        let reloaded = Form::from_settings(&file.load().unwrap());
-        assert_eq!(reloaded.provider, Provider::AnthropicKey);
-        assert_eq!(reloaded.model, "claude-test");
-        assert!(reloaded.key.is_empty());
-        assert_eq!(
-            forget_key(&reloaded, &credentials),
-            "The saved key is forgotten."
-        );
-        assert_eq!(
-            reloaded.key_status(&credentials),
-            "No key is saved for this service yet."
-        );
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn forget_removes_only_the_key_saved_for_the_address_in_the_form() {
-        let credentials = CredentialStore::default();
-        let saved = key_form();
-        models::save_api_key(
-            &credentials,
-            KeyProvider::OpenAiCompatible,
-            &saved.base_url(),
-            "sk-test",
-        )
-        .unwrap();
-        let has_key = |form: &Form| {
-            models::has_api_key(
-                &credentials,
-                KeyProvider::OpenAiCompatible,
-                &form.base_url(),
-            )
-            .unwrap()
-        };
-
-        let mut other = key_form();
-        other.address = "https://models.example.com/v1".into();
-        assert_eq!(
-            forget_key(&other, &credentials),
-            "No key is saved for this service, so nothing was forgotten."
-        );
-        assert!(has_key(&saved), "the first service keeps its key");
-
-        assert_eq!(
-            forget_key(&saved, &credentials),
-            "The saved key is forgotten."
-        );
-        assert!(!has_key(&saved));
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn a_key_that_cannot_be_read_is_a_storage_error_and_nothing_is_switched_on() {
-        let file = settings_file("unreadable");
-        let credentials = CredentialStore::unreadable();
-        let storage = ModelFailure::CredentialStore.message();
-        let form = key_form();
-        assert_eq!(
-            apply(&form, &file, &credentials, |_| panic!("no notice")),
-            Err(storage.into())
-        );
-        assert_eq!(file.load(), Ok(ModelSettings::Off));
-        assert_eq!(form.key_status(&credentials), storage);
-        assert_eq!(forget_key(&form, &credentials), storage);
-    }
-
-    #[test]
-    fn the_window_fits_a_1366x768_screen_at_125_percent_with_its_buttons_on_screen() {
-        let at_125 = |value: i32| (value * 120 + 48) / 96;
-        // A tool window's caption and fixed frame at 125% stay under 40 px.
-        let (width, height) = (at_125(WIDTH) + 16, at_125(HEIGHT) + 40);
-        assert!(
-            height <= 708,
-            "{height} px is taller than the 708 px work area"
-        );
-        assert!(width <= 1366);
-
-        let work = [0, 0, 1366, 708];
-        let (x, y) = place(work, width, height);
-        assert!(x >= 0 && x + width <= 1366);
-        assert!(y >= 0 && y + height <= 708);
-        assert_eq!(place([0, 0, 1000, 800], 600, 400), (200, 200));
-        assert_eq!(
-            place([100, 50, 700, 450], 800, 500),
-            (100, 50),
-            "too big: the caption stays on screen"
-        );
-        assert_eq!(place([-1920, 0, 0, 1040], 800, 600), (-1360, 220));
-    }
-
-    #[test]
-    fn the_local_model_shows_its_size_and_state_before_any_download() {
-        assert_eq!(
-            model_line(&QWEN3_5_4B),
-            "Qwen3.5-4B · 2.1 GB download · needs 3.5 GB free"
-        );
-        let nothing = OnDisk {
-            runtime: false,
-            model: false,
-        };
-        let everything = OnDisk {
-            runtime: true,
-            model: true,
-        };
-        let on = LocalSettings {
-            enabled: true,
-            model: QWEN3_5_4B.name.into(),
-        };
-        assert_eq!(
-            local_status(&on, nothing),
-            "On, but not downloaded yet: 2.2 GB to download. Press Download."
-        );
-        assert_eq!(
-            local_status(&on, everything),
-            "On. Qwen3.5-4B is downloaded and runs only on this PC."
-        );
-        let off = LocalSettings {
-            enabled: false,
-            model: MINISTRAL_3_3B.name.into(),
-        };
-        assert_eq!(
-            local_status(&off, nothing),
-            "Off. Turning it on needs a 2.0 GB download."
-        );
-        let question = download_question(&QWEN3_5_4B, nothing).unwrap();
-        assert!(
-            question.contains("Qwen3.5-4B from Hugging Face (2.1 GB)"),
-            "{question}"
-        );
-        assert!(
-            question.contains("llama.cpp runtime from GitHub (27 MB)"),
-            "{question}"
-        );
-        assert_eq!(download_question(&QWEN3_5_4B, everything), None);
-        assert_eq!(
-            local_error(&LocalModelError::NotDownloaded {
-                item: "Qwen3.5-4B".into()
-            }),
-            "The local model is not set up: Qwen3.5-4B is not downloaded."
-        );
-    }
-
-    #[test]
-    fn opencode_is_offered_next_to_the_other_providers() {
-        assert!(PROVIDERS.contains(&Provider::OpenCode));
-        assert_eq!(Provider::OpenCode.label(), "Sign in with OpenCode");
-        assert_eq!(key_label(Provider::OpenCode), "Paste your OpenCode API key");
-        assert_eq!(key_label(Provider::OpenAiKey), "API &key:");
-        assert_eq!(OPENCODE_KEYS_URL, "https://opencode.ai/console");
-        assert_eq!(
-            Form::from_settings(&ModelSettings::OpenCode {
-                model: "m".into(),
-                go: true
-            })
-            .provider,
-            Provider::OpenCode
-        );
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn opencode_signed_in_fills_the_model_list() {
-        let mut form = Form::default();
-        form.choose(Provider::OpenCode);
-        form.key = "oc_sk_test".into();
-        let listed = vec![
-            OpenCodeModel {
-                id: "kimi-k3".into(),
-                go: true,
-            },
-            OpenCodeModel {
-                id: "claude-sonnet-5-5".into(),
-                go: false,
-            },
-        ];
-        assert_eq!(
-            form.opencode_signed_in(Ok(listed.clone())),
-            "Signed in to OpenCode"
-        );
-        assert_eq!(form.opencode, listed);
-        assert_eq!(form.model, "kimi-k3");
-        assert!(form.key.is_empty(), "the saved key leaves the box");
-        assert_eq!(
-            form.settings().unwrap(),
-            ModelSettings::OpenCode {
-                model: "kimi-k3".into(),
-                go: true
-            }
-        );
-        form.model = "claude-sonnet-5-5".into();
-        assert_eq!(
-            form.settings().unwrap(),
-            ModelSettings::OpenCode {
-                model: "claude-sonnet-5-5".into(),
-                go: false
-            }
-        );
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn sign_out_of_opencode_removes_the_key_and_models() {
-        let credentials = CredentialStore::default();
-        models::save_api_key(
-            &credentials,
-            KeyProvider::OpenCode,
-            OPENCODE_BASE_URL,
-            "oc_sk_test",
-        )
-        .unwrap();
-        let mut form = Form::default();
-        form.choose(Provider::OpenCode);
-        form.opencode = vec![OpenCodeModel {
-            id: "kimi-k3".into(),
-            go: true,
-        }];
-        form.model = "kimi-k3".into();
-
-        assert_eq!(
-            form.opencode_button(&credentials, false),
-            "Sign in with OpenCode",
-            "signing out is the Forget button's job"
-        );
-        assert_eq!(
-            form.sign_out_opencode(&credentials),
-            "Signed out of OpenCode."
-        );
-        assert!(
-            !models::has_api_key(&credentials, KeyProvider::OpenCode, OPENCODE_BASE_URL).unwrap()
-        );
-        assert!(form.opencode.is_empty());
-        assert_eq!(
-            form.opencode_button(&credentials, false),
-            "Sign in with OpenCode"
-        );
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn opencode_key_never_reaches_the_log() {
-        const SECRET: &str = "SECRET-7731";
-        let mut form = Form::default();
-        form.choose(Provider::OpenCode);
-
-        form.key = SECRET.into();
-        let refused = form.opencode_signed_in(Err(SignInFailure::WrongKey));
-        assert_eq!(
-            refused,
-            "That key didn't work. Check it in your OpenCode Console."
-        );
-
-        form.key = SECRET.into();
-        let accepted = form.opencode_signed_in(Ok(vec![OpenCodeModel {
-            id: "kimi-k3".into(),
-            go: true,
-        }]));
-        assert_eq!(accepted, "Signed in to OpenCode");
-        assert!(
-            form.key.is_empty(),
-            "the key leaves the box once it is saved"
-        );
-
-        // Model settings write no activity-log line; even recorded as one, the
-        // text the window shows never holds the key.
-        let dir = std::env::temp_dir().join(format!("howlpc-opencode-log-{}", std::process::id()));
-        let path = dir.join("activity.log");
-        let log = crate::activity_log::ActivityLog::new(Some(path.clone()));
-        for shown in [&refused, &accepted] {
-            assert!(!shown.contains(SECRET), "{shown}");
-            log.record(crate::activity_log::Entry::note(shown.as_str()));
-        }
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains(SECRET), "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn other_providers_keep_a_typed_model_name() {
-        let file = settings_file("typed");
-        let credentials = CredentialStore::default();
-        for (provider, typed, key) in [
-            (Provider::OpenAiKey, "gpt-custom-7", "sk-test"),
-            (Provider::AnthropicKey, "claude-custom-9", "sk-ant-test"),
-            (Provider::ChatGpt, "chatgpt-custom-5", ""),
-        ] {
-            let mut form = Form::default();
-            form.choose(provider);
-            form.model = typed.into();
-            form.key = key.into();
-            if provider == Provider::ChatGpt {
-                form.account = Some("account".into());
-            }
-            assert_eq!(
-                Form::from_settings(&form.settings().unwrap()).model,
-                typed,
-                "{provider:?}"
-            );
-            if provider != Provider::ChatGpt {
-                apply(&form, &file, &credentials, |_| true).unwrap();
-                assert_eq!(
-                    Form::from_settings(&file.load().unwrap()).model,
-                    typed,
-                    "{provider:?} saved"
-                );
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn go_kimi() -> ModelSettings {
-        ModelSettings::OpenCode {
-            model: "kimi-k3".into(),
-            go: true,
-        }
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn a_saved_opencode_go_model_stays_go_when_the_window_reopens() {
-        let credentials = CredentialStore::default();
-        models::save_api_key(
-            &credentials,
-            KeyProvider::OpenCode,
-            OPENCODE_BASE_URL,
-            "oc_sk_test",
-        )
-        .unwrap();
-        let file = settings_file("reopen-go");
-        file.save(&go_kimi()).unwrap();
-
-        // Ui::reload builds the form exactly like this.
-        let reopened = Form::from_settings(&file.load().unwrap());
-        assert_eq!(reopened.settings().unwrap(), go_kimi(), "Form round-trip");
-        apply(&reopened, &file, &credentials, |_| true).unwrap();
-        assert_eq!(file.load().unwrap(), go_kimi(), "after Switch on again");
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn opencode_model_survives_switching_provider_and_back() {
-        let mut form = Form::default();
-        form.choose(Provider::OpenCode);
-        form.opencode_signed_in(Ok(vec![OpenCodeModel {
-            id: "kimi-k3".into(),
-            go: true,
-        }]));
-        assert_eq!(form.model, "kimi-k3");
-        form.choose(Provider::ChatGpt);
-        form.choose(Provider::OpenCode);
-        assert_eq!(form.settings().unwrap(), go_kimi());
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn a_reopened_window_still_lists_the_opencode_models() {
-        let reopened = Form::from_settings(&go_kimi());
-        assert_eq!(
-            reopened.opencode,
-            vec![OpenCodeModel {
-                id: "kimi-k3".into(),
-                go: true,
-            }]
-        );
-        assert_eq!(reopened.settings().unwrap(), go_kimi());
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn switch_on_works_right_after_signing_in_to_opencode() {
-        let file = settings_file("after-sign-in");
-        let credentials = CredentialStore::default();
-        let pasted = "oc_sk_test";
-        let mut form = Form::default();
-        form.choose(Provider::OpenCode);
-        models::save_api_key(
-            &credentials,
-            KeyProvider::OpenCode,
-            OPENCODE_BASE_URL,
-            pasted,
-        )
-        .unwrap();
-        form.opencode_signed_in(Ok(vec![OpenCodeModel {
-            id: "kimi-k3".into(),
-            go: true,
-        }]));
-        // Even if the key box still held the pasted key, Switch on uses only the
-        // checked, saved key.
-        form.key = pasted.into();
-        let result = apply(&form, &file, &credentials, |_| true);
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(file.load().unwrap(), form.settings().unwrap());
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn a_key_typed_for_another_provider_is_never_sent_to_opencode() {
-        let mut form = Form::default();
-        form.choose(Provider::AnthropicKey);
-        form.key = "sk-ant-secret".into();
-        // Even with the Console opened earlier, another provider's key is never checked.
-        assert_eq!(form.opencode_press(true), OpenCodePress::Refuse);
-        assert_eq!(form.opencode_press(false), OpenCodePress::Refuse);
-
-        form.choose(Provider::OpenCode);
-        form.key = "oc_sk_test".into();
-        assert_eq!(
-            form.opencode_press(false),
-            OpenCodePress::Open,
-            "the first press only opens the Console"
-        );
-        assert_eq!(form.opencode_press(true), OpenCodePress::Check);
-        form.key.clear();
-        assert_eq!(form.opencode_press(true), OpenCodePress::Empty);
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn an_opencode_result_after_choosing_another_provider_keeps_its_model() {
-        let mut form = Form::default();
-        form.choose(Provider::OpenCode);
-        form.choose(Provider::AnthropicKey);
-        form.model = "claude-custom-9".into();
-        form.opencode_signed_in(Ok(vec![OpenCodeModel {
-            id: "kimi-k3".into(),
-            go: true,
-        }]));
-        assert_eq!(form.model, "claude-custom-9");
-    }
-
-    #[test]
-    fn models_window_texts_fit_their_controls() {
-        // The wizard's rule (wizard.rs:1089): 15 px Segoe UI, about 7.5 px a character.
-        let fits = |text: &str, width: i32| {
-            text.replace('&', "").chars().count() as f32 * 7.5 <= width as f32
-        };
-        for (text, width) in [
-            ("Sign out of OpenCode", FORGET_WIDTH),
-            (key_label(Provider::OpenCode), KEY_LABEL_WIDTH),
-            ("Sign in with OpenCode", 160),
-            ("&Sign in with ChatGPT...", 176),
-            ("S&witch on", 72),
-        ] {
-            assert!(fits(text, width), "{text:?} in {width} px");
-        }
-    }
-
-    #[test]
-    fn model_combo_scrolls_long_typed_names() {
-        assert_eq!(MODEL_COMBO_STYLE & 0x0040, 0x0040, "CBS_AUTOHSCROLL");
-        assert_eq!(
-            MODEL_COMBO_STYLE & 0x0080,
-            0,
-            "0x80 is CBS_OEMCONVERT on a combo, not ES_AUTOHSCROLL"
-        );
-        assert_eq!(
-            MODEL_COMBO_STYLE & 0x0003,
-            0x0002,
-            "CBS_DROPDOWN stays editable"
-        );
-    }
-}
-
 /// What a provider's fields held, kept while the window is open, so picking
 /// another entry and coming back restores them.
 #[derive(Clone, Debug, Default)]
@@ -2588,5 +1831,762 @@ mod ui {
         // No key is saved on the runner, so the press explains what is missing
         // instead of switching anything on or sending anything.
         assert_eq!(ui::exercise_pick(), "Enter the name of the model to use.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use howlpc::llm::catalog::{MINISTRAL_3_3B, QWEN3_5_4B};
+
+    // The tests that save or forget keys use the in-memory credential store, which
+    // exists only off Windows; on Windows the store is the user's Credential Manager.
+    #[cfg(not(windows))]
+    fn settings_file(name: &str) -> SettingsFile {
+        let dir = std::env::temp_dir().join(format!(
+            "howlpc-models-window-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        SettingsFile::at(dir.join("models.json"))
+    }
+
+    #[cfg(not(windows))]
+    fn key_form() -> Form {
+        let mut form = Form::default();
+        form.choose(Provider::OpenAiKey);
+        form.model = "gpt-test".into();
+        form
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn nothing_is_switched_on_until_the_privacy_notice_is_accepted() {
+        let file = settings_file("notice");
+        let credentials = CredentialStore::default();
+        let mut form = key_form();
+        form.key = "sk-test".into();
+        let mut shown = String::new();
+        let status = apply(&form, &file, &credentials, |notice| {
+            shown = notice.to_owned();
+            false
+        });
+        assert_eq!(status, Ok("Nothing was switched on.".into()));
+        assert!(shown.contains("https://api.openai.com/v1"), "{shown}");
+        assert_eq!(file.load(), Ok(ModelSettings::Off));
+        assert!(
+            !models::has_api_key(&credentials, KeyProvider::OpenAiCompatible, OPENAI_BASE_URL)
+                .unwrap(),
+            "a declined notice saves no key"
+        );
+
+        let status = apply(&form, &file, &credentials, |_| true).unwrap();
+        assert!(status.starts_with("Switched on:"), "{status}");
+        assert_eq!(file.load().unwrap(), form.settings().unwrap());
+        assert_eq!(
+            form.key_status(&credentials),
+            "A key is saved. Leave the box empty to keep it."
+        );
+
+        let mut off = form.clone();
+        off.choose(Provider::Off);
+        assert_eq!(
+            apply(&off, &file, &credentials, |_| panic!("no notice for off")),
+            Ok("Models are off. Nothing is sent anywhere.".into())
+        );
+        assert_eq!(file.load(), Ok(ModelSettings::Off));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn missing_or_wrong_entries_are_explained_in_plain_words() {
+        let file = settings_file("errors");
+        let credentials = CredentialStore::default();
+        let never = |_: &str| panic!("no notice for an invalid form");
+
+        let mut form = key_form();
+        form.model.clear();
+        assert_eq!(
+            apply(&form, &file, &credentials, never),
+            Err("Enter the name of the model to use.".into())
+        );
+        let form = key_form();
+        assert_eq!(
+            apply(&form, &file, &credentials, never),
+            Err("Paste your API key, then press Use this model.".into())
+        );
+        let mut form = key_form();
+        form.address = "http://example.com/v1".into();
+        assert!(
+            apply(&form, &file, &credentials, never)
+                .unwrap_err()
+                .contains("https://")
+        );
+
+        let mut form = Form::default();
+        form.choose(Provider::LocalServer);
+        form.model = "qwen".into();
+        assert_eq!(form.address, LOCAL_SERVER);
+        form.address = "https://example.com/v1".into();
+        assert!(
+            apply(&form, &file, &credentials, never)
+                .unwrap_err()
+                .contains("on this PC")
+        );
+
+        let mut form = Form::default();
+        form.choose(Provider::ChatGpt);
+        form.model = "gpt-test".into();
+        assert_eq!(
+            apply(&form, &file, &credentials, never),
+            Err("Sign in with ChatGPT first.".into())
+        );
+
+        let mut form = key_form();
+        form.key = "has a space".into();
+        assert_eq!(
+            apply(&form, &file, &credentials, |_| true),
+            Err(ModelFailure::WrongKey.message().into())
+        );
+        assert_eq!(file.load(), Ok(ModelSettings::Off));
+    }
+
+    #[test]
+    fn switching_to_local_and_back_restores_the_server_settings() {
+        let mut form = Form::default();
+        form.choose(Provider::LocalServer);
+        form.model = "qwen3.5:4b".into();
+        form.address = "http://127.0.0.1:8080/v1".into();
+        let mut remembered = Remembered::default();
+        // Picking a local model switches the provider off so the local model is the one in use.
+        switch(&mut form, &mut remembered, Provider::Off);
+        assert_eq!(form.provider, Provider::Off);
+        // A provider picked later starts empty.
+        switch(&mut form, &mut remembered, Provider::AnthropicKey);
+        assert_eq!(form.model, "");
+        form.model = "claude-custom-9".into();
+        // Picking the server again brings back what it held.
+        switch(&mut form, &mut remembered, Provider::LocalServer);
+        assert_eq!(form.provider, Provider::LocalServer);
+        assert_eq!(form.address, "http://127.0.0.1:8080/v1");
+        assert_eq!(form.model, "qwen3.5:4b");
+        switch(&mut form, &mut remembered, Provider::AnthropicKey);
+        assert_eq!(form.model, "claude-custom-9");
+        // The key box never carries a key between providers.
+        form.key = "sk-secret".into();
+        switch(&mut form, &mut remembered, Provider::OpenAiKey);
+        assert!(form.key.is_empty());
+    }
+
+    #[test]
+    fn todays_models_json_round_trips_unchanged() {
+        let dir =
+            std::env::temp_dir().join(format!("howlpc-models-round-trip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = SettingsFile::at(dir.join("models.json"));
+        let saved = [
+            ModelSettings::Off,
+            ModelSettings::ChatGpt {
+                account: "account".into(),
+                model: "gpt-5-mini".into(),
+            },
+            ModelSettings::OpenAiCompatible {
+                base_url: "https://api.openai.com/v1".into(),
+                model: "gpt-5-mini".into(),
+            },
+            ModelSettings::Anthropic {
+                model: "claude-haiku-4-5".into(),
+            },
+            ModelSettings::OpenCode {
+                model: "kimi-k3".into(),
+                go: true,
+            },
+            ModelSettings::Local {
+                url: "http://127.0.0.1:11434/v1".into(),
+                model: "qwen3.5:4b".into(),
+            },
+        ];
+        for settings in saved {
+            file.save(&settings).unwrap();
+            let today = std::fs::read_to_string(file.path()).unwrap();
+            let loaded = file.load().unwrap();
+            assert_eq!(loaded, settings);
+            file.save(&loaded).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(file.path()).unwrap(),
+                today,
+                "{settings:?}"
+            );
+        }
+        // The owner's file, as today's app writes it, is saved back byte for byte.
+        let today = "{\n  \"provider\": \"local\",\n  \"url\": \"http://127.0.0.1:11434/v1\",\n  \"model\": \"qwen3.5:4b\"\n}";
+        std::fs::write(file.path(), today).unwrap();
+        file.save(&file.load().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), today);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_remembered_provider_survives_a_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("howlpc-models-remember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = SettingsFile::at(dir.join("models.json"));
+        let server = ModelSettings::Local {
+            url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3.5:4b".into(),
+        };
+        file.save_with_last(&ModelSettings::Off, Some(&server))
+            .unwrap();
+        let remembered = std::fs::read_to_string(file.path()).unwrap();
+
+        // A new window, as after a restart, reads the same file.
+        let (saved, last) = file.load_with_last().unwrap();
+        assert_eq!(saved, ModelSettings::Off);
+        assert_eq!(last, Some(server));
+        // Reading changes nothing, and saving the same choice keeps the file.
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), remembered);
+        file.save_with_last(&saved, last.as_ref()).unwrap();
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), remembered);
+        // A caller that only wants the choice still gets it.
+        assert_eq!(file.load().unwrap(), ModelSettings::Off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_build_reads_a_remembered_file_as_off() {
+        // An older Howl has today's choice format: it ignores the extra field,
+        // so it starts from Off instead of failing.
+        let text = "{\n  \"provider\": \"off\",\n  \"last\": {\n    \"provider\": \"local\",\n    \"url\": \"http://127.0.0.1:11434/v1\",\n    \"model\": \"qwen3.5:4b\"\n  }\n}";
+        let older: Result<ModelSettings, _> = serde_json::from_str(text);
+        assert_eq!(older.unwrap(), ModelSettings::Off);
+
+        let dir = std::env::temp_dir().join(format!("howlpc-models-older-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = SettingsFile::at(dir.join("models.json"));
+        std::fs::write(file.path(), text).unwrap();
+        // The local model's own file, which a read of models.json must not touch.
+        let local = howlpc::llm::LocalSettingsFile::at(dir.join("local-model.json"));
+        local
+            .save(&LocalSettings {
+                enabled: true,
+                model: QWEN3_5_4B.name.to_owned(),
+            })
+            .unwrap();
+        let local_text = std::fs::read_to_string(dir.join("local-model.json")).unwrap();
+
+        // This build reads the choice as off and never rewrites the file.
+        assert_eq!(file.load().unwrap(), ModelSettings::Off);
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), text);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("local-model.json")).unwrap(),
+            local_text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn turning_models_off_keeps_the_last_provider_after_a_restart() {
+        let file = settings_file("turn-off");
+        let server = ModelSettings::Local {
+            url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3.5:4b".into(),
+        };
+        file.save(&server).unwrap();
+        // The one write on the switch-off path.
+        keep_last_and_turn_off(&file, &server).unwrap();
+        let after = std::fs::read_to_string(file.path()).unwrap();
+        // A new window, as after a restart, reads both back.
+        let (saved, last) = file.load_with_last().unwrap();
+        assert_eq!(saved, ModelSettings::Off);
+        assert_eq!(last, Some(server));
+        // Already off: a second turn-off leaves the remembered provider alone.
+        keep_last_and_turn_off(&file, &ModelSettings::Off).unwrap();
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), after);
+    }
+
+    #[test]
+    fn a_cancel_after_the_runtime_says_the_runtime_is_installed() {
+        assert_eq!(
+            canceled_message(false),
+            "Download canceled. Nothing was kept."
+        );
+        assert!(canceled_message(true).contains("runtime is installed"));
+        assert!(!canceled_message(true).contains("Nothing was kept"));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_saved_choice_fills_the_form_and_a_key_can_be_forgotten() {
+        let file = settings_file("reload");
+        let credentials = CredentialStore::default();
+        let mut form = Form::default();
+        form.choose(Provider::AnthropicKey);
+        form.model = "claude-test".into();
+        form.key = "sk-ant-test".into();
+        apply(&form, &file, &credentials, |_| true).unwrap();
+
+        let reloaded = Form::from_settings(&file.load().unwrap());
+        assert_eq!(reloaded.provider, Provider::AnthropicKey);
+        assert_eq!(reloaded.model, "claude-test");
+        assert!(reloaded.key.is_empty());
+        assert_eq!(
+            forget_key(&reloaded, &credentials),
+            "The saved key is forgotten."
+        );
+        assert_eq!(
+            reloaded.key_status(&credentials),
+            "No key is saved for this service yet."
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn forget_removes_only_the_key_saved_for_the_address_in_the_form() {
+        let credentials = CredentialStore::default();
+        let saved = key_form();
+        models::save_api_key(
+            &credentials,
+            KeyProvider::OpenAiCompatible,
+            &saved.base_url(),
+            "sk-test",
+        )
+        .unwrap();
+        let has_key = |form: &Form| {
+            models::has_api_key(
+                &credentials,
+                KeyProvider::OpenAiCompatible,
+                &form.base_url(),
+            )
+            .unwrap()
+        };
+
+        let mut other = key_form();
+        other.address = "https://models.example.com/v1".into();
+        assert_eq!(
+            forget_key(&other, &credentials),
+            "No key is saved for this service, so nothing was forgotten."
+        );
+        assert!(has_key(&saved), "the first service keeps its key");
+
+        assert_eq!(
+            forget_key(&saved, &credentials),
+            "The saved key is forgotten."
+        );
+        assert!(!has_key(&saved));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_key_that_cannot_be_read_is_a_storage_error_and_nothing_is_switched_on() {
+        let file = settings_file("unreadable");
+        let credentials = CredentialStore::unreadable();
+        let storage = ModelFailure::CredentialStore.message();
+        let form = key_form();
+        assert_eq!(
+            apply(&form, &file, &credentials, |_| panic!("no notice")),
+            Err(storage.into())
+        );
+        assert_eq!(file.load(), Ok(ModelSettings::Off));
+        assert_eq!(form.key_status(&credentials), storage);
+        assert_eq!(forget_key(&form, &credentials), storage);
+    }
+
+    #[test]
+    fn the_window_fits_a_1366x768_screen_at_125_percent_with_its_buttons_on_screen() {
+        let at_125 = |value: i32| (value * 120 + 48) / 96;
+        // A tool window's caption and fixed frame at 125% stay under 40 px.
+        let (width, height) = (at_125(WIDTH) + 16, at_125(HEIGHT) + 40);
+        assert!(
+            height <= 708,
+            "{height} px is taller than the 708 px work area"
+        );
+        assert!(width <= 1366);
+
+        let work = [0, 0, 1366, 708];
+        let (x, y) = place(work, width, height);
+        assert!(x >= 0 && x + width <= 1366);
+        assert!(y >= 0 && y + height <= 708);
+        assert_eq!(place([0, 0, 1000, 800], 600, 400), (200, 200));
+        assert_eq!(
+            place([100, 50, 700, 450], 800, 500),
+            (100, 50),
+            "too big: the caption stays on screen"
+        );
+        assert_eq!(place([-1920, 0, 0, 1040], 800, 600), (-1360, 220));
+    }
+
+    #[test]
+    fn the_local_model_shows_its_size_and_state_before_any_download() {
+        assert_eq!(
+            model_line(&QWEN3_5_4B),
+            "Qwen3.5-4B · 2.1 GB download · needs 3.5 GB free"
+        );
+        let nothing = OnDisk {
+            runtime: false,
+            model: false,
+        };
+        let everything = OnDisk {
+            runtime: true,
+            model: true,
+        };
+        let on = LocalSettings {
+            enabled: true,
+            model: QWEN3_5_4B.name.into(),
+        };
+        assert_eq!(
+            local_status(&on, nothing),
+            "On, but not downloaded yet: 2.2 GB to download. Press Download."
+        );
+        assert_eq!(
+            local_status(&on, everything),
+            "On. Qwen3.5-4B is downloaded and runs only on this PC."
+        );
+        let off = LocalSettings {
+            enabled: false,
+            model: MINISTRAL_3_3B.name.into(),
+        };
+        assert_eq!(
+            local_status(&off, nothing),
+            "Off. Turning it on needs a 2.0 GB download."
+        );
+        let question = download_question(&QWEN3_5_4B, nothing).unwrap();
+        assert!(
+            question.contains("Qwen3.5-4B from Hugging Face (2.1 GB)"),
+            "{question}"
+        );
+        assert!(
+            question.contains("llama.cpp runtime from GitHub (27 MB)"),
+            "{question}"
+        );
+        assert_eq!(download_question(&QWEN3_5_4B, everything), None);
+        assert_eq!(
+            local_error(&LocalModelError::NotDownloaded {
+                item: "Qwen3.5-4B".into()
+            }),
+            "The local model is not set up: Qwen3.5-4B is not downloaded."
+        );
+    }
+
+    #[test]
+    fn opencode_is_offered_next_to_the_other_providers() {
+        assert!(PROVIDERS.contains(&Provider::OpenCode));
+        assert_eq!(Provider::OpenCode.label(), "Sign in with OpenCode");
+        assert_eq!(key_label(Provider::OpenCode), "Paste your OpenCode API key");
+        assert_eq!(key_label(Provider::OpenAiKey), "API &key:");
+        assert_eq!(OPENCODE_KEYS_URL, "https://opencode.ai/console");
+        assert_eq!(
+            Form::from_settings(&ModelSettings::OpenCode {
+                model: "m".into(),
+                go: true
+            })
+            .provider,
+            Provider::OpenCode
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn opencode_signed_in_fills_the_model_list() {
+        let mut form = Form::default();
+        form.choose(Provider::OpenCode);
+        form.key = "oc_sk_test".into();
+        let listed = vec![
+            OpenCodeModel {
+                id: "kimi-k3".into(),
+                go: true,
+            },
+            OpenCodeModel {
+                id: "claude-sonnet-5-5".into(),
+                go: false,
+            },
+        ];
+        assert_eq!(
+            form.opencode_signed_in(Ok(listed.clone())),
+            "Signed in to OpenCode"
+        );
+        assert_eq!(form.opencode, listed);
+        assert_eq!(form.model, "kimi-k3");
+        assert!(form.key.is_empty(), "the saved key leaves the box");
+        assert_eq!(
+            form.settings().unwrap(),
+            ModelSettings::OpenCode {
+                model: "kimi-k3".into(),
+                go: true
+            }
+        );
+        form.model = "claude-sonnet-5-5".into();
+        assert_eq!(
+            form.settings().unwrap(),
+            ModelSettings::OpenCode {
+                model: "claude-sonnet-5-5".into(),
+                go: false
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn sign_out_of_opencode_removes_the_key_and_models() {
+        let credentials = CredentialStore::default();
+        models::save_api_key(
+            &credentials,
+            KeyProvider::OpenCode,
+            OPENCODE_BASE_URL,
+            "oc_sk_test",
+        )
+        .unwrap();
+        let mut form = Form::default();
+        form.choose(Provider::OpenCode);
+        form.opencode = vec![OpenCodeModel {
+            id: "kimi-k3".into(),
+            go: true,
+        }];
+        form.model = "kimi-k3".into();
+
+        assert_eq!(
+            form.opencode_button(&credentials, false),
+            "Sign in with OpenCode",
+            "signing out is the Forget button's job"
+        );
+        assert_eq!(
+            form.sign_out_opencode(&credentials),
+            "Signed out of OpenCode."
+        );
+        assert!(
+            !models::has_api_key(&credentials, KeyProvider::OpenCode, OPENCODE_BASE_URL).unwrap()
+        );
+        assert!(form.opencode.is_empty());
+        assert_eq!(
+            form.opencode_button(&credentials, false),
+            "Sign in with OpenCode"
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn opencode_key_never_reaches_the_log() {
+        const SECRET: &str = "SECRET-7731";
+        let mut form = Form::default();
+        form.choose(Provider::OpenCode);
+
+        form.key = SECRET.into();
+        let refused = form.opencode_signed_in(Err(SignInFailure::WrongKey));
+        assert_eq!(
+            refused,
+            "That key didn't work. Check it in your OpenCode Console."
+        );
+
+        form.key = SECRET.into();
+        let accepted = form.opencode_signed_in(Ok(vec![OpenCodeModel {
+            id: "kimi-k3".into(),
+            go: true,
+        }]));
+        assert_eq!(accepted, "Signed in to OpenCode");
+        assert!(
+            form.key.is_empty(),
+            "the key leaves the box once it is saved"
+        );
+
+        // Model settings write no activity-log line; even recorded as one, the
+        // text the window shows never holds the key.
+        let dir = std::env::temp_dir().join(format!("howlpc-opencode-log-{}", std::process::id()));
+        let path = dir.join("activity.log");
+        let log = crate::activity_log::ActivityLog::new(Some(path.clone()));
+        for shown in [&refused, &accepted] {
+            assert!(!shown.contains(SECRET), "{shown}");
+            log.record(crate::activity_log::Entry::note(shown.as_str()));
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(SECRET), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn other_providers_keep_a_typed_model_name() {
+        let file = settings_file("typed");
+        let credentials = CredentialStore::default();
+        for (provider, typed, key) in [
+            (Provider::OpenAiKey, "gpt-custom-7", "sk-test"),
+            (Provider::AnthropicKey, "claude-custom-9", "sk-ant-test"),
+            (Provider::ChatGpt, "chatgpt-custom-5", ""),
+        ] {
+            let mut form = Form::default();
+            form.choose(provider);
+            form.model = typed.into();
+            form.key = key.into();
+            if provider == Provider::ChatGpt {
+                form.account = Some("account".into());
+            }
+            assert_eq!(
+                Form::from_settings(&form.settings().unwrap()).model,
+                typed,
+                "{provider:?}"
+            );
+            if provider != Provider::ChatGpt {
+                apply(&form, &file, &credentials, |_| true).unwrap();
+                assert_eq!(
+                    Form::from_settings(&file.load().unwrap()).model,
+                    typed,
+                    "{provider:?} saved"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn go_kimi() -> ModelSettings {
+        ModelSettings::OpenCode {
+            model: "kimi-k3".into(),
+            go: true,
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_saved_opencode_go_model_stays_go_when_the_window_reopens() {
+        let credentials = CredentialStore::default();
+        models::save_api_key(
+            &credentials,
+            KeyProvider::OpenCode,
+            OPENCODE_BASE_URL,
+            "oc_sk_test",
+        )
+        .unwrap();
+        let file = settings_file("reopen-go");
+        file.save(&go_kimi()).unwrap();
+
+        // Ui::reload builds the form exactly like this.
+        let reopened = Form::from_settings(&file.load().unwrap());
+        assert_eq!(reopened.settings().unwrap(), go_kimi(), "Form round-trip");
+        apply(&reopened, &file, &credentials, |_| true).unwrap();
+        assert_eq!(file.load().unwrap(), go_kimi(), "after Switch on again");
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn opencode_model_survives_switching_provider_and_back() {
+        let mut form = Form::default();
+        form.choose(Provider::OpenCode);
+        form.opencode_signed_in(Ok(vec![OpenCodeModel {
+            id: "kimi-k3".into(),
+            go: true,
+        }]));
+        assert_eq!(form.model, "kimi-k3");
+        form.choose(Provider::ChatGpt);
+        form.choose(Provider::OpenCode);
+        assert_eq!(form.settings().unwrap(), go_kimi());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_reopened_window_still_lists_the_opencode_models() {
+        let reopened = Form::from_settings(&go_kimi());
+        assert_eq!(
+            reopened.opencode,
+            vec![OpenCodeModel {
+                id: "kimi-k3".into(),
+                go: true,
+            }]
+        );
+        assert_eq!(reopened.settings().unwrap(), go_kimi());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn switch_on_works_right_after_signing_in_to_opencode() {
+        let file = settings_file("after-sign-in");
+        let credentials = CredentialStore::default();
+        let pasted = "oc_sk_test";
+        let mut form = Form::default();
+        form.choose(Provider::OpenCode);
+        models::save_api_key(
+            &credentials,
+            KeyProvider::OpenCode,
+            OPENCODE_BASE_URL,
+            pasted,
+        )
+        .unwrap();
+        form.opencode_signed_in(Ok(vec![OpenCodeModel {
+            id: "kimi-k3".into(),
+            go: true,
+        }]));
+        // Even if the key box still held the pasted key, Switch on uses only the
+        // checked, saved key.
+        form.key = pasted.into();
+        let result = apply(&form, &file, &credentials, |_| true);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(file.load().unwrap(), form.settings().unwrap());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_key_typed_for_another_provider_is_never_sent_to_opencode() {
+        let mut form = Form::default();
+        form.choose(Provider::AnthropicKey);
+        form.key = "sk-ant-secret".into();
+        // Even with the Console opened earlier, another provider's key is never checked.
+        assert_eq!(form.opencode_press(true), OpenCodePress::Refuse);
+        assert_eq!(form.opencode_press(false), OpenCodePress::Refuse);
+
+        form.choose(Provider::OpenCode);
+        form.key = "oc_sk_test".into();
+        assert_eq!(
+            form.opencode_press(false),
+            OpenCodePress::Open,
+            "the first press only opens the Console"
+        );
+        assert_eq!(form.opencode_press(true), OpenCodePress::Check);
+        form.key.clear();
+        assert_eq!(form.opencode_press(true), OpenCodePress::Empty);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn an_opencode_result_after_choosing_another_provider_keeps_its_model() {
+        let mut form = Form::default();
+        form.choose(Provider::OpenCode);
+        form.choose(Provider::AnthropicKey);
+        form.model = "claude-custom-9".into();
+        form.opencode_signed_in(Ok(vec![OpenCodeModel {
+            id: "kimi-k3".into(),
+            go: true,
+        }]));
+        assert_eq!(form.model, "claude-custom-9");
+    }
+
+    #[test]
+    fn models_window_texts_fit_their_controls() {
+        // The wizard's rule (wizard.rs:1089): 15 px Segoe UI, about 7.5 px a character.
+        let fits = |text: &str, width: i32| {
+            text.replace('&', "").chars().count() as f32 * 7.5 <= width as f32
+        };
+        for (text, width) in [
+            ("Sign out of OpenCode", FORGET_WIDTH),
+            (key_label(Provider::OpenCode), KEY_LABEL_WIDTH),
+            ("Sign in with OpenCode", 160),
+            ("&Sign in with ChatGPT...", 176),
+            ("S&witch on", 72),
+        ] {
+            assert!(fits(text, width), "{text:?} in {width} px");
+        }
+    }
+
+    #[test]
+    fn model_combo_scrolls_long_typed_names() {
+        assert_eq!(MODEL_COMBO_STYLE & 0x0040, 0x0040, "CBS_AUTOHSCROLL");
+        assert_eq!(
+            MODEL_COMBO_STYLE & 0x0080,
+            0,
+            "0x80 is CBS_OEMCONVERT on a combo, not ES_AUTOHSCROLL"
+        );
+        assert_eq!(
+            MODEL_COMBO_STYLE & 0x0003,
+            0x0002,
+            "CBS_DROPDOWN stays editable"
+        );
     }
 }
