@@ -14,6 +14,7 @@ use crate::{
     },
 };
 use std::{
+    path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
@@ -370,6 +371,15 @@ impl Scope for WindowScope {
             itself.is_some_and(|itself| is_menu_opener(&itself, &element.name))
                 || menu_opener_at(bounds, &element.name)
         })
+    }
+
+    fn saved_file(&mut self) -> Option<PathBuf> {
+        self.events.saved_file()
+    }
+
+    #[allow(unsafe_code)]
+    fn window_gone(&mut self, window: u64) -> bool {
+        !unsafe { IsWindow(Some(HWND(window as usize as *mut _))) }.as_bool()
     }
 
     fn follow_dialog(&mut self) -> Option<String> {

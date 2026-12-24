@@ -304,6 +304,8 @@ pub enum Evidence {
     Changed(String),
     /// The action opened a dialog, which the task now works in.
     Opened(String),
+    /// The action saved this file, by its full path, as the file itself shows.
+    Saved(String),
     NoChange,
     Unknown,
 }
@@ -350,6 +352,12 @@ pub trait Observer {
     /// Wait a bounded time for the change `action` should cause, compared
     /// with `before`.
     fn evidence(&mut self, action: &Action, before: &Snapshot) -> Evidence;
+
+    /// Whether the window a snapshot named `window` no longer exists. False when that
+    /// cannot be told.
+    fn window_gone(&mut self, _window: u64) -> bool {
+        false
+    }
 
     /// Whether [`Observer::pause`] can let time pass. Only then is an action held back
     /// for another look at the screen.

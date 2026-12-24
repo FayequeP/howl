@@ -260,7 +260,24 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   either, and a later wait or a result of another action does not change that. When
   the click opened a dialog, the plan and the ending say that instead, the ending
   without the dialog's title.
-- **What settles a click or key press.** Only text read back from the very field that
+- **What Howl proves itself.** Two results of a click are more than a response:
+  - A Save As that closed and left the file it named new or changed since the click, and
+    no longer changing. The plan shows `done (saved "july.txt")`. A save in place, or one
+    that replaces a file after a "Yes", has no such proof.
+  - A close, once the window it was sent to no longer exists: `done (the window closed)`.
+
+  That settles the click itself, the click that opened its dialog, the file name typed
+  there and the click on the menu right before, and nothing else. The next turn tells the
+  model what was checked; the model still decides whether the task is done. The task ends
+  as "Done" only when every message of the user is an exact order to save, to close or
+  both, the proofs meet all of them (the file by its full path, or by its name in the
+  folder the dialog offered) and the task did nothing else but focus, scroll, wait or
+  look. Exact orders are those of "Closing a window" above, and a save alone, such as
+  `save this to C:\notes\july.txt`, also after "no," or before "instead". Anything else
+  ends as "Not confirmed: Howl saw the click in step 4 save a file, not whether that is
+  all you asked for". So does an exact order to close, or to save to a named file, that
+  Howl has no proof of, even when nothing was sent.
+- **What settles a click or key press.** Besides such a proof, only text read back from the very field that
   was clicked, or, after `tab`, `shift+tab` or `ctrl+a`, a later confirmed focus or
   typed text. Cancelling or rewriting its step does not: one that was sent and showed
   nothing still ends the task as "Not confirmed: Howl saw no change after the click in

@@ -55,6 +55,10 @@ type RuntimeId = Vec<i32>;
 type EventIndex = Arc<Mutex<HashMap<RuntimeId, ElementRef>>>;
 type InputWatch = Arc<Mutex<Option<InputEvidence>>>;
 const INVOKE_POLL: Duration = Duration::from_millis(50);
+/// How long a file must stay as it is before its save counts as finished, and how long
+/// that is waited for.
+const WRITE_SETTLES: Duration = Duration::from_millis(250);
+const WRITE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct InputEvidence {
@@ -75,6 +79,8 @@ pub struct NativeUiEvents {
     probes: Option<SyncSender<InvokeProbe>>,
     index: EventIndex,
     session: Rc<Session>,
+    /// The file the last action wrote, as it was when that was seen.
+    saved: Option<(PathBuf, FileStamp)>,
 }
 
 pub(crate) struct Session {
@@ -143,19 +149,31 @@ impl SaveAttempt {
     }
 
     fn verified_event(&self, dialog_open: bool) -> Option<UiEvent> {
-        if dialog_open {
-            return None;
-        }
-        self.destinations
-            .iter()
-            .any(|(path, before)| {
-                file_stamp(path)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|after| before.as_ref() != Some(&after))
-            })
-            .then_some(self.expected)
+        (!dialog_open && self.written().is_some()).then_some(self.expected)
     }
+
+    /// The file that is new or changed since Save was pressed, as it is now.
+    fn written(&self) -> Option<(PathBuf, FileStamp)> {
+        self.destinations.iter().find_map(|(path, before)| {
+            let after = file_stamp(path).ok().flatten()?;
+            (before.as_ref() != Some(&after)).then(|| (path.clone(), after))
+        })
+    }
+}
+
+/// Whether a file last seen as `stamp` is there and stops changing in time, as `look` reads
+/// it. An app creates the file before it fills it.
+fn write_settles<T: PartialEq>(mut stamp: T, mut look: impl FnMut() -> Option<T>) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < WRITE_WAIT {
+        thread::sleep(WRITE_SETTLES);
+        match look() {
+            Some(now) if now == stamp => return true,
+            Some(now) => stamp = now,
+            None => return false,
+        }
+    }
+    false
 }
 
 fn local_save_destination(path: PathBuf, folder: Option<&Path>) -> Option<PathBuf> {
@@ -571,6 +589,7 @@ impl NativeUi {
                 probes: None,
                 index,
                 session: shared.clone(),
+                saved: None,
             },
             NativeExecutor::new(shared),
         ))
@@ -1673,6 +1692,7 @@ fn bounds_are_clipped_to_the_window_and_empty_ones_are_dropped() {
 
 impl UiEvents for NativeUiEvents {
     fn discard_pending(&mut self) {
+        self.saved = None;
         self.session.dialog_invoke.take();
         self.session.invoke_evidence.borrow_mut().take();
         let _guard = self.index.lock().unwrap();
@@ -1742,6 +1762,13 @@ impl UiEvents for NativeUiEvents {
 }
 
 impl NativeUiEvents {
+    /// The file the last action wrote through a Save As that closed, once it stopped
+    /// changing.
+    pub(crate) fn saved_file(&mut self) -> Option<PathBuf> {
+        let (path, stamp) = self.saved.take()?;
+        write_settles(stamp, || file_stamp(&path).ok().flatten()).then_some(path)
+    }
+
     fn next_save_event(&mut self, timeout: Duration) -> Option<UiEvent> {
         let mut watched = self.session.dialog_invoke.borrow_mut();
         let invoke = watched.as_ref()?;
@@ -1754,6 +1781,7 @@ impl NativeUiEvents {
             }
             let dialog_open = unsafe { IsWindow(Some(self.session.window)) }.as_bool();
             if let Some(event) = invoke.verified_event(dialog_open) {
+                self.saved = invoke.written();
                 watched.take();
                 return Some(event);
             }
@@ -1799,6 +1827,58 @@ mod save_tests {
         assert_eq!(cancelled, None);
         assert_eq!(still_open, None);
         assert_eq!(saved, Some(expected));
+    }
+
+    /// A folder of its own, and a Save pressed with `named` in the file-name box.
+    fn pressed(named: &str) -> (PathBuf, SaveAttempt) {
+        let folder = std::env::temp_dir().join(format!(
+            "howlpc-saved-file-{}-{}",
+            std::process::id(),
+            GENERATION.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("older.txt"), "older").unwrap();
+        let expected = UiEvent {
+            source: ElementRef { snapshot: 1, id: 1 },
+            kind: ChangeKind::Invoked,
+        };
+        let attempt = SaveAttempt::new(expected, Some(named.into()), Some(folder.clone()), true);
+        (folder, attempt)
+    }
+
+    #[test]
+    fn the_saved_file_is_the_one_the_box_named_and_no_other() {
+        for (named, written, saved) in [
+            ("plan.txt", "plan.txt", Some("plan.txt")),
+            ("plan", "plan.txt", Some("plan.txt")),
+            ("older.txt", "older.txt", Some("older.txt")),
+            ("plan.txt", "other.txt", None),
+            ("older.txt", "other.txt", None),
+        ] {
+            let (folder, attempt) = pressed(named);
+            fs::write(folder.join(written), "new words").unwrap();
+            let found = attempt.written().map(|(path, _)| path);
+            let expected = saved.map(|name| folder.join(name));
+            fs::remove_dir_all(&folder).unwrap();
+            assert_eq!(found, expected, "{named} {written}");
+        }
+    }
+
+    #[test]
+    fn a_file_counts_once_it_stops_changing() {
+        let settles = |looks: &[Option<u32>]| {
+            let mut looks = looks.iter().copied();
+            write_settles(0, || looks.next().expect("it is not read again"))
+        };
+        assert!(settles(&[Some(0)]));
+        assert!(settles(&[Some(40), Some(80), Some(80)]));
+        assert!(!settles(&[Some(40), None]), "the file is gone again");
+        let mut size = 0;
+        let growing = || {
+            size += 1;
+            Some(size)
+        };
+        assert!(!write_settles(0, growing));
     }
 }
 

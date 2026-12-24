@@ -46,7 +46,9 @@ voice CLI can also replay a saved multi-step skill.
   says the command was sent but no change was confirmed. A task the model planned
   is **Done** only when Howl saw the result of each action itself, such as typed
   text read back. After a click or key press it usually sees only the app respond,
-  or a dialog open, so the task ends **Not confirmed** with what the model says.
+  or a dialog open, so the task ends **Not confirmed** with what the model says. A plain
+  order to save to a new file or to close is **Done** once Howl has seen the file
+  written or the window gone.
 - **Howl Jr** works on one multi-step goal in the background while you keep
   using the PC. A job acts only through UI Automation patterns, never the
   pointer, keyboard, focus or clipboard. See

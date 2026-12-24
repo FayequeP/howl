@@ -88,7 +88,9 @@ Know the limits:
 - **Done** means Howl saw a change, not that the result is what you wanted. If
   Howl says the change was not confirmed, look before you try again. A multi-step
   task that clicked something or pressed a key usually ends **Not confirmed**, since
-  Howl sees only that the app responded or a dialog opened. Clicking a field and then
+  Howl sees only that the app responded or a dialog opened. A request for nothing but a
+  save to a new file or a close, such as "save this as july.txt and close", ends **Done**
+  once Howl has seen the file written and the window gone. Clicking a field and then
   typing into it still ends **Done**. After a click Howl may keep looking at the
   window for up to 3 seconds before it ends the task; Stop works meanwhile.
 - **Howl has no undo.** Use the app's own undo, such as Ctrl+Z.

@@ -11,7 +11,7 @@ use crate::{
     uia::contract::{Bounds, Element, Snapshot, Toggled, UiEvents, UiReader},
     verification::contract::{Verification, Verifier},
 };
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepOutcome {
@@ -104,6 +104,19 @@ pub trait Scope: UiReader + UiEvents {
     /// What identifies the scope's window (its window handle), when it has one.
     fn window_id(&mut self) -> Option<u64> {
         None
+    }
+
+    /// The file the last action wrote, by the file itself: a Save As whose dialog closed
+    /// and whose file is new or changed since, and no longer changing. Asked once, right
+    /// after the action.
+    fn saved_file(&mut self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Whether the window that [`Scope::window_id`] named `window` no longer exists.
+    /// False when that cannot be told.
+    fn window_gone(&mut self, _window: u64) -> bool {
+        false
     }
 
     /// When the last action opened a dialog, make it the scope and return its title.
