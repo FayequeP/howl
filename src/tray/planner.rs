@@ -3698,17 +3698,8 @@ pub fn run(
             .find(|element| element.reference == *reference)
             .map(|element| log_target(element, op, &words, typed, seen, &planned.noted))
     };
-    // What the steps meant to type, whether or not they were sent: a value
-    // refused or never reached is not in the typed values the maskers know.
-    let meant = planned_text(&planned.task);
     // The maskers the pill and the log use, applied before anything is cut.
-    let mask = |text: &str| {
-        let mut text = activity_log::mask_noted(&typed.hide(text), &planned.noted);
-        for value in &meant {
-            text = text.replace(value.as_str(), activity_log::HIDDEN_TEXT);
-        }
-        text
-    };
+    let mask = |text: &str| activity_log::mask_noted(&private.hide(text), &planned.noted);
     let mut ended = ended(
         &planned.task,
         outcome,
@@ -14359,6 +14350,71 @@ mod tests {
             assert!(!format!("{kept:?}").contains("Wist"), "{name}: {kept:#?}");
             assert_eq!(kept.done_steps(), 1, "{name}: {kept:#?}");
         }
+    }
+
+    /// Text that ends with the start of a private word or starts with its end, the two
+    /// joined, and the part of the word the text does not hold.
+    const OVERLAPS: [(&str, &str, &str); 2] = [
+        ("Forecast Wist", "Forecast Wisteriacrescent", "eria"),
+        ("crescent Forecast", "Wisteriacrescent Forecast", "Wist"),
+    ];
+
+    #[test]
+    fn a_reply_keeps_no_part_of_a_note_word_that_meets_typed_or_planned_text() {
+        let mut leaks = Vec::new();
+        for (text, joined, rest) in OVERLAPS {
+            // The second box is missing, so that text is planned and never typed.
+            for (what, target) in [("typed", r#""control":1"#), ("planned", r#""name":"Nope""#)] {
+                let mut rig = Rig::new();
+                rig.desk.windows = vec![Window::new("Form", &[(Role::Edit, "Search")], &rig.log)];
+                let first = format!(r#"{{"act":1,"step":1,"do":"type",{target},"text":"{text}"}}"#);
+                let reply = format!(r#"{{"ask":"Is {joined} the right one?"}}"#);
+                let mut model =
+                    model(&[&[r#"{"step":1,"goal":"It is typed"}"#, &first], &[&reply]]);
+                let mut planned = with_private_note(task("tidy up"));
+                let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+                assert_eq!(rig.actions().len(), usize::from(what == "typed"));
+                let answer = ended.answer.expect("the model's question");
+                for kept in [answer, ended.ending] {
+                    if kept.contains(rest) || what == "planned" && kept.contains("Forecast") {
+                        leaks.push(format!("{what} {text}: {kept}"));
+                    }
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn a_command_without_the_planner_keeps_no_part_of_a_note_word_that_meets_typed_text() {
+        let mut leaks = Vec::new();
+        for (text, joined, rest) in OVERLAPS {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Form",
+                &[(Role::Edit, "Search"), (Role::Button, joined)],
+                &rig.log,
+            );
+            let command = format!("type {text} into Search, then click {joined}");
+            let result = in_grammar(&mut rig, &command, None);
+            assert_eq!(rig.actions().len(), 2, "{}", result.message);
+            let runs = crate::run_view::Runs::without_words_of(|| {
+                vec!["My case is Wisteriacrescent".to_owned()]
+            });
+            let mut log = runs.lock();
+            let now = Instant::now();
+            log.begin(1, None, std::time::SystemTime::now(), now);
+            for entry in rig.logged.borrow().iter() {
+                log.entry(entry);
+            }
+            let end = crate::run_view::End::of(Some(result.outcome), false);
+            log.end(1, crate::run_view::Ending::of(end, &result.message), now);
+            let kept = format!("{:?}", log.shown().expect("the run"));
+            if kept.contains(rest) {
+                leaks.push(format!("{text}: {kept}"));
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
     }
 
     #[test]

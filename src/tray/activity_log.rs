@@ -1030,16 +1030,24 @@ fn masked_words(note: &str) -> Vec<String> {
         .collect()
 }
 
-/// What `text` holds of a word of `noted` that a "…" cut short: the start of the word,
-/// or of a run of them written without spaces.
+/// What `text` holds of a word of `noted`, or of a run of them written without spaces,
+/// that was cut: its start before a "…" or [`HIDDEN_TEXT`], or any part of it after
+/// [`HIDDEN_TEXT`], which stands for typed text that held the rest.
 pub fn cut_notes(text: &str, noted: &[String]) -> Vec<String> {
+    let apart = |c: char| !c.is_alphanumeric();
+    let hidden = || text.match_indices(HIDDEN_TEXT);
     let cuts: Vec<&str> = text
         .match_indices('…')
-        .filter_map(|(at, _)| text[..at].rsplit(|c: char| !c.is_alphanumeric()).next())
+        .chain(hidden())
+        .filter_map(|(at, _)| text[..at].rsplit(apart).next())
         .filter(|cut| !cut.is_empty())
         .collect();
+    let rests: Vec<&str> = hidden()
+        .filter_map(|(at, mark)| text[at + mark.len()..].split(apart).next())
+        .filter(|rest| !rest.is_empty())
+        .collect();
     let mut found = Vec::new();
-    if cuts.is_empty() {
+    if cuts.is_empty() && rests.is_empty() {
         return found;
     }
     for note in noted {
@@ -1051,6 +1059,12 @@ pub fn cut_notes(text: &str, noted: &[String]) -> Vec<String> {
             found.extend(cuts.iter().filter(starts).map(|cut| (*cut).to_owned()));
             at += word.len();
         }
+        let holds = |rest: &&&str| {
+            let rest = known(rest);
+            run.char_indices()
+                .any(|(at, _)| prefix_match(&run[at..], &rest).is_some())
+        };
+        found.extend(rests.iter().filter(holds).map(|rest| (*rest).to_owned()));
     }
     found
 }
