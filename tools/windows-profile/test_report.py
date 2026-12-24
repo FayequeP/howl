@@ -231,6 +231,24 @@ class RealLoads(unittest.TestCase):
                         [f"trial 1: marked {state}, but no model process was seen in its window"],
                     )
 
+    def test_an_unknown_trial_marked_model_expected_without_a_model_sample_is_unmeasured(self):
+        measured = session(model_from=99_999)
+        row = trial(1000, 3000, state="unknown", model_expected=True)
+        summary = summarize([measured], [row])
+        got = group(summary, state="unknown")
+        self.assertEqual((got["attempts"], got["verified"], got["unmeasured"]), (1, 1, 1))
+        self.assertIsNone(got["cpu_ms_per_verified"])
+        for field in ("peak_working_set", "peak_private_working_set", "peak_commit"):
+            self.assertIsNone(got[field], field)
+        self.assertEqual(
+            summary["problems"],
+            ["trial 1: marked unknown, but no model process was seen in its window"],
+        )
+        self.assertIn(
+            "| base | unknown | 1/1 | 0 | 1 | – | – | – | – | – | – | – |",
+            render(summary),
+        )
+
     def test_a_load_that_was_expected_and_seen_is_measured(self):
         summary = summarize([released_and_restarted()], [
             trial(0, 2000, state="cold", model_expected=True), trial(6000, 8000, state="after_idle", model_expected=True),
