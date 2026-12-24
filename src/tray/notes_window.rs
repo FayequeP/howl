@@ -90,7 +90,7 @@ pub fn delete(file: &NotesFile, app: &str) -> Result<Notes, NotesError> {
 }
 
 #[cfg(all(windows, test))]
-pub(super) use ui::{FORGET, controls, file, show_in};
+pub(super) use ui::{FORGET, controls, show_in};
 
 const LINE: i32 = 21;
 
@@ -174,7 +174,7 @@ pub fn layout(work: [i32; 2], framed: impl Fn(&Layout) -> [i32; 2]) -> &'static 
 }
 
 #[cfg(windows)]
-pub(super) use ui::{dialog_message, open, review};
+pub(super) use ui::{dialog_message, file, open, review};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -243,7 +243,7 @@ mod ui {
     }
 
     #[cfg(not(test))]
-    fn file() -> Option<NotesFile> {
+    pub fn file() -> Option<NotesFile> {
         NotesFile::default_location()
     }
 
