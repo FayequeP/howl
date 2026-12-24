@@ -766,6 +766,17 @@ impl Typed {
         self.hide_with(text, None)
     }
 
+    /// [`Typed::hide`], with a short value hidden inside a longer word too.
+    pub fn hide_anywhere(&self, text: &str) -> String {
+        let (mut parts, words) = self.split(None);
+        parts.extend(words);
+        let (hidden, _) = hide(text, &parts, &[]);
+        if leaks(&hidden, &parts) {
+            return HIDDEN_TEXT.to_string();
+        }
+        hidden
+    }
+
     /// [`Typed::hide`], with `current` typed too.
     pub fn hide_with(&self, text: &str, current: Option<&str>) -> String {
         let (parts, words) = self.split(current);
@@ -1016,22 +1027,31 @@ fn too_common(word: &str) -> bool {
 /// [`too_common`]). A word cut inside one of them is hidden too (see [`cut_notes`]),
 /// and a line masked before keeps its marks.
 pub fn mask_noted(text: &str, noted: &[String]) -> String {
+    mask_with(text, noted, true)
+}
+
+/// [`mask_noted`] for a live line: a cut word stays, so choices can be told apart.
+pub fn mask_whole(text: &str, noted: &[String]) -> String {
+    mask_with(text, noted, false)
+}
+
+fn mask_with(text: &str, noted: &[String], cut: bool) -> String {
     if noted.is_empty() {
         return text.to_owned();
     }
     if text.contains(NOTE_TEXT) {
         let parts: Vec<String> = text
             .split(NOTE_TEXT)
-            .map(|part| mask_noted(part, noted))
+            .map(|part| mask_with(part, noted, cut))
             .collect();
         return parts.join(NOTE_TEXT);
     }
     let limit = text.chars().count();
     let mut parts: Vec<Vec<Glyph>> = Vec::new();
-    let mut words: Vec<Vec<Glyph>> = cut_notes(text, noted)
-        .iter()
-        .map(|cut| known(cut))
-        .collect();
+    let mut words: Vec<Vec<Glyph>> = Vec::new();
+    if cut {
+        words.extend(cut_notes(text, noted).iter().map(|cut| known(cut)));
+    }
     for note in noted {
         let kept = masked_words(note);
         for pair in kept.windows(2) {

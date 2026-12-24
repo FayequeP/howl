@@ -2727,6 +2727,8 @@ pub struct PlanTask {
     request: String,
     /// Every note its planner was given so far, which the activity log keeps out.
     noted: Vec<String>,
+    /// The notes of `noted`, without the cut words.
+    shown: Vec<String>,
     /// See [`State::corrected_in`].
     corrected_in: Vec<Option<String>>,
     /// Its planner was given app preferences, so its plan may repeat their words.
@@ -2749,6 +2751,9 @@ impl PlanTask {
     /// steps left may still hold those of a note since changed or deleted.
     pub fn set_context(&mut self, context: Context) {
         for text in context.texts() {
+            if !self.shown.contains(&text) {
+                self.shown.push(text.clone());
+            }
             if !self.noted.contains(&text) {
                 self.noted.push(text);
             }
@@ -2813,6 +2818,7 @@ pub fn task_within(instruction: &str, limits: Limits) -> PlanTask {
         replayed: None,
         request: instruction.to_owned(),
         noted: Vec::new(),
+        shown: Vec::new(),
         corrected_in: Vec::new(),
         preferred: false,
     }
@@ -2843,6 +2849,7 @@ pub fn finish_replay(rest: &Rest, typed: Typed, replayed: &str) -> PlanTask {
         replayed: Some(replayed.to_owned()),
         request: format!("finish the saved task \"{}\"", rest.name),
         noted: Vec::new(),
+        shown: Vec::new(),
         corrected_in: Vec::new(),
         preferred: false,
     }
@@ -3710,7 +3717,7 @@ pub fn run(
     };
     // The maskers the pill and the log use, applied before anything is cut.
     let mask = |text: &str| {
-        let mut text = activity_log::mask_noted(&private.hide(text), &planned.noted);
+        let mut text = activity_log::mask_noted(&private.hide_anywhere(text), &planned.noted);
         // A short value is left inside a longer word until here.
         for value in &meant {
             text = text.replace(value.as_str(), activity_log::HIDDEN_TEXT);
@@ -3726,7 +3733,7 @@ pub fn run(
         &mask,
     );
     if let Some(pill) = ended.pill.take() {
-        ended.pill = Some(activity_log::mask_noted(&typed.hide(&pill), &planned.noted));
+        ended.pill = Some(activity_log::mask_whole(&typed.hide(&pill), &planned.shown));
     }
     if !ended.result.executed_any {
         let replayed = planned.replayed.as_deref();
@@ -14244,6 +14251,57 @@ mod tests {
     }
 
     #[test]
+    fn a_live_hint_shows_cut_note_words_while_the_saved_reply_hides_them() {
+        let plan = format!("{:-<54} Wisteriacrescent", "Plan ");
+        let form = format!("{:-<54} Lilacstation", "Form ");
+        let note = "Wisteriacrescent and Lilacstation";
+        let note_text = activity_log::NOTE_TEXT;
+        for (question, expected_pill) in [
+            (
+                "Should I use Wiste or Lilac?",
+                format!("Should I use Wiste or Lilac? {TYPE_ANSWER}"),
+            ),
+            (
+                "Should I use Wiste… or Lilac…?",
+                format!("Should I use Wiste… or Lilac…? {TYPE_ANSWER}"),
+            ),
+            (
+                "Should I use Wisteriacrescent or Lilacstation?",
+                format!("Should I use {note_text} or {note_text}? {TYPE_ANSWER}"),
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.selector_windows = vec![notepad_window(1, &plan), notepad_window(2, &form)];
+            let mut context = Context::default();
+            context.notes.set_about(note);
+            let mut planned = task("tidy up");
+            planned.set_context(context);
+            let reply = format!(r#"{{"ask":"{question}"}}"#);
+            for turn in 0..2 {
+                if turn == 1 {
+                    planned.instruct("the first");
+                }
+                let mut model = model(&[&[&reply]]);
+                let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+                let case = format!("turn {turn}: {question}");
+                let prompt = &model.prompts[0].user;
+                assert!(
+                    prompt.contains("Wiste…") && prompt.contains("Lilac…"),
+                    "{case}: the window list did not cut both titles"
+                );
+                let pill = ended.pill.expect("the model's question has a pill");
+                assert_eq!(pill, expected_pill, "{case}");
+                let answer = ended.answer.expect("the model's question");
+                for kept in [answer, ended.ending] {
+                    assert!(!kept.contains("Wiste"), "{case}: {kept}");
+                    assert!(!kept.contains("Lilac"), "{case}: {kept}");
+                    assert!(kept.contains(note_text), "{case}: {kept}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_reply_keeps_no_part_of_a_note_word_from_a_name_the_prompt_cut() {
         let title = format!("{:-<54} Wisteriacrescent - Editor", "Plan ");
         let button: &'static str = format!("{:-<54} Wisteriacrescent", "Refresh ").leak();
@@ -14400,6 +14458,57 @@ mod tests {
             }
         }
         assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn a_reply_hides_a_short_typed_value_glued_to_planned_words_on_each_side() {
+        for (value, before, after, question, expected) in [
+            (
+                "Q7",
+                "IDQ",
+                "7Forest",
+                "Is IDQ7 or Q7Forest correct?",
+                "Is [typed text hidden] or [typed text hidden] correct?",
+            ),
+            (
+                "李梅",
+                "经理李",
+                "梅花茶",
+                "Is 经理李梅 or 李梅花茶 correct?",
+                "Is [typed text hidden] or [typed text hidden] correct?",
+            ),
+            // A value of three characters was already hidden whole and stays so.
+            (
+                "Q7X",
+                "IDQ",
+                "7XForest",
+                "Is IDQ7X or Q7XForest correct?",
+                "Is [typed text hidden] or [typed text hidden] correct?",
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows = vec![Window::new("Form", &[(Role::Edit, "Search")], &rig.log)];
+            let typed = format!(r#"{{"act":1,"step":1,"do":"type","control":1,"text":"{value}"}}"#);
+            let first_planned = format!(
+                r#"{{"step":2,"goal":"More"}}
+{{"act":2,"step":2,"do":"type","name":"Nope","text":"{before}"}}"#
+            );
+            let second_planned =
+                format!(r#"{{"act":3,"step":2,"do":"type","name":"Nada","text":"{after}"}}"#);
+            let ask = format!(r#"{{"ask":"{question}"}}"#);
+            let mut model = model(&[
+                &[r#"{"step":1,"goal":"It is typed"}"#, &typed],
+                &[&first_planned],
+                &[&second_planned],
+                &[&ask],
+            ]);
+            let ended = rig.run(&mut task("tidy up"), &mut model, true, usize::MAX);
+            let case = format!("{value}: {question}");
+            assert_eq!(rig.actions().len(), 1, "{case}: {:?}", rig.actions());
+            let answer = ended.answer.expect("the model's question");
+            assert_eq!(answer, expected, "{case}");
+            assert_eq!(ended.ending, format!("{expected} {TYPE_ANSWER}"), "{case}");
+        }
     }
 
     #[test]
