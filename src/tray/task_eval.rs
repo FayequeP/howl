@@ -1449,7 +1449,7 @@ fn a_file_a_task_opened_through_file_explorer_does_not_reach_the_next_task() {
     let notepad = windows[0];
     unsafe { PostMessageW(Some(notepad), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
     within("the test's Notepad closes", || {
-        !unsafe { IsWindow(Some(notepad)) }.as_bool()
+        (!unsafe { IsWindow(Some(notepad)) }.as_bool()).then_some(())
     })
     .unwrap();
     let after = suite.attempt(&weather(), 2);
