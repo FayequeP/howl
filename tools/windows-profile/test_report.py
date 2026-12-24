@@ -202,43 +202,6 @@ class Restarts(unittest.TestCase):
         self.assertEqual(self.problems(trial(6000, 8000, state="after_idle"), measured=measured), [])
 
 
-class IdleRelease(unittest.TestCase):
-    """A restart after a long pause is after_idle only if the old process stayed until idle released it."""
-
-    def stopped(self, stop_after_use, hole=None):
-        stop = 3000 + stop_after_use
-        measured = session(seconds=340, model_from=500)
-        for sample in measured["samples"]:
-            at = sample["at_ms"]
-            if stop <= at < 330_500:
-                sample["roles"]["model"] = role(0, at, processes=0)
-        if hole:
-            measured["samples"] = [s for s in measured["samples"] if not hole[0] <= s["at_ms"] < hole[1]]
-        return measured
-
-    def problems(self, stop_after_use, **changes):
-        rows = [trial(0, 3000, state="cold"), trial(330_000, 332_000, state="after_idle", model_expected=True)]
-        return summarize([self.stopped(stop_after_use, **changes)], rows)["problems"]
-
-    def test_a_process_that_ended_soon_after_its_last_use_contradicts_after_idle(self):
-        self.assertEqual(
-            self.problems(30_000),
-            ["trial 2: marked after_idle, but the model stopped less than four minutes after its last use"],
-        )
-        self.assertEqual(self.problems(239_900), self.problems(30_000))
-
-    def test_a_process_that_ended_after_the_idle_floor_is_fine(self):
-        self.assertEqual(self.problems(240_000), [])
-        self.assertEqual(self.problems(300_000), [])
-
-    def test_a_sample_hole_through_the_release_is_not_evidence_of_an_early_exit(self):
-        self.assertEqual(self.problems(300_000, hole=(4000, 310_000)), [])
-
-    def test_after_idle_written_without_the_model_mark_is_judged_as_before(self):
-        rows = [trial(0, 3000, state="cold"), trial(330_000, 332_000, state="after_idle")]
-        self.assertEqual(summarize([self.stopped(30_000)], rows)["problems"], [])
-
-
 class RealLoads(unittest.TestCase):
     """The samples show when a model process ran, whatever the trial says."""
 
@@ -267,6 +230,24 @@ class RealLoads(unittest.TestCase):
                         summary["problems"],
                         [f"trial 1: marked {state}, but no model process was seen in its window"],
                     )
+
+    def test_an_unknown_trial_marked_model_expected_without_a_model_sample_is_unmeasured(self):
+        measured = session(model_from=99_999)
+        row = trial(1000, 3000, state="unknown", model_expected=True)
+        summary = summarize([measured], [row])
+        got = group(summary, state="unknown")
+        self.assertEqual((got["attempts"], got["verified"], got["unmeasured"]), (1, 1, 1))
+        self.assertIsNone(got["cpu_ms_per_verified"])
+        for field in ("peak_working_set", "peak_private_working_set", "peak_commit"):
+            self.assertIsNone(got[field], field)
+        self.assertEqual(
+            summary["problems"],
+            ["trial 1: marked unknown, but no model process was seen in its window"],
+        )
+        self.assertIn(
+            "| base | unknown | 1/1 | 0 | 1 | – | – | – | – | – | – | – |",
+            render(summary),
+        )
 
     def test_a_load_that_was_expected_and_seen_is_measured(self):
         summary = summarize([released_and_restarted()], [

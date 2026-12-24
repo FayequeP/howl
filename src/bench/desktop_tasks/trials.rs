@@ -15,9 +15,13 @@ struct History {
 
 impl History {
     fn state(&mut self, attempt: &Attempt) -> &'static str {
-        let (Some(ended), Some(loaded), Some(calls)) =
-            (attempt.ended_unix_ms, attempt.loaded, attempt.model_calls)
-        else {
+        let (Some(ended), Some(loaded)) = (attempt.ended_unix_ms, attempt.loaded) else {
+            return "unknown";
+        };
+        let Some(calls) = attempt.model_calls else {
+            if loaded || !attempt.cold || self.used.is_some() {
+                self.used = Some((ended, false));
+            }
             return "unknown";
         };
         let asked = calls > 0;
@@ -96,7 +100,9 @@ pub fn trials(
             "label": label, "case": name(attempt.split, &attempt.id), "state": state,
             "ended_unix_ms": null, "verified": verified(case, attempt),
         });
-        if matches!(state, "cold" | "after_idle") {
+        let ran =
+            attempt.loaded == Some(true) || attempt.model_calls.is_some_and(|calls| calls > 0);
+        if run.mode == "local" && attempt.cold && ran {
             row["model_expected"] = json!(true);
         }
         // An attempt the harness failed is no measurement, even if Howl had answered.

@@ -74,7 +74,102 @@ fn a_missing_request_count_does_not_count_as_a_model_use() {
         attempt(30, true, Some(false), None),
         attempt(270, true, Some(true), Some(1)),
     ]);
-    assert_eq!(got, ["cold", "unknown", "after_idle"]);
+    assert_eq!(got, ["cold", "unknown", "unknown"]);
+}
+
+#[test]
+fn a_missing_request_count_that_ended_loaded_makes_the_next_load_unknown() {
+    let first = states(&[
+        attempt(10, true, Some(true), None),
+        attempt(300, true, Some(true), Some(1)),
+    ]);
+    assert_eq!(first, ["unknown", "unknown"]);
+    let after_use = states(&[
+        attempt(10, true, Some(true), Some(1)),
+        attempt(300, true, Some(true), None),
+        attempt(331, true, Some(true), Some(1)),
+    ]);
+    assert_eq!(after_use, ["cold", "unknown", "unknown"]);
+}
+
+#[test]
+fn a_missing_request_count_that_began_loaded_and_ended_unloaded_makes_the_next_load_unknown() {
+    let first = states(&[
+        attempt(10, false, Some(false), None),
+        attempt(300, true, Some(true), Some(1)),
+    ]);
+    assert_eq!(first, ["unknown", "unknown"]);
+    let after_use = states(&[
+        attempt(3, true, Some(true), Some(1)),
+        attempt(190, false, Some(false), None),
+        attempt(402, true, Some(true), Some(1)),
+    ]);
+    assert_eq!(after_use, ["cold", "unknown", "unknown"]);
+}
+
+#[test]
+fn an_unknown_row_that_ran_keeps_the_model_expected_mark() {
+    let reload = rows(
+        &run("local"),
+        &[
+            attempt(10, true, Some(true), Some(1)),
+            attempt(30, false, Some(false), Some(1)),
+            attempt(400, true, Some(true), Some(1)),
+        ],
+        "base-local",
+        false,
+    );
+    assert_eq!(reload[2]["state"], "unknown");
+    assert_eq!(reload[2]["model_expected"], true);
+
+    let missing = rows(
+        &run("local"),
+        &[
+            attempt(10, true, Some(true), None),
+            attempt(300, true, Some(true), Some(1)),
+        ],
+        "base-local",
+        false,
+    );
+    assert_eq!(missing[0]["state"], "unknown");
+    assert_eq!(missing[0]["model_expected"], true);
+
+    let requested = rows(
+        &run("local"),
+        &[
+            attempt(10, true, Some(true), Some(1)),
+            attempt(30, false, Some(false), Some(1)),
+            attempt(400, true, Some(false), Some(1)),
+        ],
+        "base-local",
+        false,
+    );
+    assert_eq!(requested[2]["state"], "unknown");
+    assert_eq!(requested[2]["model_expected"], true);
+}
+
+#[test]
+fn model_expected_marks_stay_on_complete_data() {
+    let got = rows(
+        &run("local"),
+        &[
+            attempt(10, true, Some(true), Some(1)),
+            attempt(30, false, Some(true), Some(1)),
+            attempt(50, true, Some(false), Some(0)),
+        ],
+        "base-local",
+        false,
+    );
+    assert_eq!(got[0]["model_expected"], true);
+    assert!(got[1].get("model_expected").is_none());
+    assert!(got[2].get("model_expected").is_none());
+    let script = rows(
+        &run("script"),
+        &[attempt(10, false, Some(true), Some(1))],
+        "base-script",
+        false,
+    );
+    assert!(script[0].get("model_expected").is_none());
 }
 
 #[test]
