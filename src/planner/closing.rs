@@ -102,10 +102,38 @@ impl Order {
 
 const QUOTES: [char; 3] = ['"', '“', '”'];
 
-/// `line` as the forms here are written.
+/// `line` as the forms here are written: lower case, whitespace outside quotes folded to
+/// one space, and text inside quotes kept as it is, so a path is compared exactly.
 fn plain(line: &str) -> String {
-    let text = line.to_lowercase();
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = line.to_lowercase();
+    let mut text = String::with_capacity(lower.len());
+    let mut quote: Option<char> = None;
+    let mut space = false;
+    for c in lower.chars() {
+        if let Some(end) = quote {
+            text.push(c);
+            if c == end {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '"' || c == '“' {
+            if space && !text.is_empty() {
+                text.push(' ');
+            }
+            space = false;
+            quote = Some(if c == '“' { '”' } else { '"' });
+            text.push(c);
+        } else if c.is_whitespace() {
+            space = true;
+        } else {
+            if space && !text.is_empty() {
+                text.push(' ');
+            }
+            space = false;
+            text.push(c);
+        }
+    }
     text.strip_suffix('.').unwrap_or(&text).to_owned()
 }
 

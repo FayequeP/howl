@@ -22,29 +22,34 @@ pub(super) struct Proven {
 }
 
 impl Proven {
-    /// Whether this is what `order`, the instruction at `at`, asked for.
-    fn meets(&self, at: usize, order: &Order, queue: &StepQueue) -> bool {
+    /// Whether this is what `orders[at]`, the instruction at `at`, asked for.
+    fn meets(&self, at: usize, orders: &[Order], queue: &StepQueue) -> bool {
+        let order = &orders[at];
         at < self.given
             && match &self.proof {
                 Proof::Closed { ordered } => order.close && *ordered,
                 Proof::Saved(path) => {
+                    let superseded = orders[at + 1..self.given].iter().any(|o| o.save.is_some());
                     let wanted = order.save.as_ref().and_then(|save| save.as_ref());
-                    wanted.is_some_and(|wanted| self.is_file(path, wanted, queue))
+                    !superseded && wanted.is_some_and(|wanted| self.is_file(path, wanted, queue))
                 }
             }
     }
 
-    /// Whether the file at `path` is the one the user calls `wanted`. One they gave without
-    /// its folder is the one the dialog offered, not a folder the model typed.
+    /// Whether the file at `path` is the one the user calls `wanted`, and that name is all
+    /// that was typed for it.
     fn is_file(&self, path: &str, wanted: &str, queue: &StepQueue) -> bool {
-        let folder = ['\\', '/'];
         let path = path.to_lowercase();
-        path == wanted
-            || path.rsplit(folder).next() == Some(wanted)
-                && !queue.sent().any(|act| {
-                    act.led_to == Some(self.act)
-                        && matches!(&act.action.op, Op::Type { text, .. } if text.contains(folder))
-                })
+        let mut typed = queue
+            .sent()
+            .filter_map(|act| match &act.action.op {
+                Op::Type { text, .. } if act.led_to == Some(self.act) => Some(text),
+                _ => None,
+            })
+            .peekable();
+        (path == wanted || path.rsplit(['\\', '/']).next() == Some(wanted))
+            && typed.peek().is_some()
+            && typed.all(|text| text.to_lowercase() == wanted)
     }
 }
 
@@ -53,27 +58,33 @@ impl Proven {
 pub(super) fn is_all(orders: &[Order], proven: &[Proven], queue: &StepQueue) -> bool {
     let nothing_else = queue.sent().all(|act| {
         act.led_to.is_some()
-            || act.action.op.only_seen_to_respond()
+            || match &act.action.op {
+                // Any other key may have changed the text.
+                Op::Press { keys, .. } => keys.eq_ignore_ascii_case("ctrl+a"),
+                op => op.only_seen_to_respond(),
+            }
             || matches!(
                 act.action.op,
                 Op::Focus { .. } | Op::Scroll { .. } | Op::Wait { .. } | Op::Inspect { .. }
             )
     });
-    let asked_for = |proven: &Proven| {
-        let mut orders = orders.iter().enumerate();
-        orders.any(|(at, order)| proven.meets(at, order, queue))
-    };
+    let asked_for = |proven: &Proven| (0..orders.len()).any(|at| proven.meets(at, orders, queue));
     let met = |(at, order): (usize, &Order)| {
-        let met = |save: bool| {
-            proven.iter().any(|proven| {
-                matches!(proven.proof, Proof::Saved(_)) == save && proven.meets(at, order, queue)
-            })
+        let count = |save: bool| {
+            proven
+                .iter()
+                .filter(|proven| {
+                    matches!(proven.proof, Proof::Saved(_)) == save
+                        && proven.meets(at, orders, queue)
+                })
+                .count()
         };
-        let replaced = || {
-            let mut later = orders[at + 1..].iter();
-            later.any(|later| later.corrects && later.save.is_some())
-        };
-        (order.save.is_none() || met(true) || replaced()) && (!order.close || met(false))
+        let next = orders.get(at + 1);
+        let replaced = next.is_some_and(|next| next.corrects && next.save.is_some());
+        (match count(true) {
+            0 => order.save.is_none() || replaced,
+            n => n == 1,
+        }) && (!order.close || count(false) > 0)
     };
     nothing_else && proven.iter().all(asked_for) && orders.iter().enumerate().all(met)
 }

@@ -78,6 +78,8 @@ struct Editor {
     disk: Disk,
     closes: Closes,
     held: String,
+    /// A bare name is saved in another folder after the first file is written.
+    moves: bool,
     version: u64,
     responded: Option<UiEvent>,
     opened: Option<&'static str>,
@@ -108,6 +110,7 @@ impl Editor {
             At::Menu => &MENU,
             At::SaveAs => &[
                 (Role::Edit, "File name:"),
+                (Role::Edit, "Tags:"),
                 (Role::Button, "Save"),
                 (Role::Button, "Cancel"),
                 (Role::Button, "Up one level"),
@@ -200,6 +203,9 @@ impl Scope for Editor {
                 self.at = At::Note;
                 let path = match self.held.contains('\\') {
                     true => self.held.clone(),
+                    false if self.moves && !self.written.is_empty() => {
+                        format!(r"C:\other\{}", self.held)
+                    }
                     false => format!(r"C:\plans\{}", self.held),
                 };
                 if self.disk == Disk::Writes {
@@ -297,8 +303,9 @@ impl Desk for Editor {
         (self.at != At::Gone).then_some((view, 1))
     }
 
-    fn press(&mut self, _: &Chord) -> Result<bool, PressRefused> {
-        Err(PressRefused::Other("no keys here".into()))
+    fn press(&mut self, chord: &Chord) -> Result<bool, PressRefused> {
+        self.acts.push(format!("press {chord}"));
+        Ok(true)
     }
 
     fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
@@ -326,6 +333,7 @@ impl Desk for Editor {
 struct Planner {
     acts: VecDeque<String>,
     prompts: Vec<String>,
+    say: Box<dyn Fn(&str) -> String>,
 }
 
 impl Model for Planner {
@@ -349,7 +357,10 @@ impl Model for Planner {
             .expect("the prompt gives the next ids");
         let reply = match self.acts.pop_front() {
             Some(what) => format!("{cancelled}{{\"act\":{act},\"step\":{step},{what}}}\n"),
-            None => format!("{cancelled}{{\"done\":\"All finished.\"}}\n"),
+            None => {
+                let done = (self.say)(&prompt.user);
+                format!("{cancelled}{}\n", serde_json::json!({"done": done}))
+            }
         };
         Box::new(std::iter::once(Ok(reply)))
     }
@@ -376,20 +387,109 @@ impl Ran {
     }
 }
 
+/// Shows each outline and pushes the user's corrections at their outline numbers.
+struct LinePresenter<'a> {
+    previews: &'a mut Vec<String>,
+    logged: &'a RefCell<Vec<Entry>>,
+    shown: &'a Cell<usize>,
+    corrections: Vec<(usize, CorrectionLine, String)>,
+}
+
+impl Presenter for LinePresenter<'_> {
+    fn waits(&self) -> u64 {
+        0
+    }
+
+    fn needs_screen(
+        &mut self,
+        _planned: &Planned<'_>,
+        _window: Option<&str>,
+        _typed: &Typed,
+    ) -> Proceed {
+        Proceed::Act
+    }
+
+    fn stopped(&self) -> bool {
+        false
+    }
+
+    fn paused(&self) -> bool {
+        false
+    }
+
+    fn about_to_act(&mut self, preview: &Preview) -> Proceed {
+        self.previews.push(preview.text.clone());
+        self.shown.set(self.shown.get() + 1);
+        let now = self.shown.get();
+        for (at, line, text) in &self.corrections {
+            if *at == now {
+                line.push(text);
+            }
+        }
+        Proceed::Act
+    }
+
+    fn step_done(&mut self, clause: &str, report: &Report, typed: &Typed) {
+        self.logged
+            .borrow_mut()
+            .push(Entry::step_after(clause, report, typed));
+    }
+
+    fn step_done_naming(&mut self, clause: &str, report: &Report, control: &str) {
+        self.logged.borrow_mut().push(Entry {
+            instruction: clause.to_owned(),
+            control: control.to_owned(),
+            ..Entry::step(clause, report)
+        });
+    }
+}
+
 /// Runs `planned` on `editor`. The user says `correction` at outline number `.0`, and `yes`
 /// answers every question.
 fn play(
-    mut planned: PlanTask,
-    mut editor: Editor,
+    planned: PlanTask,
+    editor: Editor,
     acts: Vec<String>,
     correction: Option<(usize, &str)>,
     yes: bool,
+) -> Ran {
+    let corrections = correction
+        .map(|(at, text)| vec![(at, text.to_owned())])
+        .unwrap_or_default();
+    play_with(planned, editor, acts, &corrections, yes, |_| {
+        "All finished.".to_owned()
+    })
+}
+
+/// As [`play`], with the model saying `say` when it has no action left, for the prompt it got.
+fn play_saying(
+    planned: PlanTask,
+    editor: Editor,
+    acts: Vec<String>,
+    yes: bool,
+    say: impl Fn(&str) -> String + 'static,
+) -> Ran {
+    play_with(planned, editor, acts, &[], yes, say)
+}
+
+fn play_with(
+    mut planned: PlanTask,
+    mut editor: Editor,
+    acts: Vec<String>,
+    corrections: &[(usize, String)],
+    yes: bool,
+    say: impl Fn(&str) -> String + 'static,
 ) -> Ran {
     let line = CorrectionLine::default();
     let mut planner = Planner {
         acts: acts.into(),
         prompts: Vec::new(),
+        say: Box::new(say),
     };
+    let corrections = corrections
+        .iter()
+        .map(|(at, text)| (*at, line.clone(), text.clone()))
+        .collect();
     let (mut previews, mut questions) = (Vec::new(), Vec::new());
     let (logged, shown) = (RefCell::default(), Cell::new(0));
     let ended = run(
@@ -397,15 +497,11 @@ fn play(
         &mut planner,
         &mut editor,
         People {
-            presenter: &mut Recorder {
+            presenter: &mut LinePresenter {
                 previews: &mut previews,
                 logged: &logged,
                 shown: &shown,
-                stop_after: usize::MAX,
-                focus: None,
-                drive: false,
-                correction: correction.map(|(at, text)| (line.clone(), at, text.into())),
-                correct_at_notice: None,
+                corrections,
             },
             ask: &mut |question: &Question| {
                 questions.push(question.clone());
@@ -449,11 +545,12 @@ fn a_save_that_wrote_the_file_asked_for_ends_done() {
     ] {
         let ran = asked(request, save_as(BUDGET));
         assert!(ran.done(), "{request}: {}", ran.message());
-        assert_eq!(ran.message(), "Done: All finished.");
+        assert_eq!(ran.message(), "Done: Howl saw the file saved.");
         assert!(ran.questions.is_empty(), "{request}");
     }
     let bare = asked("save this as budget.txt", save_as("budget.txt"));
     assert!(bare.done(), "{}", bare.message());
+    assert_eq!(bare.message(), "Done: Howl saw the file saved.");
 }
 
 #[test]
@@ -796,4 +893,306 @@ fn a_task_that_finishes_howls_own_work_is_not_done_by_a_save() {
         assert_eq!(ran.editor.written, [BUDGET]);
         assert!(ran.not_confirmed(), "{}", ran.message());
     }
+}
+
+#[test]
+fn a_save_with_two_spaces_in_its_name_matches_only_that_file() {
+    let two = r"C:\plans\a  b.txt";
+    let one = r"C:\plans\a b.txt";
+    let request = r#"save this to "C:\plans\a  b.txt""#;
+    let mut wrong = save_as(one);
+    wrong.insert(3, name(one));
+    let wrong = play(task(request), Editor::default(), wrong, None, true);
+    assert_eq!(wrong.editor.written, [one]);
+    assert!(wrong.not_confirmed(), "{}", wrong.message());
+
+    let right = asked(request, save_as(two));
+    assert_eq!(right.editor.written, [two]);
+    assert!(right.done(), "{}", right.message());
+}
+
+#[test]
+fn a_prefilled_path_in_another_folder_is_not_a_bare_name_save() {
+    let editor = Editor {
+        held: r"C:\old\budget.txt".into(),
+        ..Editor::default()
+    };
+    let click = vec![FILE.into(), SAVE_AS.into(), SAVE.into()];
+    let stale = play(task("save this as budget.txt"), editor, click, None, true);
+    assert_eq!(stale.editor.written, [r"C:\old\budget.txt"]);
+    assert!(stale.not_confirmed(), "{}", stale.message());
+
+    let typed = asked(
+        "save this as budget.txt",
+        vec![
+            FILE.into(),
+            SAVE_AS.into(),
+            name("budget.txt"),
+            SAVE.into(),
+        ],
+    );
+    assert_eq!(typed.editor.written, [r"C:\plans\budget.txt"]);
+    assert!(typed.done(), "{}", typed.message());
+}
+
+#[test]
+fn one_save_order_counts_for_one_file() {
+    let editor = Editor {
+        moves: true,
+        ..Editor::default()
+    };
+    let acts = then(
+        save_as("budget.txt"),
+        &[
+            FILE,
+            SAVE_AS,
+            &name("budget.txt"),
+            &name("budget.txt"),
+            SAVE,
+            SAVE,
+        ],
+    );
+    let ran = play(task("save this as budget.txt"), editor, acts, None, true);
+    assert_eq!(
+        ran.editor.written,
+        [r"C:\plans\budget.txt", r"C:\other\budget.txt"]
+    );
+    assert!(ran.not_confirmed(), "{}", ran.message());
+}
+
+#[test]
+fn a_save_after_a_correction_counts_only_the_corrected_file() {
+    let retried =
+        |path: &str| vec![FILE.into(), SAVE_AS.into(), name(path), name(path), SAVE.into()];
+    for (what, files, acts) in [
+        (
+            "old then new",
+            [BUDGET, RECIPE],
+            [retried(BUDGET), save_as(RECIPE)].concat(),
+        ),
+        (
+            "new then old",
+            [RECIPE, BUDGET],
+            [save_as(RECIPE), retried(BUDGET)].concat(),
+        ),
+    ] {
+        let mut planned = task(r"save this to C:\plans\budget.txt");
+        planned.task.instruct(r"no, save it to C:\plans\recipe.txt");
+        let ran = play(planned, Editor::default(), acts, None, true);
+        assert_eq!(ran.editor.written, files, "{what}");
+        assert!(ran.not_confirmed(), "{what}: {}", ran.message());
+    }
+}
+
+#[test]
+fn a_correction_replaces_only_the_order_just_before_it() {
+    let mut planned = task(r"save this to C:\plans\budget.txt");
+    planned.task.instruct(r"save it to C:\plans\coffee.txt");
+    planned.task.instruct(r"no, save it to C:\plans\recipe.txt");
+    let ran = play(planned, Editor::default(), save_as(RECIPE), None, true);
+    assert_eq!(ran.editor.written, [RECIPE]);
+    assert!(ran.not_confirmed(), "{}", ran.message());
+}
+
+#[test]
+fn a_save_before_a_new_order_and_the_corrected_save_both_count() {
+    let mut acts = save_as(BUDGET);
+    acts.push(BOLD.into());
+    acts.push(BOLD.into());
+    acts.extend(save_as(RECIPE));
+    let corrections = [
+        (5, r"save it to C:\plans\coffee.txt".to_owned()),
+        (6, r"no, save it to C:\plans\recipe.txt".to_owned()),
+    ];
+    let ran = play_with(
+        task(r"save this to C:\plans\budget.txt"),
+        Editor::default(),
+        acts,
+        &corrections,
+        true,
+        |_| "All finished.".to_owned(),
+    );
+    assert_eq!(ran.editor.written, [BUDGET, RECIPE]);
+    assert!(ran.done(), "{}", ran.message());
+}
+
+#[test]
+fn text_typed_in_another_box_of_the_save_dialog_is_not_the_file_name() {
+    let mut acts = save_as(BUDGET);
+    acts.insert(
+        2,
+        format!(
+            r#""do":"type","name":"Tags:","text":{}"#,
+            serde_json::json!("secret")
+        ),
+    );
+    let ran = play(
+        task(r"save this to C:\plans\budget.txt"),
+        Editor::default(),
+        acts,
+        None,
+        true,
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert!(ran.not_confirmed(), "{}", ran.message());
+}
+
+#[test]
+fn a_key_press_that_may_change_the_note_blocks_done_for_a_save() {
+    let focus = r#""do":"focus","name":"Text editor""#;
+    let tab = r#""do":"press","keys":"tab""#;
+    let select = r#""do":"press","keys":"ctrl+a""#;
+    for (what, key, done) in [("tab", tab, false), ("ctrl+a", select, true)] {
+        let mut acts = vec![key.to_owned(), focus.into()];
+        acts.extend(save_as(BUDGET));
+        let ran = play(
+            task(r"save this to C:\plans\budget.txt"),
+            Editor::default(),
+            acts,
+            None,
+            true,
+        );
+        assert_eq!(ran.editor.written, [BUDGET], "{what}");
+        assert_eq!(ran.done(), done, "{what}: {}", ran.message());
+    }
+    let mut acts = vec![focus.to_owned()];
+    acts.extend(save_as(BUDGET));
+    let ran = play(
+        task(r"save this to C:\plans\budget.txt"),
+        Editor::default(),
+        acts,
+        None,
+        true,
+    );
+    assert!(ran.done(), "{}", ran.message());
+}
+
+#[test]
+fn a_prefilled_file_name_never_reaches_the_model_or_the_kept_ending() {
+    const CANARY: &str = "Froststone.txt";
+    let editor = Editor {
+        held: CANARY.into(),
+        ..Editor::default()
+    };
+    let click = vec![FILE.into(), SAVE_AS.into(), SAVE.into()];
+    let say = move |prompt: &str| {
+        if prompt.contains(CANARY) {
+            format!("Saved to {CANARY}")
+        } else {
+            "All finished.".to_owned()
+        }
+    };
+    let ran = play_with(task("save the note"), editor, click, &[], true, say);
+    assert_eq!(ran.editor.written, [format!(r"C:\plans\{CANARY}")]);
+    assert!(ran.not_confirmed(), "{}", ran.message());
+    assert!(
+        ran.prompts.iter().all(|prompt| !prompt.contains(CANARY)),
+        "{:?}",
+        ran.prompts.last()
+    );
+    for text in [
+        ran.message().to_owned(),
+        ran.ended.pill.clone().unwrap_or_default(),
+        ran.ended.ending.clone(),
+        ran.ended.answer.clone().unwrap_or_default(),
+    ] {
+        assert!(!text.contains(CANARY), "{text}");
+    }
+
+    let named = asked(r"save this to C:\plans\budget.txt", save_as(BUDGET));
+    assert!(
+        named
+            .prompts
+            .last()
+            .unwrap()
+            .contains(r#"saved "budget.txt""#),
+        "{:?}",
+        named.prompts.last()
+    );
+}
+
+#[test]
+fn a_proven_done_states_howls_own_fact_and_drops_the_model_sentence() {
+    let made_up = r"C:\test-2040\test\test\test.txt";
+    let said = format!("Saved the note to {made_up} and emailed Sam.");
+    let ran = play_saying(
+        task(r"save this to C:\plans\budget.txt"),
+        Editor::default(),
+        save_as(BUDGET),
+        false,
+        {
+            let said = said.clone();
+            move |_| said.clone()
+        },
+    );
+    assert!(ran.done(), "{}", ran.message());
+    assert_eq!(ran.message(), "Done: Howl saw the file saved.");
+    assert_eq!(
+        ran.ended.pill.as_deref(),
+        Some("Done: Howl saw the file saved.")
+    );
+    assert_eq!(ran.ended.ending, "Done: Howl saw the file saved.");
+    assert_eq!(ran.ended.answer, None);
+    for text in [
+        ran.message(),
+        ran.ended.ending.as_str(),
+        ran.ended.pill.as_deref().unwrap_or(""),
+        ran.ended.answer.as_deref().unwrap_or(""),
+    ] {
+        assert!(!text.contains(made_up), "{text}");
+    }
+
+    let close = play_saying(
+        task("close it"),
+        Editor::default(),
+        vec![CLOSE.into()],
+        false,
+        {
+            let said = said.clone();
+            move |_| said.clone()
+        },
+    );
+    assert!(close.done(), "{}", close.message());
+    assert_eq!(close.message(), "Done: Howl saw the window close.");
+    assert_eq!(close.ended.answer, None);
+
+    let both = play_saying(
+        task(r"save this to C:\plans\budget.txt and close Editor"),
+        Editor::default(),
+        then(save_as(BUDGET), &[CLOSE]),
+        false,
+        {
+            let said = said.clone();
+            move |_| said.clone()
+        },
+    );
+    assert!(both.done(), "{}", both.message());
+    assert_eq!(
+        both.message(),
+        "Done: Howl saw the file saved and the window closed."
+    );
+    assert_eq!(both.ended.answer, None);
+
+    let typing = play_saying(
+        task("write Milk in the note"),
+        Editor::default(),
+        vec![note("Milk")],
+        true,
+        |_| "Wrote Milk in the note.".to_owned(),
+    );
+    assert!(typing.done(), "{}", typing.message());
+    assert_eq!(typing.message(), "Done: Wrote Milk in the note.");
+
+    let unconfirmed = play_saying(
+        task(r"save this to C:\plans\budget.txt and email Sam"),
+        Editor::default(),
+        save_as(BUDGET),
+        true,
+        {
+            let said = said.clone();
+            move |_| said.clone()
+        },
+    );
+    assert!(unconfirmed.not_confirmed(), "{}", unconfirmed.message());
+    assert!(unconfirmed.message().contains(&said), "{}", unconfirmed.message());
 }

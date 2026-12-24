@@ -1141,6 +1141,22 @@ impl Task {
         }
     }
 
+    /// What Howl saw for itself of the task's result, in its own words. None when it saw no
+    /// such result.
+    pub fn saw(&self) -> Option<&'static str> {
+        let any = |saved| {
+            self.proven
+                .iter()
+                .any(|proven| matches!(proven.proof, Proof::Saved(_)) == saved)
+        };
+        match (any(true), any(false)) {
+            (true, true) => Some("Howl saw the file saved and the window closed"),
+            (true, false) => Some("Howl saw the file saved"),
+            (false, true) => Some("Howl saw the window close"),
+            (false, false) => None,
+        }
+    }
+
     /// Why a done is not proven when every action of the task is settled: Howl saw a result,
     /// but not that it is all the user asked for, or saw none of what they ordered in so many
     /// words. None for a task that rests on no such result and no such order, and for one
@@ -1490,8 +1506,20 @@ impl Task {
             Execution::Performed => match hands.observer.evidence(&action, &before) {
                 Evidence::Changed(seen) => self.came_to(&action, seen, hands.observer),
                 Evidence::Saved(path) => {
+                    self.queue.prove(act);
                     let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
-                    let seen = format!("saved {name:?}");
+                    let typed = self.queue.sent().any(|sent| {
+                        sent.led_to == Some(act)
+                            && matches!(
+                                &sent.action.op,
+                                Op::Type { text, .. }
+                                    if text.to_lowercase().ends_with(&name.to_lowercase())
+                            )
+                    });
+                    let seen = match typed {
+                        true => format!("saved {name:?}"),
+                        false => "saved a file".to_owned(),
+                    };
                     self.prove(act, Proof::Saved(path), seen)
                 }
                 Evidence::Opened(seen) => {

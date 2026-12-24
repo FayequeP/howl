@@ -4047,6 +4047,20 @@ fn ended(
         (Outcome::Stopped, None) => {
             stop(format!("Stopped. {progress}"), Some(reply_speech::STOPPED))
         }
+        // The model's own sentence may say more, or other, than what Howl saw.
+        (Outcome::Done(_), None)
+            if unconfirmed.is_empty()
+                && let Some(saw) = task.saw() =>
+        {
+            let message = format!("Done: {saw}.");
+            pill = Some(message.clone());
+            (
+                StepOutcome::Completed(Verification::Verified),
+                message,
+                false,
+                None,
+            )
+        }
         (Outcome::Done(summary), None) if unconfirmed.is_empty() => {
             pill = Some(format!("Done: {}", summary.trim()));
             answer = Some(summary.trim().to_owned());
