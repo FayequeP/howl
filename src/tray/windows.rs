@@ -301,7 +301,8 @@ fn start(launch: LaunchOptions) -> Result<()> {
     }
 }
 
-/// The user's saved notes, for the runs kept in the app window to leave out.
+/// The user's saved notes, for the activity log and the runs kept in the app window to
+/// leave out.
 fn saved_notes() -> Vec<String> {
     let notes = notes_window::file().and_then(|file| file.load().ok());
     let context = howlpc::planner::notes::Context {
@@ -535,7 +536,7 @@ impl App {
                 layout.window(WIZARD_TITLE, 560, 398)?,
             );
             let runs = Arc::new(Runs::without_words_of(saved_notes));
-            let log = ActivityLog::new(ActivityLog::default_path());
+            let log = ActivityLog::new(ActivityLog::default_path()).without_words_of(saved_notes);
             log.watch(runs.watch());
             let controls = Arc::new(TaskControls::new(log));
             let speak_setting = SpeakSetting::default_location();
@@ -7438,6 +7439,35 @@ $form.Height = 320
         assert_eq!(kept.target.as_deref(), Some("[from your notes] - Editor"));
         assert!(kept.ending.starts_with("Sent to"), "{}", kept.ending);
         assert!(!kept.ending.contains("Wist"), "{}", kept.ending);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_activity_log_file_holds_no_word_of_the_saved_notes() {
+        let _stop = stop_test();
+        let file = notes_window::file().expect("a test's notes file");
+        let mut notes = howlpc::planner::notes::Notes::default();
+        notes.set_about("My case is Wisteriacrescent");
+        file.save(&notes).unwrap();
+        let app = test_app();
+        let log = &app.controls.log;
+        log.record(Entry::window_step(
+            "click Wisteriacrescent".into(),
+            "Wisteriacrescent".into(),
+            "click".into(),
+            StepOutcome::Completed(Verification::Verified),
+            false,
+        ));
+        file.save(&howlpc::planner::notes::Notes::default())
+            .unwrap();
+        let written = std::fs::read_to_string(log.path().expect("the log")).unwrap();
+        let line = written.lines().last().expect("a line");
+        assert!(
+            line.ends_with(
+                " | instruction: click [from your notes] | control: [from your notes] | action: click | result: done | approval: not needed"
+            ),
+            "{line}"
+        );
     }
 
     #[test]

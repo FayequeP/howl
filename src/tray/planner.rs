@@ -14417,6 +14417,88 @@ mod tests {
         assert!(leaks.is_empty(), "{}", leaks.join("\n"));
     }
 
+    /// What the activity log's file holds of `entries` with a note of `noted`.
+    fn logged_file(entries: &[Entry], noted: fn() -> Vec<String>) -> String {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "howl-noted-log-{}-{number}.log",
+            std::process::id()
+        ));
+        let log = activity_log::ActivityLog::new(Some(path.clone())).without_words_of(noted);
+        for entry in entries {
+            log.record(entry.clone());
+        }
+        let file = std::fs::read_to_string(&path).expect("the log file");
+        let _ = std::fs::remove_file(&path);
+        file
+    }
+
+    #[test]
+    fn a_command_without_the_planner_writes_no_note_word_to_the_activity_log() {
+        let noted = || vec!["My case is Wisteriacrescent".to_owned()];
+        // A field is cut after 160 characters, here inside the private word.
+        let long: &'static str = format!("{:-<148} Wisteriacrescent", "Refresh ").leak();
+        let mut leaks = Vec::new();
+        for name in [long, "Wisteriacrescent"] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new("Form", &[(Role::Button, name)], &rig.log);
+            in_grammar(&mut rig, &format!("click {name}"), None);
+            assert_eq!(rig.actions().len(), 1, "{name}");
+            let file = logged_file(&rig.logged.borrow(), noted);
+            assert!(file.contains("| action: click | result: done |"), "{file}");
+            if file.contains("Wist") {
+                leaks.push(file);
+            }
+        }
+        for (text, joined, rest) in OVERLAPS {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new(
+                "Form",
+                &[(Role::Edit, "Search"), (Role::Button, joined)],
+                &rig.log,
+            );
+            let command = format!("type {text} into Search, then click {joined}");
+            in_grammar(&mut rig, &command, None);
+            assert_eq!(rig.actions().len(), 2, "{joined}");
+            let file = logged_file(&rig.logged.borrow(), noted);
+            if file.contains(rest) {
+                leaks.push(file);
+            }
+        }
+        let screen = Entry::screen_needed(None, Some("Wisteriacrescent.exe"), &Typed::default());
+        let file = logged_file(&[screen], noted);
+        assert!(
+            file.contains("result: Needed the screen for - in the "),
+            "{file}"
+        );
+        if file.to_lowercase().contains("wist") {
+            leaks.push(file);
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn the_activity_log_keeps_a_line_without_note_words_and_howls_own_words_whole() {
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new("Form", &[(Role::Button, "Refresh")], &rig.log);
+        in_grammar(&mut rig, "click Refresh", None);
+        let mut entry = rig.logged.borrow()[0].clone();
+        // The log view reads a line's result and approval, whatever the notes say.
+        let noted = || vec!["The job is done and not needed, or stopped by you".to_owned()];
+        assert!(logged_file(&[entry.clone()], noted).contains(
+            " | instruction: click Refresh | control: Refresh | action: click | result: done | approval: not needed"
+        ));
+        entry = entry.in_job(3);
+        let file = logged_file(&[entry], noted);
+        assert!(
+            file.contains("| instruction: Howl Jr job 3: click Refresh |"),
+            "{file}"
+        );
+        let stopped = logged_file(&[Entry::note("stopped by you")], noted);
+        assert!(stopped.contains("| result: stopped by you |"), "{stopped}");
+    }
+
     #[test]
     fn an_open_refused_for_what_it_starts_keeps_no_part_of_a_note_word() {
         let app = format!("{:-<54} Wisteriacrescent", "Plan ");
