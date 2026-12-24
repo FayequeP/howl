@@ -13804,6 +13804,51 @@ mod tests {
     }
 
     #[test]
+    fn a_window_the_user_did_not_ask_to_close_stays_open_without_a_yes() {
+        let run = |instruction: &str, closes: usize, answer: Answer| {
+            let mut rig = Rig::new();
+            rig.desk.windows = vec![Window::new(
+                "Recipes - Editor",
+                &[(Role::Button, "Save"), (Role::Button, "Close")],
+                &rig.log,
+            )];
+            let close = r#""do":"click","name":"Close""#.to_owned();
+            let save = r#""do":"click","name":"Save""#.to_owned();
+            let mut acts = vec![save];
+            acts.resize(closes + 1, close);
+            let mut model = Insists { acts, next: 0 };
+            let ended = rig.run_answering(&mut task(instruction), &mut model, answer, usize::MAX);
+            (rig, ended)
+        };
+        for (answer, says) in [
+            (Answer::Declined, "you declined to click \"Close\""),
+            (
+                Answer::TimedOut,
+                "no answer in 30 s, so Howl did not click \"Close\"",
+            ),
+        ] {
+            let (rig, ended) = run("save it", 2, answer);
+            assert_eq!(rig.actions(), ["click Save"]);
+            assert_eq!(rig.questions.len(), 1);
+            assert_eq!(ended.result.outcome, StepOutcome::Stopped);
+            let message = &ended.result.message;
+            assert!(message.contains(says), "{message}");
+        }
+        let (rig, _) = run("save it", 2, Answer::Approved);
+        assert_eq!(rig.actions(), ["click Save", "click Close"]);
+        assert_eq!(rig.questions.len(), 1, "one yes is enough");
+
+        // Left out after it went back: the save itself is still not claimed as done.
+        let (rig, ended) = run("save it", 1, Answer::Declined);
+        assert_eq!(rig.actions(), ["click Save"]);
+        assert!(rig.questions.is_empty());
+        assert_eq!(
+            ended.result.outcome,
+            StepOutcome::Completed(Verification::Unknown)
+        );
+    }
+
+    #[test]
     fn text_the_user_did_not_give_asks_before_it_is_typed_into_an_empty_document() {
         let replies = |text: &str| {
             [

@@ -4,6 +4,7 @@ use super::{
         Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Image, Inbox,
         ModelError, Observer, Snapshot,
     },
+    closing,
     destination::{Destination, Misplaced},
     grammar::{ACTS_PER_REPLY, Blocked},
     notes::Context,
@@ -391,6 +392,8 @@ type SaveName = Option<(ControlId, Option<String>)>;
 
 /// The entry in [`Task::looked_for`] for a done.
 const DONE: &str = "done";
+/// The entry in [`Task::looked_for`] for closing a window the user did not ask to close.
+const CLOSE: &str = "close";
 
 impl Task {
     pub fn new(instruction: impl Into<String>, limits: Limits) -> Self {
@@ -980,6 +983,30 @@ impl Task {
             .repeats(action, now, self.user_instructions())
     }
 
+    /// Whether the user asked for the close, as [`closing::asked`] tells, when `action`
+    /// closes the window on the screen `now` shows. Closing a dialog the task opened is a
+    /// step like any other.
+    fn closes(&self, action: &Action, now: &Snapshot) -> Option<Option<bool>> {
+        let name = match &action.op {
+            Op::Click { control } | Op::Double { control } => {
+                now.control(*control).map(|row| row.name.as_str())
+            }
+            // Enter always asks.
+            Op::Press { control, keys } if keys == "space" => control
+                .or(now.focus)
+                .and_then(|id| now.control(id))
+                .map(|row| row.name.as_str()),
+            Op::Point {
+                pointer: Pointer::Click | Pointer::Double,
+                what,
+                ..
+            } => Some(what.as_str()),
+            _ => None,
+        };
+        (name.is_some_and(closing::closes_window) && !self.deliveries.in_dialog(now))
+            .then(|| closing::asked(&self.instructions, &now.window))
+    }
+
     /// What is wrong with `action` as to where the user asked to save, by what the real
     /// Save As dialog on the screen `now` shows holds, and that dialog's file-name box.
     /// Nothing when they named no place.
@@ -1254,6 +1281,20 @@ impl Task {
             return Ok(());
         }
 
+        let close = self.closes(&action, &before);
+        if close == Some(Some(false))
+            && action.confirm.is_none()
+            && self.looked_for.insert(CLOSE.to_owned())
+        {
+            self.hold_back(
+                act,
+                format!(
+                    "act {act} was not sent: the user did not ask to close this window. If everything they asked for is done, say done; if not, go on without closing it."
+                ),
+            );
+            return Ok(());
+        }
+
         let mut request =
             safety::approval_for(&action, &before, self.user_instructions(), self.floor);
         if misplaced.is_some() {
@@ -1266,6 +1307,11 @@ impl Task {
                 request.impact = impact;
             }
             request.misplaced = true;
+        }
+        if close.is_some_and(|asked| asked != Some(true)) {
+            request
+                .get_or_insert_with(|| safety::request(&action, &before, Impact::Routine))
+                .closes = true;
         }
         if self.repeated(&action, &before).is_some() {
             request
