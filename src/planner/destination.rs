@@ -76,33 +76,6 @@ const OTHERS: &[&str] = &[
 const SWAPS: &[&str] = &[
     "type", "enter", "input", "switch", "choose", "select", "replace", "send",
 ];
-/// Words before an order that leave it an order: "I would like you to", "try to".
-const LEADS: &[&str] = &[
-    "please", "just", "now", "also", "kindly", "actually", "instead", "i", "i'd", "you", "we",
-    "me", "us", "to", "want", "need", "like", "should", "must", "have", "let's", "let", "go",
-    "ahead", "try", "help", "remember", "don't", "dont", "do", "not", "never", "forget", "be",
-    "sure", "how", "about", "mind", "is", "it", "possible", "when", "once", "after", "you're",
-    "you've", "are", "done", "finished",
-];
-/// Verbs that work the app on the way to a save, as in "click File to save it".
-const WORKS_APP: &[&str] = &["click", "press", "use", "choose", "select", "open", "go"];
-/// Words that say what to save: "a copy of the whole note".
-const FILED: &[&str] = &[
-    "note", "notes", "document", "text", "file", "page", "copy", "backup", "export", "report",
-    "letter", "list", "sheet", "table", "image", "picture", "draft", "contents", "content", "work",
-    "changes", "of", "in", "on", "from", "whole", "entire", "current", "open", "full", "same",
-    "new", "saved", "down", "out", "up", "back", "over",
-];
-/// Words that ask for a thing to be so, as in "make sure this is saved to C:\a.txt".
-const WISHES: &[&str] = &[
-    "sure", "ensure", "want", "like", "need", "needs", "should", "must",
-];
-/// Words that go with them.
-const WISHED: &[&str] = &[
-    "make", "is", "are", "be", "been", "being", "get", "gets", "got", "to",
-];
-/// Words after a path that leave the order as it is.
-const ENDS: &[&str] = &["please", "now", "instead", "of", "too", "again", "thanks"];
 /// Words that change what was said before them.
 const CHANGES: &[&str] = &[
     "instead",
@@ -124,6 +97,26 @@ const GOES_ON: &[&str] = &[
     "continue", "do", "it", "that", "this", "the", "note", "file", "now", "again", "save", "and",
     "then", "also", "just",
 ];
+/// Words that may stand before a correction, and after it.
+const OPENS: &[&str] = &["no", "sorry", "wait", "actually", "ok", "yes", "please"];
+const CLOSES: &[&str] = &["instead", "please", "now"];
+/// What a correction may say between those and its path, besides "save it to".
+const CORRECTIONS: &[&str] = &[
+    "to",
+    "use",
+    "go with",
+    "change it to",
+    "switch it to",
+    "make it",
+    "make that",
+    "i meant",
+    "it should be",
+    "it should go to",
+    "i want it saved to",
+    "i want this note saved to",
+];
+/// The first words of a request that only works the app: "open Notepad. Save it to C:\a.txt".
+const WORKS_APP: &[&str] = &["open", "start", "run", "launch", "click", "press"];
 const REFUSES: &[&str] = &["not", "never", "don't", "dont"];
 /// Words before what a clause asks for.
 const FILLERS: &[&str] = &[
@@ -206,13 +199,23 @@ impl Misplaced {
 impl Destination {
     /// The place `instructions` ask to save to, if they name one by a full path.
     pub(super) fn asked(instructions: &[String]) -> Option<Self> {
-        let mut latest = None;
-        let mut clear = false;
+        let mut latest: Option<Option<String>> = None;
         let mut save_to = false;
         let mut rest = Vec::new();
         for line in instructions {
             let paths = paths(line);
-            let kept = follow(line, &paths, &mut latest, &mut clear, &mut save_to);
+            let before = latest.clone();
+            let mut kept = follow(line, &paths, &mut latest);
+            // Once there is a place, only a message that does nothing but correct it moves
+            // it. Any other with a path may just mention that one, so the user decides.
+            if before.is_some() && !paths.is_empty() {
+                let exact = exact(line, &paths);
+                latest = Some(exact.map(|_| paths[0].text.clone()));
+                save_to = exact == Some(Exact::Save);
+                kept[0] |= exact.is_some();
+            } else if before.is_none() {
+                save_to = save_order(line, &paths);
+            }
             let mut from = 0;
             for (path, saves) in paths.iter().zip(kept) {
                 if saves {
@@ -283,22 +286,14 @@ fn same(path: &str, other: &str) -> bool {
 }
 
 /// Take what `line` says into `latest`, the destination so far: unset, unclear or a path.
-/// `clear` is whether an order to save there is all it can be, and `save_to` whether it is
-/// "save this to" that place. Returns, for each of its `paths`, whether it is a place to
-/// save to.
-fn follow(
-    line: &str,
-    paths: &[Found],
-    latest: &mut Option<Option<String>>,
-    clear: &mut bool,
-    save_to: &mut bool,
-) -> Vec<bool> {
+/// Returns, for each of its `paths`, whether it is a place to save to.
+fn follow(line: &str, paths: &[Found], latest: &mut Option<Option<String>>) -> Vec<bool> {
     let mut saves = vec![false; paths.len()];
     let mut ordered = false;
+    // Whether this line gave a place, even if it took it back.
+    let mut placed = false;
     let given_before = latest.is_some();
     let mut carried = latest.as_ref().map(|_| Use::Save);
-    let mut carried_clear = *clear;
-    let mut carried_save_to = *save_to;
     let mut asked = Mood::Open;
     // Whether this line just took the place back, so that a path after it is the new one.
     let mut taken_back = false;
@@ -356,22 +351,6 @@ fn follow(
         if swaps {
             here = Some(Use::Save);
         }
-        // A clause that names no save itself goes on with the one before.
-        let orders = match purpose(&said[..said.len().min(last + 1)]) == Some(Use::Save) && !swaps {
-            true => clear_save(&said[..last], &said[last..]) || found.is_empty() && carried_clear,
-            false => carried_clear,
-        };
-        let first = found.first().map_or(said.len(), |&(at, _)| at);
-        let ends = said[first..]
-            .iter()
-            .all(|part| part.is(ENDS) || !numbers(part).is_empty());
-        let saves_to = if found.is_empty() {
-            carried_save_to || save_order(&said)
-        } else if swaps || purpose(&said[..=last]) != Some(Use::Save) {
-            carried_save_to && ends && (changes || first == 0 || said[0].is(INTO))
-        } else {
-            save_order(&said[..first]) && ends
-        };
         if changes && here == Some(Use::Save)
             || latest.is_some()
                 && !found.is_empty()
@@ -434,14 +413,13 @@ fn follow(
                 || dictated
                 || a_folder
                 || ordered && !current
-                || !orders && *clear && !current
+                || placed && !current && !corrects(&said, at)
             {
                 *latest = Some(None);
             } else {
                 *latest = Some(place);
-                *clear = orders || *clear && current;
-                *save_to = saves_to || *save_to && current;
                 ordered = true;
+                placed = true;
             }
         }
         if found.is_empty()
@@ -473,8 +451,6 @@ fn follow(
             }
         }
         carried = here;
-        carried_clear = orders;
-        carried_save_to = saves_to;
     }
     saves
 }
@@ -584,84 +560,115 @@ fn in_the_text(after: &[Said]) -> bool {
     })
 }
 
-/// Whether `said`, the words up to a path if it has one, is "save this note to".
-fn save_order(said: &[Said]) -> bool {
-    let leads = [LEADS, FILLERS, MODALS, TAKES_BACK];
-    let mut words = said
-        .iter()
-        .skip_while(|part| leads.iter().any(|list| part.is(list)));
-    if !words.next().is_some_and(|verb| verb.is(&["save"])) {
-        return false;
-    }
-    let what: Vec<&Said> = words.collect();
-    let (into, what) = match what.as_slice() {
-        [what @ .., into] if into.is(INTO) => (Some(into), what),
-        what => (None, what),
-    };
-    // "Save a note of the file at C:\a.txt" may tell where the file is.
-    let of = into.is_some_and(|into| into.is(&["to", "as", "into"]));
-    let tells = [INTO, STATES, DESCRIBES, SAVES];
-    what.len() < 2
-        || !what
-            .iter()
-            .any(|part| tells.iter().any(|list| part.is(list)) || part.is(&["of"]) && !of)
+/// A message, or a clause, that does nothing but give the place.
+#[derive(Clone, Copy, PartialEq)]
+enum Exact {
+    /// "Save this note to C:\a.txt", or "as".
+    Save,
+    Other,
 }
 
-/// Whether `said`, the words up to a path, is an order to save there and nothing else. It
-/// goes by words it knows: any other may belong to a text that only mentions the path.
-fn clear_save(said: &[Said], after: &[Said]) -> bool {
-    let leads = |part: &Said| {
-        [LEADS, FILLERS, MODALS, TAKES_BACK]
-            .iter()
-            .any(|list| part.is(list))
-    };
-    let known = |part: &Said| [THINGS, FILED, INTO].iter().any(|list| part.is(list));
-    let at = said
+/// What `before` and `after`, all the words around a path, make of it when they are a
+/// correction word for word.
+fn form(before: &str, after: &str) -> Option<Exact> {
+    let mut words: Vec<&str> = before.split_whitespace().collect();
+    let opened = words
         .iter()
-        .position(|part| !leads(part) || part.is(&["go"]));
-    let Some((verb, rest)) = at.and_then(|at| said[at..].split_first()) else {
-        return false;
+        .take_while(|word| OPENS.contains(&word.trim_end_matches([',', '.', '!'])))
+        .count();
+    let only_please = words[..opened]
+        .iter()
+        .all(|word| word.starts_with("please"));
+    words.drain(..opened);
+    let mut after = after.split_whitespace();
+    if !after.all(|word| CLOSES.contains(&word.trim_matches([',', '.', '!']))) {
+        return None;
+    }
+    if words.is_empty() {
+        return (!only_please).then_some(Exact::Other);
+    }
+    if CORRECTIONS.contains(&words.join(" ").as_str()) {
+        return Some(Exact::Other);
+    }
+    if let ["can" | "could", "you", rest @ ..] = words.as_slice() {
+        words = rest.strip_prefix(&["please"]).unwrap_or(rest).to_vec();
+    }
+    let [verb @ ("save" | "store" | "put" | "move"), thing @ .., into] = words.as_slice() else {
+        return None;
     };
-    if orders_save(verb) || verb.is(&["saving"]) {
-        return true;
-    }
-    if in_the_text(after) {
-        return false;
-    }
-    let wishes = said.iter().any(|part| part.is(WISHES))
-        && matches!(said, [.., tells, into] if tells.is(TELLS) && into.is(INTO))
-        && !(verb.is(FILED)
-            || verb.is(PUTS) && !rest.first().is_some_and(|next| next.is(&["sure"])));
-    if wishes
-        && said.iter().all(|part| {
-            leads(part) || known(part) || part.is(WISHES) || part.is(WISHED) || part.is(TELLS)
-        })
-    {
-        return true;
-    }
-    // "Set the file name to C:\a.txt"; any other verb may write a name down.
-    let named = match rest {
-        [of @ .., name, into] if into.is(INTO) && name.is(&["name"]) => Some(of),
-        [of @ .., name] if name.is(&["name"]) => Some(of),
+    let thing = match thing {
+        ["the" | "my" | "this", "open", thing] | ["the" | "my" | "this", thing] => {
+            ["note", "document", "file"].contains(thing)
+        }
+        [thing] => ["it", "this"].contains(thing),
+        _ => false,
+    };
+    match (thing, *verb, *into) {
+        (true, "save", "to" | "as") => Some(Exact::Save),
+        (true, _, "to" | "as" | "in") => Some(Exact::Other),
         _ => None,
+    }
+}
+
+/// Whether the whole `line` gives its one path as the place and does nothing else.
+fn exact(line: &str, paths: &[Found]) -> Option<Exact> {
+    let [path] = paths else {
+        return None;
     };
-    if verb.is(&["use", "set", "change"]) && named.is_some_and(|of| of.iter().all(known)) {
-        return true;
-    }
-    if verb.is(WORKS_APP) {
-        return rest
-            .windows(2)
-            .any(|two| two[0].is(&["to"]) && orders_save(&two[1]));
-    }
-    // "Write down the file" and "a note of the file" tell of it.
-    let tells_of = rest.first().is_some_and(|part| part.is(&["down"]))
-        || matches!(rest, [a, thing, _, _, ..] if a.is(&["a"]) && thing.is(&["note", "list"]));
-    // "The note that is open", "what is in the note".
-    let describes =
-        |at: usize| rest[at].is(STATES) && at > 0 && rest[at - 1].is(&["that", "what", "which"]);
-    (verb.is(PUTS) || verb.is(&["back", "set", "change"]))
-        && !tells_of
-        && (0..rest.len()).all(|at| known(&rest[at]) || describes(at))
+    let quote = |c: char| "\"'`“”‘’".contains(c);
+    let before = line[..path.at].trim_end_matches(quote).to_lowercase();
+    let after = line[path.at + path.text.len()..]
+        .trim_start_matches(quote)
+        .trim_end();
+    let asks = before.contains("can you ") || before.contains("could you ");
+    let after = if asks {
+        after.trim_end_matches('?')
+    } else {
+        after
+    };
+    let after = after.trim_start_matches(['.', '!', ',']).to_lowercase();
+    path.exact.then(|| form(&before, &after)).flatten()
+}
+
+/// Whether the clause `said`, with a path at `at`, corrects the place given before it.
+fn corrects(said: &[Said], at: usize) -> bool {
+    let words = |said: &[Said]| {
+        let words = said.iter().map(|part| match part {
+            Said::Word(word) => word.as_str(),
+            _ => "\"",
+        });
+        words.collect::<Vec<_>>().join(" ")
+    };
+    // Its "no," was the clause before.
+    form(
+        &format!("no {}", words(&said[..at])),
+        &words(&said[at + 1..]),
+    )
+    .is_some()
+}
+
+/// Whether `line`, or its last sentence after others that only work the app, is "save this
+/// note to" its one path. Words given as text may hold just that, so any others will not do.
+fn save_order(line: &str, paths: &[Found]) -> bool {
+    let [path] = paths else {
+        return false;
+    };
+    let start = line[..path.at].rfind(". ").map_or(0, |at| at + 2);
+    let works_app = |sentence: &str| {
+        let words: Vec<&str> = sentence.split_whitespace().collect();
+        words.len() < 4
+            && words
+                .first()
+                .is_some_and(|first| WORKS_APP.contains(&first.to_lowercase().as_str()))
+            && !sentence.contains([',', ':', ';', '"', '“', '—', '–'])
+    };
+    let path = Found {
+        at: path.at - start,
+        text: path.text.clone(),
+        exact: path.exact,
+    };
+    line[..start].split_terminator(". ").all(works_app)
+        && exact(&line[start..], &[path]) == Some(Exact::Save)
 }
 
 /// The text that `said`, the words up to a path, gives after "say", "a line saying" or "a
@@ -1038,45 +1045,22 @@ mod tests {
         let june = r"save this note to C:\w\june.txt";
         for (said, path) in [
             (r"no, C:\w\july.txt instead", r"C:\w\july.txt"),
-            (r"C:\w\july.txt", r"C:\w\july.txt"),
             (r"actually make it C:\w\july.txt", r"C:\w\july.txt"),
             (r"change it to C:\w\july.txt", r"C:\w\july.txt"),
-            (r"what about C:\w\july.txt?", r"C:\w\july.txt"),
-            (r"not C:\w\june.txt, C:\w\july.txt", r"C:\w\july.txt"),
-            (r"set it to C:\w\july.txt", r"C:\w\july.txt"),
             (
                 r"no, can you save it to C:\w\july.txt instead?",
                 r"C:\w\july.txt",
             ),
             (r"could you save it as C:\w\july.txt?", r"C:\w\july.txt"),
-            (
-                r"please save it to C:\w\july.txt instead?",
-                r"C:\w\july.txt",
-            ),
             (r"go with C:\w\july.txt instead", r"C:\w\july.txt"),
             (r"switch it to C:\w\july.txt instead", r"C:\w\july.txt"),
-            (r"type C:\w\july.txt instead", r"C:\w\july.txt"),
-            (
-                r"replace C:\w\june.txt with C:\w\july.txt",
-                r"C:\w\july.txt",
-            ),
             ("no, did it save?", r"C:\w\june.txt"),
-            (r"was it saved as C:\w\july.txt instead?", r"C:\w\june.txt"),
-            (r"replace it with C:\w\july.txt instead", r"C:\w\july.txt"),
-            (r"type C:\w\july.txt into the note", r"C:\w\june.txt"),
-            (r"don't save it to C:\w\march.txt", r"C:\w\june.txt"),
             ("did it save?", r"C:\w\june.txt"),
-            (
-                r"where is it saved? it should be in C:\w\july.txt",
-                r"C:\w\july.txt",
-            ),
             ("did it save", r"C:\w\june.txt"),
-            (r"did you save it to C:\w\march.txt?", r"C:\w\june.txt"),
             ("yes", r"C:\w\june.txt"),
             ("save it now please", r"C:\w\june.txt"),
             ("then close the window", r"C:\w\june.txt"),
             ("and type Buy milk at the end", r"C:\w\june.txt"),
-            (r"then open C:\w\march.txt", r"C:\w\june.txt"),
         ] {
             assert_eq!(asked(&[june, said]), path, "{said}");
         }
@@ -1105,6 +1089,21 @@ mod tests {
             r"save it to C:\w\july.txt or C:\w\august.txt instead",
             r"send C:\w\july.txt to Sam instead",
             r"if it is taken, save it to C:\w\july.txt",
+            r"C:\w\july.txt",
+            r"what about C:\w\july.txt?",
+            r"not C:\w\june.txt, C:\w\july.txt",
+            r"please save it to C:\w\july.txt instead?",
+            r"set it to C:\w\july.txt",
+            r"type C:\w\july.txt instead",
+            r"replace C:\w\june.txt with C:\w\july.txt",
+            r"was it saved as C:\w\july.txt instead?",
+            r"replace it with C:\w\july.txt instead",
+            r"type C:\w\july.txt into the note",
+            r"don't save it to C:\w\march.txt",
+            r"where is it saved? it should be in C:\w\july.txt",
+            r"did you save it to C:\w\march.txt?",
+            r"then open C:\w\march.txt",
+            r"write The old one is saved in C:\w\may.txt",
         ] {
             assert_eq!(asked(&[june, said]), "?", "{said}");
         }
@@ -1182,11 +1181,7 @@ mod tests {
         }
         let june = r"save this note to C:\w\june.txt";
         for (said, path) in [
-            (
-                r"write The old one is saved in C:\w\may.txt",
-                r"C:\w\june.txt",
-            ),
-            (r"write it to C:\w\july.txt instead", r"C:\w\july.txt"),
+            (r"write it to C:\w\july.txt instead", "?"),
             (r"no, put it in C:\w\july.txt", r"C:\w\july.txt"),
             ("write it as july", "?"),
         ] {

@@ -229,9 +229,14 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   file name, saving in place and text the user asked to type are not affected. "Write"
   and "put" may do either: "write this to C:\..." names the place, "write The report is
   saved in C:\..." is text, and one that could be both asks at once.
-  The model is told how to save only when "save" itself is the order for the path, as in
-  "save this note to C:\...", with nothing after the path that could put it in the note.
-  Any other request that names a place asks at once instead.
+  The model is told how to save only when the request is exactly that, such as "save this
+  note to C:\..." or "Open Notepad. Save it as C:\...". Any other request that names a
+  place asks at once instead.
+  Once there is a place, a later message moves it only when the whole message is a known
+  correction, such as "no, C:\...", "to C:\... instead", "use C:\..." or "put it in
+  C:\...". Any other later message with a path, such as "I have C:\... open", leaves the
+  place unclear, so Save asks whichever path the box holds. A yes to a name settles it for
+  that name.
 - **Response is not result.** Typing, a toggle, a selection, a scroll, a focus, an
   opened or switched window and a drag between controls are seen by their own
   result. A click, a double-click, a key press and a click or drag at a point are
