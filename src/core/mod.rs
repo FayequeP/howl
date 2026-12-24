@@ -370,7 +370,7 @@ impl InstructionLoop<'_> {
             return report;
         }
 
-        if self.already_set(&proposal.action) {
+        if self.already_set(&proposal.action) || self.outdated(&mut report) {
             report.bounds = bounds;
             report.outcome = StepOutcome::Stopped;
             return report;
@@ -406,7 +406,9 @@ impl InstructionLoop<'_> {
                 let window = self.scope.window_process();
                 match self.operator.needs_screen(&planned, window.as_deref()) {
                     // The user may have set it while the notice was up.
-                    Proceed::Act if self.already_set(&proposal.action) => {
+                    Proceed::Act
+                        if self.already_set(&proposal.action) || self.outdated(&mut report) =>
+                    {
                         report.bounds = bounds;
                         report.outcome = StepOutcome::Stopped;
                         return report;
@@ -479,6 +481,13 @@ impl InstructionLoop<'_> {
                 .scope
                 .toggled(action.target)
                 .is_some_and(|reads| self.operator.already_set(reads))
+    }
+
+    /// Whether the operator finds that what the action was checked against has changed.
+    fn outdated(&mut self, report: &mut Report) -> bool {
+        let outdated = self.operator.outdated(&report.before, &mut *self.scope);
+        report.changed_while_waiting |= outdated;
+        outdated
     }
 }
 

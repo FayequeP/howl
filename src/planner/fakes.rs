@@ -199,6 +199,8 @@ struct Screen {
     reveals: Vec<(ControlId, Vec<Control>)>,
     /// The program the window belongs to, if the observer says.
     program: Option<String>,
+    /// The file-name box of the Save As dialog the window is, if it is one.
+    save_name: Option<ControlId>,
     /// Once this act has played, the window becomes this one with these controls, as
     /// when a dialog pops up or the page moves on by itself.
     pops_up: Option<(ActId, String, Vec<Control>)>,
@@ -233,6 +235,7 @@ impl FakeScreen {
                 still: false,
                 reveals: Vec::new(),
                 program: None,
+                save_name: None,
                 pops_up: None,
             })),
             trace: trace.clone(),
@@ -294,6 +297,12 @@ impl FakeScreen {
     /// The window belongs to `program`, such as `outlook.exe`.
     pub fn program(self, program: &str) -> Self {
         self.screen.borrow_mut().program = Some(program.into());
+        self
+    }
+
+    /// The window is a Save As dialog whose file-name box is `control`.
+    pub fn save_name(self, control: ControlId) -> Self {
+        self.screen.borrow_mut().save_name = Some(control);
         self
     }
 
@@ -521,6 +530,11 @@ impl Observer for FakeScreen {
 
     fn program(&mut self) -> Option<String> {
         self.screen.borrow().program.clone()
+    }
+
+    fn save_name(&mut self) -> Option<(ControlId, Option<String>)> {
+        let name = self.screen.borrow().save_name?;
+        Some((name, Some(self.value(name))))
     }
 
     fn evidence(&mut self, action: &Action, _before: &Snapshot) -> Evidence {

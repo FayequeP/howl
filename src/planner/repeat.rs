@@ -331,7 +331,7 @@ fn times_asked(name: &str, instruction: &str, others: &[&str]) -> Option<usize> 
 
 /// A part of an instruction.
 #[derive(Clone, Debug, PartialEq)]
-enum Said {
+pub(super) enum Said {
     Word(String),
     /// Words in quotation marks: they name something and ask for nothing.
     Quoted(Vec<String>),
@@ -344,7 +344,7 @@ enum Said {
 }
 
 impl Said {
-    fn is(&self, list: &[&str]) -> bool {
+    pub(super) fn is(&self, list: &[&str]) -> bool {
         matches!(self, Said::Word(word) if list.contains(&word.as_str()))
     }
 
@@ -468,18 +468,34 @@ fn said(instruction: &str) -> Vec<Said> {
     parts
 }
 
-/// The clauses of `instruction` that may each be an order: none of a question other than
-/// "can you save it?", and nothing that a refusal, an "if" or what the user
-/// is going to do governs.
+/// The clauses of `instruction` that may each be an order.
 fn orders(instruction: &str) -> Vec<Vec<Said>> {
+    clauses(instruction)
+        .into_iter()
+        .filter(|clause| !clause.asks && !clause.governed)
+        .map(|clause| clause.said)
+        .collect()
+}
+
+/// A clause of an instruction.
+pub(super) struct Clause {
+    pub(super) said: Vec<Said>,
+    /// It is of a question other than "can you save it?".
+    pub(super) asks: bool,
+    /// A refusal, an "if" or what the user is going to do governs it.
+    pub(super) governed: bool,
+    /// It comes after an "or".
+    pub(super) or: bool,
+}
+
+pub(super) fn clauses(instruction: &str) -> Vec<Clause> {
     let said = said(instruction);
-    let mut orders = vec![];
+    let mut clauses = vec![];
     for sentence in said.split_inclusive(|part| matches!(part, Said::End { .. })) {
         let requests = sentence[0].is(&["can", "could", "would", "will"]);
-        if sentence.last() == Some(&Said::End { asks: true }) && !requests {
-            continue;
-        }
+        let asks = sentence.last() == Some(&Said::End { asks: true }) && !requests;
         let mut governed = false;
+        let mut or = false;
         let mut clause = vec![];
         for (at, part) in sentence.iter().enumerate() {
             let joins = part.is(&["and", "or", "then", "but", "so"]);
@@ -508,15 +524,22 @@ fn orders(instruction: &str) -> Vec<Vec<Said>> {
             if dates {
                 clause.push(part.clone());
             }
-            orders.push((ended, governed));
+            clauses.push(Clause {
+                said: ended,
+                asks,
+                governed,
+                or,
+            });
+            or = part.is(&["or"]);
         }
-        orders.push((clause, governed));
+        clauses.push(Clause {
+            said: clause,
+            asks,
+            governed,
+            or,
+        });
     }
-    orders
-        .into_iter()
-        .filter(|(_, governed)| !governed)
-        .map(|(clause, _)| clause)
-        .collect()
+    clauses
 }
 
 /// Whether `clause` says what the user is going to do, as in "I'll check it", rather than

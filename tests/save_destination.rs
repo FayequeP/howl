@@ -1,0 +1,593 @@
+//! Where a path the user asks to save to may go: whole, into the file-name box of the
+//! real Save As dialog, and nowhere else without a question.
+
+use howlpc::planner::{
+    Approval, Boundaries, Limits, Model, ModelError, Outcome, Prompt, Task,
+    fakes::{FakeClock, FakeScreen, ScriptedApprover, ScriptedInbox, trace},
+};
+use std::collections::VecDeque;
+
+const NOTE: u32 = 3;
+const NAME: u32 = 5;
+const SAVE: u32 = 6;
+const SEARCH: u32 = 7;
+const SAVE_JUNE: &str = r"save this note to C:\w\june.txt";
+const SAVE_PLAN: &str = r"save this note to C:\w\garden plan.txt";
+const JUNE: &str = r"C:\w\june.txt";
+const JULY: &str = r"C:\w\july.txt";
+
+struct Ran {
+    outcome: Outcome,
+    questions: Vec<(String, &'static str)>,
+    prompts: Vec<String>,
+    screen: FakeScreen,
+}
+
+impl Ran {
+    /// The note, the file name and how often Save was clicked.
+    fn left(&self) -> (String, String, usize) {
+        let saves = self
+            .screen
+            .invoked()
+            .into_iter()
+            .filter(|name| *name == "Save");
+        (
+            self.screen.value(NOTE),
+            self.screen.value(NAME),
+            saves.count(),
+        )
+    }
+
+    fn asked(&self) -> usize {
+        self.questions.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Do<'a> {
+    Type(u32, &'a str),
+    Save,
+}
+use Do::{Save, Type};
+
+/// Writes one action a reply, each its own step, cancelling a step that did not finish.
+struct Planner {
+    acts: VecDeque<String>,
+    prompts: Vec<String>,
+}
+
+impl Model for Planner {
+    fn reply<'a>(
+        &'a mut self,
+        prompt: &Prompt,
+    ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+        self.prompts.push(prompt.user.clone());
+        let held: String = prompt
+            .user
+            .lines()
+            .filter_map(|line| line.strip_prefix("step ")?.split_once(' '))
+            .filter(|(_, state)| state.starts_with("failed") || state.starts_with("queued"))
+            .map(|(step, _)| format!("{{\"cancel\":{step}}}\n"))
+            .collect();
+        let (step, act) = prompt
+            .user
+            .rsplit_once("Next ids: step ")
+            .and_then(|(_, ids)| ids.trim().split_once(", act "))
+            .expect("the prompt gives the next ids");
+        let reply = match self.acts.pop_front() {
+            Some(what) => format!("{held}{{\"act\":{act},\"step\":{step},{what}}}\n"),
+            None => "{\"ask\":\"What now?\"}\n".to_owned(),
+        };
+        Box::new(std::iter::once(Ok(reply)))
+    }
+}
+
+/// Notepad with its Save As dialog, one reply for each of `acts`, each its own step.
+/// `said` are the user's later words at the given polls; there are two for each reply.
+/// Every question is refused.
+fn run(request: &str, said: &[(usize, &str)], acts: &[Do]) -> Ran {
+    run_on(request, said, acts, Approval::Declined, |screen| {
+        screen.save_name(NAME)
+    })
+}
+
+fn run_on(
+    request: &str,
+    said: &[(usize, &str)],
+    acts: &[Do],
+    answer: Approval,
+    screen: impl Fn(FakeScreen) -> FakeScreen,
+) -> Ran {
+    let trace = trace();
+    let mut model = Planner {
+        acts: acts
+            .iter()
+            .map(|act| match act {
+                Type(control, text) => {
+                    let text = serde_json::json!(text);
+                    format!(r#""do":"type","control":{control},"text":{text}"#)
+                }
+                Save => format!(r#""do":"click","control":{SAVE}"#),
+            })
+            .collect(),
+        prompts: Vec::new(),
+    };
+    let rows = [
+        (NOTE, "document", "Text editor"),
+        (NAME, "edit", "File name:"),
+        (SAVE, "button", "Save"),
+        (SEARCH, "edit", "Search"),
+    ];
+    let screen = screen(FakeScreen::new(&trace, "Save As", &rows));
+    let mut approver = ScriptedApprover::new(&trace, &[answer; 8]);
+    let outcome = Task::new(request, Limits::default()).run(&mut Boundaries {
+        model: &mut model,
+        executor: &mut screen.clone(),
+        observer: &mut screen.clone(),
+        approver: &mut approver,
+        inbox: &mut ScriptedInbox::new(&trace, said),
+        clock: &FakeClock::default(),
+    });
+    Ran {
+        outcome,
+        questions: approver
+            .requests
+            .iter()
+            .map(|request| (request.description.clone(), request.reason()))
+            .collect(),
+        prompts: model.prompts,
+        screen,
+    }
+}
+
+fn left(note: &str, name: &str, saves: usize) -> (String, String, usize) {
+    (note.into(), name.into(), saves)
+}
+
+#[test]
+fn a_path_to_save_to_goes_back_once_then_asks_before_it_is_typed_as_text() {
+    let ran = run(SAVE_JUNE, &[], &[Type(NOTE, JUNE), Type(NOTE, JUNE)]);
+    assert_eq!(ran.left(), left("", "", 0));
+    assert_eq!(ran.asked(), 1);
+    assert!(
+        ran.questions[0].1.contains("asked to save"),
+        "{:?}",
+        ran.questions
+    );
+    assert!(matches!(ran.outcome, Outcome::Declined(_)));
+    assert!(
+        ran.prompts[1].contains("act 1 was not sent"),
+        "{}",
+        ran.prompts[1]
+    );
+}
+
+#[test]
+fn a_proposal_put_right_saves_without_a_question() {
+    let ran = run(
+        SAVE_PLAN,
+        &[],
+        &[
+            Type(NOTE, r"C:\w\garden plan.txt"),
+            Type(NAME, "garden plan.txt"),
+            Type(NAME, r"C:\w\garden plan.txt"),
+            Save,
+        ],
+    );
+    assert_eq!(ran.left(), left("", r"C:\w\garden plan.txt", 1));
+    assert_eq!(ran.asked(), 0);
+}
+
+#[test]
+fn only_the_whole_path_is_typed_as_the_file_name() {
+    for part in ["plan.txt", r"C:\w\garden", "garden plan.txt", r"C:\w"] {
+        let ran = run(SAVE_PLAN, &[], &[Type(NAME, part), Type(NAME, part)]);
+        assert_eq!(ran.left(), left("", "", 0), "{part}");
+        assert_eq!(ran.asked(), 1, "{part}");
+    }
+    for whole in [r"C:\w\garden plan.txt", r"c:\W\Garden Plan.txt"] {
+        let ran = run(SAVE_PLAN, &[], &[Type(NAME, whole), Save]);
+        assert_eq!((ran.left(), ran.asked()), (left("", whole, 1), 0));
+    }
+}
+
+#[test]
+fn a_corrected_away_path_is_neither_typed_nor_saved() {
+    let july = r"no, save it as C:\w\july.txt instead";
+    // Before the name was typed.
+    let ran = run(SAVE_JUNE, &[(2, july)], &[Type(NAME, JUNE); 3]);
+    assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1));
+    // After it was typed, while the dialog still holds it.
+    let ran = run(
+        SAVE_JUNE,
+        &[(4, july)],
+        &[Type(NAME, JUNE), Save, Save, Save],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", JUNE, 0), 1));
+    let ran = run(
+        SAVE_JUNE,
+        &[(4, july)],
+        &[Type(NAME, JUNE), Save, Save, Type(NAME, JULY), Save],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", JULY, 1), 0));
+}
+
+#[test]
+fn an_unclear_destination_asks_at_once() {
+    let ran = run(
+        SAVE_JUNE,
+        &[(4, "no, call it july.txt")],
+        &[Type(NAME, JUNE), Save, Save],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", JUNE, 0), 1));
+    let ran = run(
+        SAVE_JUNE,
+        &[(2, "no, call it july.txt")],
+        &[Type(NAME, JUNE), Type(NAME, "july.txt")],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1));
+}
+
+#[test]
+fn a_name_the_user_approved_is_not_asked_about_again_at_save() {
+    let acts = [Type(NAME, "june.txt"), Type(NAME, "june.txt"), Save];
+    let ran = run_on(SAVE_JUNE, &[], &acts, Approval::Approved, |screen| {
+        screen.save_name(NAME)
+    });
+    assert_eq!((ran.left(), ran.asked()), (left("", "june.txt", 1), 1));
+    let acts = [
+        Type(NAME, "june.txt"),
+        Type(NAME, "june.txt"),
+        Save,
+        Save,
+        Save,
+    ];
+    let july = [(6, r"no, save it as C:\w\july.txt instead")];
+    let ran = run_on(SAVE_JUNE, &july, &acts, Approval::Approved, |screen| {
+        screen.save_name(NAME)
+    });
+    let same = ran
+        .questions
+        .iter()
+        .all(|(_, why)| *why == ran.questions[0].1);
+    assert!(
+        ran.asked() == 2 && same,
+        "a correction takes the approval back"
+    );
+}
+
+#[test]
+fn approving_a_text_for_another_box_does_not_approve_it_as_the_file_name() {
+    let search = Type(SEARCH, "plan.txt");
+    let ran = run_on(
+        SAVE_PLAN,
+        &[],
+        &[search, search, Save, Save],
+        Approval::Approved,
+        |screen| screen.save_name(NAME).holding(NAME, "plan.txt"),
+    );
+    // Once for the search, sent back once at Save, then asked for the name itself.
+    let asked: Vec<&str> = ran
+        .questions
+        .iter()
+        .map(|(what, _)| what.as_str())
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("Search") && asked[1].contains("Save"));
+    assert_eq!(ran.questions[1].1, ran.questions[0].1);
+    assert_eq!(ran.screen.value(SEARCH), "plan.txt");
+}
+
+#[test]
+fn a_correction_asked_politely_replaces_the_name_already_typed() {
+    for (said, saves) in [
+        (r"no, can you save it to C:\w\july.txt instead?", 0),
+        (r"could you save it as C:\w\july.txt?", 0),
+        (r"no, save the open document as C:\w\july.txt instead", 0),
+        ("did it save?", 1),
+        (r"did you save it to C:\w\july.txt?", 1),
+    ] {
+        let ran = run(SAVE_JUNE, &[(4, said)], &[Type(NAME, JUNE), Save, Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", JUNE, saves), 0),
+            "{said}"
+        );
+    }
+    let said = r"no, can you save it to C:\w\july.txt instead?";
+    let acts = [Type(NAME, JUNE), Save, Type(NAME, JULY), Save];
+    let ran = run(SAVE_JUNE, &[(4, said)], &acts);
+    assert_eq!((ran.left(), ran.asked()), (left("", JULY, 1), 0));
+}
+
+#[test]
+fn a_path_given_instead_is_saved_and_the_first_one_is_not() {
+    for said in [
+        r"go with C:\w\july.txt instead",
+        r"switch it to C:\w\july.txt instead",
+        r"type C:\w\july.txt instead",
+        r"would you mind saving it to C:\w\july.txt instead?",
+        r"I want this note saved to C:\w\july.txt",
+        r"put my notes in C:\w\july.txt",
+    ] {
+        let ran = run(SAVE_JUNE, &[(1, said)], &[Type(NAME, JULY), Save]);
+        assert_eq!((ran.left(), ran.asked()), (left("", JULY, 1), 0), "{said}");
+        let ran = run(
+            SAVE_JUNE,
+            &[(1, said)],
+            &[Type(NAME, JUNE), Type(NAME, JUNE)],
+        );
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{said}");
+    }
+}
+
+#[test]
+fn dictated_text_that_may_be_a_place_to_save_asks_and_is_not_sent_to_save_as() {
+    let request = r"write the report saved in C:\w\june.txt";
+    let ran = run(
+        request,
+        &[],
+        &[Type(NOTE, r"the report saved in C:\w\june.txt")],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1));
+    assert!(
+        ran.prompts
+            .iter()
+            .all(|prompt| !prompt.contains("was not sent"))
+    );
+}
+
+/// Whether a wrong proposal, the path typed into the note or another file name, goes back to
+/// the model with how to save, and not at once to the user.
+fn explains_saving(request: &str) -> bool {
+    let wrong = [
+        [Type(NOTE, JUNE), Type(NOTE, JUNE)],
+        [Type(NAME, r"C:\w\march.txt"), Save],
+    ];
+    let explained = wrong.map(|acts| {
+        let ran = run(request, &[], &acts);
+        assert_eq!((ran.screen.value(NAME), ran.left().2), (String::new(), 0));
+        ran.prompts
+            .iter()
+            .any(|prompt| prompt.contains("was not sent"))
+    });
+    assert_eq!(explained[0], explained[1], "{request}");
+    explained[0]
+}
+
+#[test]
+fn only_save_to_a_path_is_sent_to_save_as() {
+    for request in [
+        r"save this note to C:\w\june.txt",
+        r"save the open document as C:\w\june.txt",
+        r"please save it to C:\w\june.txt",
+        r"save a copy of this note to C:\w\june.txt",
+        r"write Buy milk and save it to C:\w\june.txt",
+    ] {
+        assert!(explains_saving(request), "{request}");
+    }
+    for request in [
+        r"write this note to C:\w\june.txt",
+        r"put this in C:\w\june.txt",
+        r"make sure this is saved to C:\w\june.txt",
+        r"set the file name to C:\w\june.txt",
+        r"store this note at C:\w\june.txt",
+        r"record that the photos are saved in C:\w\june.txt",
+        r"write My backup lives in C:\w\june.txt",
+        r"leave Sam a reminder to save it to C:\w\june.txt",
+        r"save a note of the file at C:\w\june.txt",
+        r"save the file name C:\w\june.txt in the note",
+        r"use the file name C:\w\june.txt in the note as an example",
+        r"use the file name C:\w\june.txt as the first line of the note",
+    ] {
+        assert!(!explains_saving(request), "{request}");
+        let ran = run(request, &[], &[Type(NOTE, JUNE)]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", JUNE, 1), 0),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn no_request_to_put_a_path_in_a_note_is_sent_to_save_as() {
+    for verb in [
+        "use", "put", "write", "record", "make", "add", "list", "set",
+    ] {
+        for into in ["in", "into", "on", "as"] {
+            for the in ["a", "my", "the", "this", "a new"] {
+                for note in ["note", "notes", "page", "document"] {
+                    for request in [
+                        format!(r"{verb} the file name C:\w\june.txt {into} {the} {note}"),
+                        format!(r"{verb} {into} {the} {note} the file at C:\w\june.txt"),
+                    ] {
+                        assert!(!explains_saving(&request), "{request}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_request_that_only_mentions_a_saved_path_does_not_replace_the_place_to_save() {
+    let acts = [
+        Type(NAME, JUNE),
+        Save,
+        Type(NAME, JULY),
+        Type(NAME, JULY),
+        Save,
+    ];
+    for (said, questions) in [
+        (r"note that the photos are saved in C:\w\july.txt", 1),
+        (r"record that the photos are saved in C:\w\july.txt", 1),
+        (r"no, save it to C:\w\july.txt", 0),
+    ] {
+        let ran = run(SAVE_JUNE, &[(4, said)], &acts);
+        let kept = if questions == 0 {
+            left("", JULY, 1)
+        } else {
+            left("", JUNE, 0)
+        };
+        assert_eq!((ran.left(), ran.asked()), (kept, questions), "{said}");
+    }
+}
+
+#[test]
+fn a_path_to_write_to_is_not_typed_as_text() {
+    for request in [
+        r"write this note to C:\w\june.txt",
+        r"put this in C:\w\june.txt",
+        r"write Buy milk and save it to C:\w\june.txt",
+    ] {
+        let ran = run(request, &[], &[Type(NOTE, JUNE), Type(NOTE, JUNE)]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", JUNE, 1), 0),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn a_box_only_labelled_file_name_asks_even_for_the_whole_path() {
+    let ran = run_on(
+        SAVE_JUNE,
+        &[],
+        &[Type(NAME, JUNE)],
+        Approval::Declined,
+        |screen| screen,
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1));
+}
+
+#[test]
+fn the_question_keeps_the_graver_reason_and_the_retry_names_no_path() {
+    let ran = run(SAVE_JUNE, &[], &[Type(NOTE, "a\nb")]);
+    assert_eq!(ran.questions[0].1, howlpc::planner::Impact::Send.reason());
+    let ran = run(
+        SAVE_JUNE,
+        &[],
+        &[Type(NAME, "june.txt"), Type(NAME, "june.txt")],
+    );
+    let plan = ran.prompts[1].split_once("Plan:").unwrap().1;
+    assert!(!plan.contains("june"), "{plan}");
+}
+
+#[test]
+fn what_is_not_a_place_to_save_types_as_before() {
+    for (request, control, text) in [
+        (r"type C:\w\june.txt into the note", NOTE, JUNE),
+        (r"write C:\w\june.txt in the note", NOTE, JUNE),
+        (
+            r"type save to C:\w\june.txt into the note",
+            NOTE,
+            r"save to C:\w\june.txt",
+        ),
+        (
+            r"type the file name C:\w\june.txt into the note",
+            NOTE,
+            JUNE,
+        ),
+        (
+            r"type The report is saved in C:\w\june.txt",
+            NOTE,
+            r"The report is saved in C:\w\june.txt",
+        ),
+        (r"put the path C:\w\june.txt in the note", NOTE, JUNE),
+        (
+            r"type C:\w\june.txt here and save it to C:\w\july.txt",
+            NOTE,
+            JUNE,
+        ),
+        (
+            r"save this to C:\w\june.txt and type Buy milk",
+            NOTE,
+            "Buy milk",
+        ),
+        (
+            r"save this to C:\w\new notes and type Buy milk",
+            NOTE,
+            "Buy milk",
+        ),
+        (
+            r"write The report is saved in C:\w\june.txt",
+            NOTE,
+            r"The report is saved in C:\w\june.txt",
+        ),
+        (
+            r"write down that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"write a line saying the backup is stored at C:\w\june.txt",
+            NOTE,
+            r"the backup is stored at C:\w\june.txt",
+        ),
+        (
+            r"put Backup saved to C:\w\june.txt in the note",
+            NOTE,
+            r"Backup saved to C:\w\june.txt",
+        ),
+        (
+            r"make a note that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"note down that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"jot down that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"leave a note that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"take a note that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"say The report is saved in C:\w\june.txt",
+            NOTE,
+            r"The report is saved in C:\w\june.txt",
+        ),
+        (
+            r"the note should say the report is saved in C:\w\june.txt",
+            NOTE,
+            r"the report is saved in C:\w\june.txt",
+        ),
+        (
+            r"draft a line saying the report is saved in C:\w\june.txt",
+            NOTE,
+            r"the report is saved in C:\w\june.txt",
+        ),
+        (
+            r"create a line saying the report is saved in C:\w\june.txt",
+            NOTE,
+            r"the report is saved in C:\w\june.txt",
+        ),
+        ("save this as june.txt", NAME, "june.txt"),
+        (r"open C:\w\june.txt", NAME, JUNE),
+        (r"go to C:\w", NAME, r"C:\w"),
+    ] {
+        let ran = run(request, &[], &[Type(control, text)]);
+        assert_eq!(ran.screen.value(control), text, "{request}");
+        assert_eq!(ran.asked(), 0, "{request}");
+    }
+    let ran = run("save my changes", &[], &[Save]);
+    assert_eq!((ran.left(), ran.asked()), (left("", "", 1), 0));
+}

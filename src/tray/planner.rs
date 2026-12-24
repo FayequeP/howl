@@ -132,6 +132,8 @@ pub(crate) const NOT_DOWNLOADED: &str = "A multi-step task needs a model. The lo
 const STOPPED_BY_USER: &str = "the user stopped the task";
 /// Why an app Howl asked about, after seeing what it starts, did not open.
 const DECLINED_BY_USER: &str = "the user said no to what this opens";
+/// Why Save was not sent: the name it was checked with is no longer the one it would use.
+const SAVE_NAME_CHANGED: &str = "the file name changed before this ran, so nothing was sent";
 /// Said after why a task could not start.
 const NOTHING_RUN: &str = "Nothing was run.";
 /// Why a step the user chose Skip for, when it was shown in preview, did not run.
@@ -746,6 +748,9 @@ struct State<'d, 'p> {
     last: Option<Read>,
     /// The act the user approved through the planner, with its impact.
     approved: Option<(u32, Impact)>,
+    /// What the file-name box held when the action to run, which saves under it, was
+    /// checked.
+    saves_under: Option<Option<String>>,
     progress: String,
     /// What was seen to change after the last action.
     seen: Option<String>,
@@ -1492,6 +1497,10 @@ impl State<'_, '_> {
                 return Execution::Failed(STOPPED_BY_USER.into());
             }
         }
+        if self.save_name_changed() {
+            log(self, StepOutcome::Stopped);
+            return Execution::Failed(SAVE_NAME_CHANGED.into());
+        }
         let stopped = self.people.stopped;
         let Some(shot) = self.seeing.sent.as_ref() else {
             return Execution::Failed("the screenshot is gone".into());
@@ -1766,6 +1775,12 @@ impl State<'_, '_> {
                 if let Some(held_back) = held_back(self.show(format!("Pressing {keys}"))) {
                     return held_back;
                 }
+                if self.save_name_changed() {
+                    return (
+                        Execution::Failed(SAVE_NAME_CHANGED.into()),
+                        Some(StepOutcome::Stopped),
+                    );
+                }
                 let pressed = self.desk.press(&chord);
                 if matches!(pressed, Ok(_) | Err(PressRefused::Interrupted(_))) {
                     self.typed.note_key(keys);
@@ -1828,6 +1843,16 @@ impl State<'_, '_> {
             }
             _ => (Execution::Failed("not a window action".into()), None),
         }
+    }
+
+    /// Whether the action about to be sent saves under the file-name box, which no longer
+    /// holds what it was checked with.
+    fn save_name_changed(&mut self) -> bool {
+        self.saves_under.as_ref().is_some_and(|held| {
+            let read = self.last.as_ref();
+            let now = read.and_then(|read| save_name(&read.snapshot, self.desk.scope()));
+            now.is_none_or(|(_, now)| now != *held)
+        })
     }
 
     /// Run a control action through the shared instruction loop, on the very snapshot
@@ -1899,6 +1924,7 @@ impl State<'_, '_> {
             words,
             seen_windows,
             noted,
+            saves_under,
             ..
         } = self;
         let mut operator = TaskOperator {
@@ -1915,6 +1941,8 @@ impl State<'_, '_> {
             model_note: action.confirm.clone(),
             halt: None,
             already: None,
+            saves_under: saves_under.as_ref(),
+            renamed: false,
             waited_at: None,
             last,
             typed,
@@ -1974,6 +2002,7 @@ impl State<'_, '_> {
             self.halt = Some(halt);
         }
         let already = operator.already;
+        let renamed = operator.renamed;
         // Named in the log's masked words: the end notice must not echo typed text.
         let step_name = operator.log_description;
         self.typed = before;
@@ -1982,6 +2011,9 @@ impl State<'_, '_> {
         if report.outcome == StepOutcome::ActionFailed(ActionError::NoFocusSafeWay) {
             self.halt = Some(Halt::NeedsScreen(step_name));
             return Execution::Failed(NEEDS_SCREEN.into());
+        }
+        if renamed {
+            return Execution::Failed(SAVE_NAME_CHANGED.into());
         }
         if let Some(state) = already {
             let name = report.target.map(|element| element.name);
@@ -2084,6 +2116,10 @@ struct TaskOperator<'a, 'p> {
     halt: Option<Halt>,
     /// What the checkbox read as when it was left alone because that is what was asked.
     already: Option<Toggled>,
+    /// As [`State::saves_under`].
+    saves_under: Option<&'a Option<String>>,
+    /// The file-name box no longer held that, so nothing was sent.
+    renamed: bool,
     /// How many times the command had waited for the user when this step's first
     /// outline started: only a wait after that means the screen may have changed under
     /// it. Taken once, because a drag outlines twice and a pause during the first
@@ -2296,12 +2332,31 @@ impl Operator for TaskOperator<'_, '_> {
         self.already = set.then_some(reads);
         set
     }
+
+    fn outdated(&mut self, screen: &Snapshot, scope: &mut dyn Scope) -> bool {
+        self.renamed = self
+            .saves_under
+            .is_some_and(|held| save_name(screen, scope).is_none_or(|(_, now)| now != *held));
+        self.renamed
+    }
+}
+
+/// The file-name box of the Save As dialog `screen`, the latest snapshot, shows, and what
+/// it holds now.
+fn save_name(screen: &Snapshot, scope: &mut dyn Scope) -> Option<(ElementRef, Option<String>)> {
+    let edit = |row: &&Element| scope.is_save_file_name(row.reference);
+    let at = screen.elements.iter().find(edit)?.reference;
+    Some((at, scope.value(at)))
 }
 
 /// One shared state seen through each of the planner's boundaries.
 struct Bridge<'s, 'd, 'p>(&'s RefCell<State<'d, 'p>>);
 
 impl Executor for Bridge<'_, '_, '_> {
+    fn saves_under(&mut self, held: Option<Option<String>>) {
+        self.0.borrow_mut().saves_under = held;
+    }
+
     fn execute(&mut self, action: &Action, table: &Table) -> Execution {
         self.0.borrow_mut().execute(action, table)
     }
@@ -2364,6 +2419,14 @@ impl Observer for Bridge<'_, '_, '_> {
             })
             // A button that can open a menu may do something else as well.
             .is_some_and(|row| row.role == Role::Other && state.desk.scope().opens_menu(row))
+    }
+
+    fn save_name(&mut self) -> Option<(howlpc::planner::action::ControlId, Option<String>)> {
+        let state = &mut *self.0.borrow_mut();
+        let read = state.last.as_ref()?;
+        let (at, held) = save_name(&read.snapshot, state.desk.scope())?;
+        let (&id, _) = read.refs.iter().find(|(_, row)| **row == at)?;
+        Some((id, held))
     }
 
     fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
@@ -3515,6 +3578,7 @@ pub fn run(
         version: 0,
         last: None,
         approved: None,
+        saves_under: None,
         progress: "Step 1".into(),
         seen: None,
         opened_dialog: false,
@@ -4710,6 +4774,8 @@ mod tests {
         cold: Vec<TreeQuality>,
         /// Text a control already holds, by identity; every other control is empty.
         texts: Vec<(i32, String)>,
+        /// The window is a Save As dialog and the control with this name its file-name box.
+        save_name: Option<&'static str>,
         /// What each checkbox reads as, by identity; the state of every other control
         /// is unreadable.
         toggled: Vec<(i32, Toggled)>,
@@ -4781,6 +4847,7 @@ mod tests {
                 opens_menu: None,
                 cold: Vec::new(),
                 texts: Vec::new(),
+                save_name: None,
                 toggled: Vec::new(),
                 cycle: &[Toggled::Off, Toggled::On],
                 reads_for: usize::MAX,
@@ -4895,6 +4962,11 @@ mod tests {
 
         fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
             self.at(element).map(|(id, ..)| vec![*id])
+        }
+
+        fn is_save_file_name(&mut self, element: ElementRef) -> bool {
+            let name = self.at(element).map(|(_, _, name)| name.as_str());
+            name.is_some() && name == self.save_name
         }
 
         fn focus_is_password(&mut self) -> Option<bool> {
@@ -14331,6 +14403,138 @@ mod tests {
             Duration::from_millis(50),
         );
         (rig, questions)
+    }
+
+    #[test]
+    fn the_save_dialog_is_saved_only_while_its_own_box_holds_the_whole_path() {
+        for (held, box_name, questions, saves) in [
+            (r"C:\w\june.txt", Some("File name:"), 0, 1),
+            (r"C:\w\march.txt", Some("File name:"), 1, 0),
+            (r"C:\w\march.txt", None, 0, 1),
+        ] {
+            let mut rig = Rig::new();
+            let rows = [(Role::Edit, "File name:"), (Role::Button, "Save")];
+            let mut dialog = Window::new("Save As", &rows, &rig.log);
+            dialog.texts = vec![(dialog.controls[0].0, held.into())];
+            dialog.save_name = box_name;
+            rig.desk.windows[0] = dialog;
+            let save = r#"{"act":1,"step":1,"do":"click","control":2}"#;
+            let again = r#"{"act":2,"step":1,"do":"click","control":2}"#;
+            let goal = r#"{"step":1,"goal":"It is saved"}"#;
+            let after = if questions == 0 {
+                [r#"{"done":"Saved."}"#; 2]
+            } else {
+                [goal, again]
+            };
+            rig.run(
+                &mut task(r"save this to C:\w\june.txt"),
+                &mut model(&[&[goal, save], &after]),
+                false,
+                usize::MAX,
+            );
+            assert_eq!(rig.questions.len(), questions, "{held} {box_name:?}");
+            assert_eq!(rig.actions().len(), saves, "{held} {box_name:?}");
+        }
+    }
+
+    /// Plays `act` on a Save As dialog that holds the path the user asked for, while its
+    /// name becomes `renamed` as the act is outlined, or with `at_notice` only once Howl says
+    /// it takes the screen for it. Returns what was sent.
+    fn save_while_the_name_changes(
+        act: &str,
+        renamed: Option<&'static str>,
+        at_notice: bool,
+    ) -> Vec<String> {
+        struct Renaming(Rc<RefCell<Option<String>>>, Option<&'static str>, u64, bool);
+        impl Presenter for Renaming {
+            fn waits(&self) -> u64 {
+                self.2
+            }
+            fn needs_screen(
+                &mut self,
+                _planned: &Planned<'_>,
+                _window: Option<&str>,
+                _typed: &Typed,
+            ) -> Proceed {
+                self.rename()
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+            fn about_to_act(&mut self, _: &Preview) -> Proceed {
+                self.2 += 1;
+                if self.3 { Proceed::Act } else { self.rename() }
+            }
+        }
+        impl Renaming {
+            fn rename(&mut self) -> Proceed {
+                if let Some(name) = self.1 {
+                    *self.0.borrow_mut() = Some(name.into());
+                }
+                Proceed::Act
+            }
+        }
+        let points = act.contains(r#""at""#);
+        let mut rig = if points { canvas_rig() } else { Rig::new() };
+        let rows = [(Role::Edit, "File name:"), (Role::Button, "Save")];
+        let mut dialog = Window::new("Save As", &rows, &rig.log);
+        dialog.save_name = Some("File name:");
+        dialog.refuses_background = at_notice;
+        let held = Rc::new(RefCell::new(Some(r"C:\w\june.txt".to_owned())));
+        dialog.live_value = Some(held.clone());
+        rig.desk.windows[0] = dialog;
+        let done = r#"{"done":"Saved."}"#;
+        let mut planner = model(&[
+            &[r#"{"step":1,"goal":"It is saved"}"#, act],
+            &[done],
+            &[done],
+        ]);
+        if points {
+            planner = planner.seeing();
+        }
+        run(
+            &mut task(r"save this to C:\w\june.txt"),
+            &mut planner,
+            &mut rig.desk,
+            People {
+                presenter: &mut Renaming(held, renamed, 0, at_notice),
+                ask: &mut |_| Some(Answer::Approved),
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
+            },
+            &mut (),
+            &CorrectionLine::default(),
+            &SystemClock::default(),
+            Duration::from_millis(50),
+        );
+        rig.actions()
+    }
+
+    #[test]
+    fn a_save_is_not_sent_once_its_file_name_changed_while_it_was_outlined() {
+        for act in [
+            r#"{"act":1,"step":1,"do":"click","control":2}"#,
+            r#"{"act":1,"step":1,"do":"press","keys":"enter"}"#,
+            r#"{"act":1,"step":1,"do":"press","keys":"alt+s"}"#,
+            r#"{"act":1,"step":1,"do":"click","at":[100,100],"what":"Save button"}"#,
+        ] {
+            let sent = |renamed| {
+                let mut sent = save_while_the_name_changes(act, renamed, false);
+                sent.retain(|action| action != "capture");
+                sent
+            };
+            let unchanged = sent(None);
+            assert_eq!(unchanged.len(), 1, "{act}: {unchanged:?}");
+            assert!(sent(Some(r"C:\w\march.txt")).is_empty(), "{act}");
+        }
+        let click = r#"{"act":1,"step":1,"do":"click","control":2}"#;
+        assert_eq!(save_while_the_name_changes(click, None, true).len(), 1);
+        let renamed = Some(r"C:\w\march.txt");
+        assert!(save_while_the_name_changes(click, renamed, true).is_empty());
     }
 
     #[test]

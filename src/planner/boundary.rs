@@ -252,6 +252,11 @@ pub trait Executor {
     /// `table` is the snapshot the action was checked against.
     fn execute(&mut self, action: &Action, table: &Snapshot) -> Execution;
 
+    /// Called before [`Executor::execute`] with what the Save As dialog's file-name box held
+    /// when the action, which saves under it, was checked: unless the box still holds that
+    /// when the action is about to be sent, nothing may be sent. `None` for any other action.
+    fn saves_under(&mut self, _held: Option<Option<String>>) {}
+
     /// Called just before an action of plan step `number` (1-based) runs, after
     /// any approval, so the host can show progress. `steps` is the plan's length,
     /// or `None` while the model is still writing the plan. `goal` is the model's
@@ -333,6 +338,13 @@ pub trait Observer {
     /// Whether `control` of the latest snapshot is a menu, or a menu item that opens one.
     fn opens_menu(&mut self, _control: ControlId) -> bool {
         false
+    }
+
+    /// The file-name box of the standard Save As dialog the latest snapshot shows, and
+    /// what it holds, `None` when that cannot be read. By what Windows says of the dialog
+    /// and the box: a control that is only labelled so is none.
+    fn save_name(&mut self) -> Option<(ControlId, Option<String>)> {
+        None
     }
 
     /// Wait a bounded time for the change `action` should cause, compared
