@@ -1475,7 +1475,7 @@ impl Notepad {
             window: HWND::default(),
         };
         notepad.window = within("Notepad shows the file", || {
-            visible(|window| owner(window) == program && title(window).starts_with(name))
+            visible(|window| owner(window) == program && title(window).starts_with(name.as_ref()))
         })
         .unwrap();
         notepad

@@ -35,19 +35,19 @@ programs that this run started and that opened a window during the task. Windows
 that list. It closes a File Explorer window only if that window opened for the task and
 still shows the task's folder or one inside it; the title is not enough.
 
-A file that File Explorer opens starts in a program this run did not start. The run asks
-such a window to close, and never ends it, only when all of this holds: it is the classic
-Notepad with one window, it was started on one file inside the run's own folder, and its
-title and saved text are that file's. Anything else stays open, such as a page Howl opened
-in a browser that was already running, or the Notepad with tabs of Windows 11. A window's
-text is read only after everything else has matched, and is compared, never recorded.
+The run never closes a Notepad or other document window it did not start, whatever its
+title, path or text: a file that File Explorer opens starts in a program this run did
+not start. Such a window stays open, as does a page Howl opened in a browser that was
+already running, or the Notepad with tabs of Windows 11. No document text is read.
 
 Before and after each attempt the run compares the windows Howl would list in a request
-with those that were there when the run began. While a new one is still open, no attempt is
-made: each is recorded as "Set-up failed" and stays in the totals, and the run fails. The
-results name the window's program and class, not its title. Two limits: a window that
-opens and closes during one attempt is not seen, and a window left by an earlier run counts
-as there from the start, so close what a failed run names before the next one.
+with those that were there when the run began. While a new one is still listed, no attempt
+is made: each is recorded as "Set-up failed" and stays in the totals, and the run fails. The
+results name the window's program and class, not its title. A window can leave that list
+without being closed, for example by hiding, so the report says windows are gone from the
+window list between attempts, not closed. Two limits: a window that opens and closes during
+one attempt is not seen, and a window left by an earlier run counts as there from the start,
+so close what a failed run names before the next one.
 
 ```powershell
 $env:HOWL_EVAL_MODE = 'script'   # or rules, or local
