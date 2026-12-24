@@ -100,8 +100,7 @@ pub fn trials(
             "label": label, "case": name(attempt.split, &attempt.id), "state": state,
             "ended_unix_ms": null, "verified": verified(case, attempt),
         });
-        let ran =
-            attempt.loaded == Some(true) || attempt.model_calls.is_some_and(|calls| calls > 0);
+        let ran = attempt.loaded == Some(true) || attempt.model_calls != Some(0);
         if run.mode == "local" && attempt.cold && ran {
             row["model_expected"] = json!(true);
         }

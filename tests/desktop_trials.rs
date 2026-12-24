@@ -149,6 +149,27 @@ fn an_unknown_row_that_ran_keeps_the_model_expected_mark() {
 }
 
 #[test]
+fn a_missing_request_count_that_began_and_ended_unloaded_keeps_the_model_expected_mark() {
+    let missing = rows(
+        &run("local"),
+        &[attempt(10, true, Some(false), None)],
+        "base-local",
+        false,
+    );
+    assert_eq!(missing[0]["state"], "unknown");
+    assert_eq!(missing[0]["model_expected"], true);
+
+    let none = rows(
+        &run("local"),
+        &[attempt(10, true, Some(false), Some(0))],
+        "base-local",
+        false,
+    );
+    assert_eq!(none[0]["state"], "no_model");
+    assert!(none[0].get("model_expected").is_none());
+}
+
+#[test]
 fn model_expected_marks_stay_on_complete_data() {
     let got = rows(
         &run("local"),
