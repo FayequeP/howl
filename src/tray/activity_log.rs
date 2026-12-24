@@ -984,19 +984,27 @@ fn too_common(word: &str) -> bool {
 /// `text` with each word of `noted` (the user's About me and app notes) hidden as
 /// [`hide_noted`] hides it, but word by word: the whole line is never replaced,
 /// so a line Howl frames keeps that framing. Common words are left alone (see
-/// [`too_common`]).
+/// [`too_common`]). A word cut inside one of them is hidden too (see [`cut_notes`]),
+/// and a line masked before keeps its marks.
 pub fn mask_noted(text: &str, noted: &[String]) -> String {
     if noted.is_empty() {
         return text.to_owned();
     }
+    if text.contains(NOTE_TEXT) {
+        let parts: Vec<String> = text
+            .split(NOTE_TEXT)
+            .map(|part| mask_noted(part, noted))
+            .collect();
+        return parts.join(NOTE_TEXT);
+    }
     let limit = text.chars().count();
     let mut parts: Vec<Vec<Glyph>> = Vec::new();
-    let mut words: Vec<Vec<Glyph>> = Vec::new();
+    let mut words: Vec<Vec<Glyph>> = cut_notes(text, noted)
+        .iter()
+        .map(|cut| known(cut))
+        .collect();
     for note in noted {
-        let kept: Vec<String> = note_words(note, true)
-            .into_iter()
-            .filter(|word| !too_common(word))
-            .collect();
+        let kept = masked_words(note);
         for pair in kept.windows(2) {
             let glued = format!("{}{}", pair[0], pair[1]);
             if glued.chars().count() <= limit {
@@ -1012,6 +1020,39 @@ pub fn mask_noted(text: &str, noted: &[String]) -> String {
             .map(|c| vec![Glyph::Known(c)]),
     );
     hide_as(text, &parts, &words, NOTE_TEXT).0
+}
+
+/// The words of `note` that [`mask_noted`] hides.
+fn masked_words(note: &str) -> Vec<String> {
+    note_words(note, true)
+        .into_iter()
+        .filter(|word| !too_common(word))
+        .collect()
+}
+
+/// What `text` holds of a word of `noted` that a "…" cut short: the start of the word,
+/// or of a run of them written without spaces.
+pub fn cut_notes(text: &str, noted: &[String]) -> Vec<String> {
+    let cuts: Vec<&str> = text
+        .match_indices('…')
+        .filter_map(|(at, _)| text[..at].rsplit(|c: char| !c.is_alphanumeric()).next())
+        .filter(|cut| !cut.is_empty())
+        .collect();
+    let mut found = Vec::new();
+    if cuts.is_empty() {
+        return found;
+    }
+    for note in noted {
+        let words = masked_words(note);
+        let run = words.concat();
+        let mut at = 0;
+        for word in &words {
+            let starts = |cut: &&&str| prefix_match(&run[at..], &known(cut)).is_some();
+            found.extend(cuts.iter().filter(starts).map(|cut| (*cut).to_owned()));
+            at += word.len();
+        }
+    }
+    found
 }
 
 /// The paths and names `note` writes, as [`operands`] finds them. A [`COMMON_WORDS`]

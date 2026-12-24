@@ -301,6 +301,16 @@ fn start(launch: LaunchOptions) -> Result<()> {
     }
 }
 
+/// The user's saved notes, for the runs kept in the app window to leave out.
+fn saved_notes() -> Vec<String> {
+    let notes = notes_window::file().and_then(|file| file.load().ok());
+    let context = howlpc::planner::notes::Context {
+        notes: notes.unwrap_or_default(),
+        recent: Vec::new(),
+    };
+    context.texts()
+}
+
 fn encode_setup_step(step: Option<WizardStep>) -> isize {
     step.map_or(0, |step| (step as isize) + 1)
 }
@@ -524,7 +534,7 @@ impl App {
                 layout.window(COMMAND_TITLE, 520, 298)?,
                 layout.window(WIZARD_TITLE, 560, 398)?,
             );
-            let runs = Arc::new(Runs::default());
+            let runs = Arc::new(Runs::without_words_of(saved_notes));
             let log = ActivityLog::new(ActivityLog::default_path());
             log.watch(runs.watch());
             let controls = Arc::new(TaskControls::new(log));
@@ -7391,6 +7401,43 @@ $form.Height = 320
         assert_eq!(ended.id, id);
         assert!(!ended.is_running(), "and keeps the ending after");
         assert!(!ended.ending.is_empty(), "the ending line is kept");
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_finished_command_keeps_no_word_of_the_saved_notes() {
+        let _stop = stop_test();
+        let file = notes_window::file().expect("a test's notes file");
+        let mut notes = howlpc::planner::notes::Notes::default();
+        notes.set_about("My case is Wisteriacrescent");
+        file.save(&notes).unwrap();
+        let mut app = test_app();
+        app.open_app_window();
+        app.voice_status = Status::Working;
+        app.active_request = 7;
+        app.last_request = 7;
+        app.controls.active.store(7, Ordering::SeqCst);
+        app.runs.lock().begin(
+            7,
+            Some("Wisteriacrescent - Editor"),
+            SystemTime::now(),
+            Instant::now(),
+        );
+        let detail = "Sent to \"Open the file ---- Wiste…\", but no change was confirmed.";
+        app.finish(Finished {
+            outcome: Some(StepOutcome::Completed(Verification::Unknown)),
+            executed_any: true,
+            confirmation: None,
+            detail: detail.into(),
+            ..approval_finished()
+        });
+        let kept = app.runs.lock().shown().cloned().expect("the run");
+        file.save(&howlpc::planner::notes::Notes::default())
+            .unwrap();
+        assert_eq!(app.voice_hint_detail.as_deref(), Some(detail));
+        assert_eq!(kept.target.as_deref(), Some("[from your notes] - Editor"));
+        assert!(kept.ending.starts_with("Sent to"), "{}", kept.ending);
+        assert!(!kept.ending.contains("Wist"), "{}", kept.ending);
     }
 
     #[test]

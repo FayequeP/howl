@@ -1041,6 +1041,16 @@ impl State<'_, '_> {
         }
     }
 
+    /// Keep out, from here on, each part of a note word that `text` cut short: the model
+    /// may repeat it without the mark that shows the cut.
+    fn note_cuts(&mut self, text: &str) {
+        for cut in activity_log::cut_notes(text, &self.noted) {
+            if !self.noted.contains(&cut) {
+                self.noted.push(cut);
+            }
+        }
+    }
+
     /// The fields the activity log names controls with, borrowed together.
     fn naming(&self) -> Naming<'_> {
         Naming {
@@ -2579,6 +2589,7 @@ impl Model for Gate<'_, '_, '_, '_> {
         prompt: &Prompt,
     ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
         let state = self.state;
+        state.borrow_mut().note_cuts(&prompt.user);
         let size = prompt
             .image
             .as_ref()
@@ -2605,7 +2616,8 @@ impl Model for Gate<'_, '_, '_, '_> {
             let part = reply.next();
             match &part {
                 Some(Ok(text)) => parser.push(text),
-                Some(Err(_)) => {}
+                // An error may quote the request and be cut without a mark.
+                Some(Err(error)) => state.borrow_mut().note_cuts(&format!("{}…", error.text)),
                 None => parser.finish(),
             }
             while let Some(Ok(line)) = parser.next_record() {
@@ -3651,6 +3663,7 @@ pub fn run(
     planned.typed = state.typed;
     planned.pointed = state.pointed;
     planned.seen_windows = state.seen_windows;
+    planned.noted = state.noted;
     planned.corrected_in = state.corrected_in;
     let typed = &planned.typed;
     let seen = &planned.seen_windows;
@@ -14039,6 +14052,173 @@ mod tests {
             ending("Run as administrator"),
             "Stopped: Howl never runs administrator actions (\"Run as administrator\"). 0 steps done."
         );
+    }
+
+    /// The task `planned` with a note that holds one private word.
+    fn with_private_note(mut planned: PlanTask) -> PlanTask {
+        let mut context = Context::default();
+        context.notes.set_about("My case is Wisteriacrescent");
+        planned.set_context(context);
+        planned
+    }
+
+    #[test]
+    fn an_ending_keeps_no_part_of_a_note_word_from_a_title_the_window_list_cut() {
+        let title = format!("{:-<54} Wisteriacrescent - Editor", "Plan ");
+        let mut leaks = Vec::new();
+        for verb in [r#""switch","window""#, r#""open","app""#] {
+            // The model may copy the title with its mark or without it.
+            for end in ["…", ""] {
+                let mut rig = Rig::new();
+                rig.desk.selector_windows = vec![notepad_window(1, &title)];
+                let listed = open::selectors(&rig.desk.selector_windows).remove(0);
+                assert!(listed.ends_with("Wiste…"), "{listed}");
+                let named = format!("{}{end}", listed.trim_end_matches('…'));
+                let mut model = Insists {
+                    acts: vec![format!(r#""do":{verb}:"{named}""#); 6],
+                    next: 0,
+                };
+                let mut planned = with_private_note(task("tidy up"));
+                let ended =
+                    rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+                assert!(
+                    ended.ending.contains("keeps changing nothing: "),
+                    "{verb}: {}",
+                    ended.ending
+                );
+                let mut kept = rig.log_lines();
+                kept.extend([ended.ending.clone(), ended.note.unwrap_or_default()]);
+                kept.retain(|line| line.contains("Wist"));
+                leaks.extend(kept.into_iter().map(|line| format!("{verb}{end}: {line}")));
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn a_reply_keeps_no_part_of_a_note_word_from_a_name_the_prompt_cut() {
+        let title = format!("{:-<54} Wisteriacrescent - Editor", "Plan ");
+        let button: &'static str = format!("{:-<54} Wisteriacrescent", "Refresh ").leak();
+        let mut leaks = Vec::new();
+        for kind in ["done", "ask"] {
+            for (what, end) in [
+                ("Plan", "…"),
+                ("Plan", ""),
+                ("Refresh", "…"),
+                ("Refresh", ""),
+            ] {
+                let mut rig = Rig::new();
+                rig.desk.selector_windows = vec![notepad_window(1, &title)];
+                rig.desk.windows = vec![Window::new("Form", &[(Role::Button, button)], &rig.log)];
+                let quoted = format!("{what:-<54} Wiste{end}").replacen('-', " ", 1);
+                let reply = format!(r#"{{"{kind}":"I found {quoted} on screen."}}"#);
+                let mut model = model(&[&[&reply]]);
+                let mut planned = with_private_note(task("tidy up"));
+                let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+                let prompt = &model.prompts[0].user;
+                assert!(
+                    prompt.contains(&format!("{} Wiste…", &quoted[..54])),
+                    "{prompt}"
+                );
+                let answer = ended.answer.expect("the model's reply");
+                assert!(answer.contains("on screen."), "{answer}");
+                for kept in [answer, ended.ending] {
+                    if kept.contains("Wist") {
+                        leaks.push(format!("{kind}, {what}{end}: {kept}"));
+                    }
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn a_model_error_cut_inside_a_note_word_keeps_no_part_of_it() {
+        struct Echoes;
+        impl Model for Echoes {
+            fn reply<'a>(
+                &'a mut self,
+                _prompt: &Prompt,
+            ) -> Box<dyn Iterator<Item = Result<String, ModelError>> + 'a> {
+                Box::new(std::iter::once(Err(ModelError::new(
+                    "the local model failed: HTTP 500: cannot read Plan Wiste",
+                ))))
+            }
+        }
+        let mut planned = with_private_note(task("tidy up"));
+        let ended = Rig::new().run(&mut planned, &mut Echoes, true, usize::MAX);
+        assert!(
+            ended.ending.contains("cannot read Plan"),
+            "{}",
+            ended.ending
+        );
+        assert!(!ended.ending.contains("Wist"), "{}", ended.ending);
+    }
+
+    #[test]
+    fn a_reply_keeps_no_part_of_a_note_word_from_a_remembered_request_that_was_cut() {
+        // A remembered line holds 160 characters, so this one is cut inside the word.
+        let request = format!("{:-<140} Wisteriacrescent", "tidy up ");
+        let mut first = with_private_note(task(&request));
+        let mut done = model(&[&[r#"{"done":"Tidied."}"#]]);
+        let ended = Rig::new().run(&mut first, &mut done, true, usize::MAX);
+        let mut history = howlpc::planner::notes::History::default();
+        let now = Instant::now();
+        history.push(now, &remembered(&first, &ended.result).expect("a request"));
+
+        let mut next = task("what did I ask");
+        let mut context = Context {
+            recent: history.recent(now),
+            ..Context::default()
+        };
+        context.notes.set_about("My case is Wisteriacrescent");
+        next.set_context(context);
+        let cut = history.recent(now)[0].task.clone();
+        let at = cut.find("Wist").expect("the cut word");
+        let piece = &cut[at..cut.find('…').expect("a cut")];
+        let reply = format!(r#"{{"done":"You asked to tidy up {piece}."}}"#);
+        let mut model = model(&[&[&reply]]);
+        let ended = Rig::new().run(&mut next, &mut model, true, usize::MAX);
+        assert!(
+            model.prompts[0].user.contains(&cut),
+            "the model sees it as before"
+        );
+        assert!(
+            ended.ending.contains("You asked to tidy up"),
+            "{}",
+            ended.ending
+        );
+        assert!(!ended.ending.contains("Wist"), "{}", ended.ending);
+    }
+
+    #[test]
+    fn a_command_without_the_planner_leaves_no_note_word_in_its_run() {
+        for name in [
+            // Its result names it cut after 31 characters, inside the private word.
+            "Open the file called ---- Wisteriacrescent",
+            "Wisteriacrescent",
+        ] {
+            let mut rig = Rig::new();
+            rig.desk.windows[0] = Window::new("Form", &[(Role::Button, name)], &rig.log);
+            let result = in_grammar(&mut rig, &format!("click {name}"), None);
+            assert!(result.executed_any, "{name}: {}", result.message);
+            assert!(result.message.contains("Wiste"), "{}", result.message);
+            let runs = crate::run_view::Runs::without_words_of(|| {
+                vec!["My case is Wisteriacrescent".to_owned()]
+            });
+            let mut log = runs.lock();
+            let now = Instant::now();
+            log.begin(1, Some(name), std::time::SystemTime::now(), now);
+            log.preview(&rig.previews[0]);
+            for entry in rig.logged.borrow().iter() {
+                log.entry(entry);
+            }
+            let end = crate::run_view::End::of(Some(result.outcome), false);
+            log.end(1, crate::run_view::Ending::of(end, &result.message), now);
+            let kept = log.shown().expect("the run");
+            assert!(!format!("{kept:?}").contains("Wist"), "{name}: {kept:#?}");
+            assert_eq!(kept.done_steps(), 1, "{name}: {kept:#?}");
+        }
     }
 
     #[test]
