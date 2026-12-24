@@ -306,6 +306,9 @@ fn a_path_given_instead_is_saved_and_the_first_one_is_not() {
         r"go with C:\w\july.txt instead",
         r"switch it to C:\w\july.txt instead",
         r"type C:\w\july.txt instead",
+        r"would you mind saving it to C:\w\july.txt instead?",
+        r"I want this note saved to C:\w\july.txt",
+        r"put my notes in C:\w\july.txt",
     ] {
         let ran = run(SAVE_JUNE, &[(1, said)], &[Type(NAME, JULY), Save]);
         assert_eq!((ran.left(), ran.asked()), (left("", JULY, 1), 0), "{said}");
@@ -334,58 +337,78 @@ fn dictated_text_that_may_be_a_place_to_save_asks_and_is_not_sent_to_save_as() {
     );
 }
 
+/// Whether a wrong proposal, the path typed into the note or another file name, goes back to
+/// the model with how to save, and not at once to the user.
+fn explains_saving(request: &str) -> bool {
+    let wrong = [
+        [Type(NOTE, JUNE), Type(NOTE, JUNE)],
+        [Type(NAME, r"C:\w\march.txt"), Save],
+    ];
+    let explained = wrong.map(|acts| {
+        let ran = run(request, &[], &acts);
+        assert_eq!((ran.screen.value(NAME), ran.left().2), (String::new(), 0));
+        ran.prompts
+            .iter()
+            .any(|prompt| prompt.contains("was not sent"))
+    });
+    assert_eq!(explained[0], explained[1], "{request}");
+    explained[0]
+}
+
 #[test]
-fn only_a_clear_save_is_sent_to_save_as() {
-    let wrong = [Type(NOTE, JUNE), Type(NOTE, JUNE)];
-    for (request, sent_back) in [
-        (r"save this note to C:\w\june.txt", true),
-        (r"save the open document as C:\w\june.txt", true),
-        (r"write this note to C:\w\june.txt", true),
-        (r"put this in C:\w\june.txt", true),
-        (r"make a copy of this at C:\w\june.txt", true),
-        (r"back this up to C:\w\june.txt", true),
-        (r"make sure this is saved to C:\w\june.txt", true),
-        (r"click File to save it to C:\w\june.txt", true),
-        (r"I'd like this saved to C:\w\june.txt", true),
-        (r"put what is in the note in C:\w\june.txt", true),
-        (r"put this in C:\w\june.txt in the documents folder", true),
-        (r"set the file name to C:\w\june.txt", true),
-        (r"write Buy milk and save it to C:\w\june.txt", true),
-        (
-            r"make a note that the photos are saved in C:\w\june.txt",
-            false,
-        ),
-        (r"note that the photos are saved in C:\w\june.txt", false),
-        (r"record that the photos are saved in C:\w\june.txt", false),
-        (r"include that the photos are saved in C:\w\june.txt", false),
-        (r"the note should say saved in C:\w\june.txt", false),
-        (
-            r"replace the text with The report is saved in C:\w\june.txt",
-            false,
-        ),
-        (r"start the note with Backup saved in C:\w\june.txt", false),
-        (r"write My backup lives in C:\w\june.txt", false),
-        (r"write The backup copy went to C:\w\june.txt", false),
-        (r"write Invoices were archived in C:\w\june.txt", false),
-        (r"leave Sam a reminder to save it to C:\w\june.txt", false),
-        (r"write down the file name C:\w\june.txt in the note", false),
-        (r"record the file name C:\w\june.txt in the note", false),
-        (r"make a note of the file name C:\w\june.txt", false),
-        (r"make a note of the saved file at C:\w\june.txt", false),
+fn only_save_to_a_path_is_sent_to_save_as() {
+    for request in [
+        r"save this note to C:\w\june.txt",
+        r"save the open document as C:\w\june.txt",
+        r"please save it to C:\w\june.txt",
+        r"save a copy of this note to C:\w\june.txt",
+        r"write Buy milk and save it to C:\w\june.txt",
     ] {
-        let ran = run(request, &[], &wrong);
-        let back = ran
-            .prompts
-            .iter()
-            .any(|prompt| prompt.contains("was not sent"));
-        assert_eq!(back, sent_back, "{request}");
-        // The name is held to the same place, but only a clear save explains it.
-        let ran = run(request, &[], &[Type(NAME, r"C:\w\march.txt"), Save]);
-        let back = ran
-            .prompts
-            .iter()
-            .any(|prompt| prompt.contains("was not sent"));
-        assert!(!back || sent_back, "{request}");
+        assert!(explains_saving(request), "{request}");
+    }
+    for request in [
+        r"write this note to C:\w\june.txt",
+        r"put this in C:\w\june.txt",
+        r"make sure this is saved to C:\w\june.txt",
+        r"set the file name to C:\w\june.txt",
+        r"store this note at C:\w\june.txt",
+        r"record that the photos are saved in C:\w\june.txt",
+        r"write My backup lives in C:\w\june.txt",
+        r"leave Sam a reminder to save it to C:\w\june.txt",
+        r"save a note of the file at C:\w\june.txt",
+        r"save the file name C:\w\june.txt in the note",
+        r"use the file name C:\w\june.txt in the note as an example",
+        r"use the file name C:\w\june.txt as the first line of the note",
+    ] {
+        assert!(!explains_saving(request), "{request}");
+        let ran = run(request, &[], &[Type(NOTE, JUNE)]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", JUNE, 1), 0),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn no_request_to_put_a_path_in_a_note_is_sent_to_save_as() {
+    for verb in [
+        "use", "put", "write", "record", "make", "add", "list", "set",
+    ] {
+        for into in ["in", "into", "on", "as"] {
+            for the in ["a", "my", "the", "this", "a new"] {
+                for note in ["note", "notes", "page", "document"] {
+                    for request in [
+                        format!(r"{verb} the file name C:\w\june.txt {into} {the} {note}"),
+                        format!(r"{verb} {into} {the} {note} the file at C:\w\june.txt"),
+                    ] {
+                        assert!(!explains_saving(&request), "{request}");
+                    }
+                }
+            }
+        }
     }
 }
 
