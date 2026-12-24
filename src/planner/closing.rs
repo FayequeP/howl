@@ -1,212 +1,148 @@
-//! Whether the user asked to close a window, read from their own words.
+//! Whether the user asked to close the window, read from their own words.
 //!
-//! Only words this knows make an order: any others may be a text to type, a condition or a
-//! correction, so they leave the close to a question.
+//! Only an exact order closes one without a question: the user's latest message must be one
+//! of a few fixed forms and nothing else. All other words lead to a question, so nothing
+//! here tries to understand them.
 
-use super::repeat::{Clause, Said, clauses};
-use crate::commands::same_name;
+use super::notes::one_app;
+use crate::commands::{guide::without_shortcut, normalize_name};
 
-/// What the button or menu item that closes a window is called.
-const CLOSERS: &[&str] = &["close", "close window", "exit", "quit"];
-const VERBS: &[&str] = &["close", "exit", "quit", "shut"];
-/// Other forms, which tell of a close and order none.
-const TELLS: &[&str] = &["closes", "closed", "closing", "exiting", "quitting"];
-/// Said before an order, and no part of it.
-const LEADS: &[&str] = &[
-    "please", "now", "also", "just", "ok", "okay", "yes", "no", "can", "could", "would", "will",
-    "you", "finally", "and", "then", "go", "ahead", "don't", "dont", "do", "not",
-];
-/// Said before "you to", which makes an order of what follows.
-const WISHES: &[&str] = &["i", "i'd", "want", "need", "would", "like"];
-const WORKS: &[&str] = &["click", "press", "hit", "tap", "choose", "select", "use"];
-/// Other verbs that order something, and leave a close asked for as it is.
-const ORDERS: &[&str] = &[
-    "save", "print", "open", "call", "name", "rename", "export", "check", "tick", "show",
-];
-/// Verbs whose words may go on as text to type, unless those stand in quotes.
-const TEXTS: &[&str] = &["type", "write", "add", "enter", "insert", "append", "put"];
-/// Words that make something else of an order: "show me how to", "save a note that we".
-const TURNS: &[&str] = &[
-    "how", "if", "saying", "says", "i", "we", "they", "he", "she",
-];
-/// All that may stand around an order without changing it: "that's all", "when you're done".
-const ASIDES: &[&str] = &[
-    "ok", "okay", "yes", "no", "please", "thanks", "thank", "you", "now", "then", "that's", "that",
-    "is", "it's", "it", "this", "all", "i'm", "i", "am", "you're", "are", "done", "finished",
-    "when", "after", "once", "saving", "saved",
-];
-/// Words that may take back what was said before them.
-const TAKES_BACK: &[&str] = &[
-    "no", "not", "never", "don't", "dont", "without", "only", "just", "instead", "later", "until",
-    "yet", "first", "for", "again", "more",
-];
-const REFUSES: &[&str] = &["not", "never", "don't", "dont", "without"];
-/// What the user may call the window, and the small words around it.
-const WINDOW: &[&str] = &[
-    "it",
-    "this",
-    "that",
-    "the",
-    "my",
-    "window",
-    "app",
-    "application",
-    "program",
-    "editor",
-    "browser",
-    "file",
-    "document",
-    "note",
-    "button",
-    "please",
-    "now",
-    "too",
-    "again",
-    "without",
-    "saving",
-];
-
-/// Whether a control called `name` closes the window it is in.
-pub(super) fn closes_window(name: &str) -> bool {
-    CLOSERS.iter().any(|closer| same_name(name, closer))
+/// What a control closes, by its name.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Closer {
+    Window,
+    /// Exit or Quit, which may close more of the program than this window.
+    Program,
+    /// Every window, which no order here covers.
+    All,
 }
 
-/// Whether `instructions` ask to close the window titled `window`. The latest words on it
-/// decide; `None` when those, or any since, are ones this cannot follow, which only the
-/// user can tell.
-pub(super) fn asked(instructions: &[String], window: &str) -> Option<bool> {
-    let mut stands = true;
-    for line in instructions.iter().rev() {
-        let line = clauses(line);
-        let last = line
+/// What the user's words say about a close.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Asked {
+    Ordered,
+    /// They never spoke of closing, or refused it.
+    No,
+    /// Only the user can tell.
+    Unclear,
+}
+
+const OPENERS: &[&str] = &["", "please ", "can you ", "could you ", "yes, "];
+const TAILS: &[&str] = &["", " please", " now"];
+/// Words that tell of closing, in an order or not.
+const MENTIONS: &[&str] = &[
+    "close", "closes", "closed", "closing", "exit", "exits", "exiting", "quit", "quits",
+    "quitting", "shut", "shuts", "shutting",
+];
+const REFUSES: &[&str] = &["no", "not", "never", "don't", "dont", "without"];
+
+/// What a control called `name`, with or without its shortcut, closes.
+pub(super) fn closer(name: &str) -> Option<Closer> {
+    match normalize_name(without_shortcut(name)).as_str() {
+        "close" | "close window" => Some(Closer::Window),
+        "exit" | "quit" => Some(Closer::Program),
+        "close all" | "close all windows" => Some(Closer::All),
+        _ => None,
+    }
+}
+
+/// Whether the user's latest message orders what `closer` does to a window of `program`,
+/// the program's own file name.
+pub(super) fn ordered(latest: &str, closer: Closer, program: Option<&str>) -> bool {
+    let text = latest.to_lowercase();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text.strip_suffix('.').unwrap_or(&text);
+    let program = program.and_then(one_app);
+    // The verb of an order to close, and nothing else.
+    let close = |order: &str, saved: bool| {
+        let order = TAILS
             .iter()
-            .rposition(|clause| !clause.asks && mentions(clause));
-        let since = &line[last.map_or(0, |at| at + 1)..];
-        if since
-            .iter()
-            .any(|clause| says(clause, &["leave", "keep"]) && says(clause, &["open"]))
-        {
-            return Some(false);
-        }
-        // "Save it, that's all" said later may leave out the close.
-        stands &= since.iter().all(goes_on)
-            && (last.is_some() || !since.iter().any(|clause| says(clause, &["all"])));
-        let Some(last) = last else { continue };
-        let (before, close) = (&line[..last], &line[last]);
-        if refuses(close) {
-            return Some(false);
-        }
-        let clear = stands
-            && !close.governed
-            && !close.or
-            && orders_close(close, window)
-            && before.iter().all(leads_up)
-            && !before
-                .last()
-                .is_some_and(|named| may_be_named(named, close));
-        return clear.then_some(true);
-    }
-    Some(false)
-}
-
-fn says(clause: &Clause, list: &[&str]) -> bool {
-    clause.said.iter().any(|part| part.is(list))
-}
-
-/// Whether `part` is a verb that closes, or in quotes the name of what does.
-fn names_close(part: &Said) -> bool {
-    match part {
-        Said::Quoted(words) => closes_window(&words.join(" ")),
-        part => part.is(VERBS),
-    }
-}
-
-fn mentions(clause: &Clause) -> bool {
-    says(clause, TELLS) || clause.said.iter().any(names_close)
-}
-
-/// Whether `clause` says not to close, as "don't forget to close it" does not.
-fn refuses(clause: &Clause) -> bool {
-    let close = |part: &Said| names_close(part) || part.is(TELLS);
-    let mut before = clause.said.iter().take_while(|part| !close(part));
-    before.any(|part| part.is(REFUSES)) && !says(clause, &["forget"])
-}
-
-/// The words of `clause` from its verb on.
-fn order(clause: &Clause) -> &[Said] {
-    let said = &clause.said[..];
-    let wish = said.iter().take_while(|part| part.is(WISHES)).count();
-    let said = match &said[wish..] {
-        [you, to, rest @ ..] if wish > 0 && you.is(&["you"]) && to.is(&["to"]) => rest,
-        _ => said,
+            .rev()
+            .find_map(|tail| order.strip_suffix(tail))?;
+        let (verb, what) = order.split_once(' ').unwrap_or((order, ""));
+        let known = matches!(what, "" | "it" | "the window")
+            || !saved && matches!(what, "this" | "this window")
+            || program.as_deref() == Some(what);
+        let verb = ["close", "exit", "quit"]
+            .into_iter()
+            .find(|known| *known == verb);
+        verb.filter(|_| known)
     };
-    let leads = said.iter().take_while(|part| part.is(LEADS)).count();
-    &said[leads..]
-}
-
-/// Whether `clause` orders to close the window titled `window`, or to click what does, and
-/// says nothing else.
-fn orders_close(clause: &Clause, window: &str) -> bool {
-    let mut order = order(clause);
-    if let [works, rest @ ..] = order
-        && works.is(WORKS)
-    {
-        let the = usize::from(rest.first().is_some_and(|part| part.is(&["the", "on"])));
-        order = &rest[the..];
-    } else if !order.first().is_some_and(|verb| verb.is(VERBS)) {
-        return false;
-    }
-    let Some((close, rest)) = order.split_first() else {
-        return false;
-    };
-    let window = window.to_lowercase();
-    let title: Vec<&str> = window
-        .split_whitespace()
-        .map(|word| word.trim_matches('*'))
-        .collect();
-    // A word of the title names the window only where a name stands: "close Editor", but not
-    // "close it tomorrow".
-    let mut names = true;
-    names_close(close)
-        && rest.iter().all(|part| {
-            let named = names && part.is(&title);
-            names = named || part.is(&["the", "my", "this"]);
-            named || part.is(WINDOW)
+    let verb = OPENERS.iter().find_map(|opener| {
+        let order = text.strip_prefix(opener)?;
+        close(order, false).or_else(|| {
+            let (save, order) = order.strip_prefix("save")?.rsplit_once(" and ")?;
+            saves(save).then(|| close(order.strip_prefix("then ").unwrap_or(order), true))?
         })
+    });
+    match closer {
+        Closer::Window => verb.is_some(),
+        Closer::Program => matches!(verb, Some("exit" | "quit")),
+        Closer::All => false,
+    }
 }
 
-/// Whether `clause`, said before an order to close, leaves it one.
-fn leads_up(clause: &Clause) -> bool {
-    if clause.asks || clause.said.iter().all(|part| part.is(ASIDES)) {
-        return true;
+/// Whether `rest`, the words after "save", say what to save, where to, and nothing else.
+fn saves(rest: &str) -> bool {
+    let (what, path) = match rest.split_once(" as ").or_else(|| rest.split_once(" to ")) {
+        Some((what, path)) => (what, Some(path)),
+        None => (rest, None),
+    };
+    let named = [" the ", " my ", " this "]
+        .iter()
+        .find_map(|the| what.strip_prefix(the))
+        .is_some_and(|thing| matches!(thing, "note" | "document" | "file"));
+    (named || matches!(what, "" | " it" | " this")) && path.is_none_or(is_file)
+}
+
+/// Whether `path` can only be a file: words in quotes, or one name or full path that ends
+/// in the only extension it has. "Open", in "save it as open and close", may be the start
+/// of a longer name.
+fn is_file(path: &str) -> bool {
+    let quoted = [('"', '"'), ('“', '”')]
+        .iter()
+        .find_map(|&(open, end)| path.strip_prefix(open)?.strip_suffix(end));
+    if let Some(name) = quoted {
+        return !name.trim().is_empty() && !name.contains(['"', '“', '”']);
     }
-    match order(clause) {
-        [verb, rest @ ..] if verb.is(TEXTS) => matches!(rest, [Said::Quoted(_), ..]),
-        [verb, rest @ ..] => {
-            [ORDERS, WORKS, VERBS].iter().any(|list| verb.is(list))
-                && !rest.iter().any(|part| part.is(TURNS))
-                && !rest.iter().skip(1).any(|part| part.is(&["that"]))
+    let extension = |word: &str| {
+        word.rsplit_once('.').is_some_and(|(name, kind)| {
+            !name.is_empty()
+                && kind.chars().all(char::is_alphanumeric)
+                && kind.chars().any(char::is_alphabetic)
+        })
+    };
+    let full = path.starts_with(r"\\") || path.get(1..3) == Some(r":\");
+    let mut words = path.rsplit(' ');
+    let last = words.next().is_some_and(extension);
+    let inside = if full { &path[2..] } else { path };
+    last && !inside.contains([',', ';', ':', '?', '"', '“', '”'])
+        && if full {
+            !words.any(extension)
+        } else {
+            words.next().is_none()
         }
-        [] => false,
-    }
 }
 
-/// Whether `clause`, said after an order to close, leaves it as it is.
-fn goes_on(clause: &Clause) -> bool {
-    if clause.asks {
-        return !mentions(clause);
+/// What `instructions`, none of them an order to do it now, say about closing. An order the
+/// user gave earlier no longer stands, so it asks.
+pub(super) fn said(instructions: &[String]) -> Asked {
+    for line in instructions.iter().rev() {
+        let line = line.to_lowercase().replace('’', "'");
+        let raw: Vec<&str> = line.split_whitespace().collect();
+        let bare = |word: &&str| word.trim_matches(|c: char| !c.is_alphanumeric()).to_owned();
+        let words: Vec<String> = raw.iter().map(bare).collect();
+        let says = |list: &[&str]| words.iter().rposition(|word| list.contains(&word.as_str()));
+        let mention = says(MENTIONS);
+        let stays =
+            says(&["leave", "keep"]) < says(&["open"]) && says(&["leave", "keep"]).is_some();
+        let refused = mention.is_some_and(|at| at > 0 && REFUSES.contains(&raw[at - 1]));
+        if refused || stays && mention.is_none() {
+            return Asked::No;
+        }
+        if mention.is_some() {
+            return Asked::Unclear;
+        }
     }
-    let ordered = [ORDERS, WORKS, TEXTS];
-    !clause.or
-        && !says(clause, TAKES_BACK)
-        && (clause.said.iter().all(|part| part.is(ASIDES))
-            || matches!(order(clause), [verb, ..] if ordered.iter().any(|list| verb.is(list))))
-}
-
-/// Whether `close` may be the end of a name that `before` gives, as in "save it as open and
-/// close".
-fn may_be_named(before: &Clause, close: &Clause) -> bool {
-    let name = matches!(before.said.last(), Some(Said::Word(word)) if !word.contains('.'));
-    let names = ["as", "to", "call", "name", "rename", "called", "named"];
-    name && says(before, &names) && order(close).len() == 1
+    Asked::No
 }

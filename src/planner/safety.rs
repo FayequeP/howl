@@ -89,8 +89,8 @@ pub struct ApprovalRequest {
     /// Whether it would save somewhere other than where the user asked, or type that place
     /// as text.
     pub misplaced: bool,
-    /// Whether it would close a window the user did not ask to close.
-    pub closes: bool,
+    /// Whether it would close every window, when it closes what the user did not ask to close.
+    pub closes: Option<bool>,
     /// The action asked about, so a record of the answer can leave out text it types.
     pub op: Op,
 }
@@ -100,8 +100,15 @@ impl ApprovalRequest {
         if self.misplaced && matches!(self.impact, Impact::Routine | Impact::Unrequested) {
             return MISPLACED;
         }
-        if self.closes && !self.repeats && self.impact == Impact::Routine {
-            return UNASKED_CLOSE;
+        if let Some(all) = self.closes
+            && !self.repeats
+            && self.impact == Impact::Routine
+        {
+            return if all {
+                UNASKED_CLOSE_ALL
+            } else {
+                UNASKED_CLOSE
+            };
         }
         match self.repeats {
             true => self.impact.repeat_reason(),
@@ -115,6 +122,7 @@ const MISPLACED: &str = "This may not be where you asked to save: Howl expects t
 
 /// The reason closing a window nobody asked to close asks for.
 const UNASKED_CLOSE: &str = "This closes the window, which you did not clearly ask for.";
+const UNASKED_CLOSE_ALL: &str = "This closes every window, which is more than closing this one.";
 
 const INSTALL: &[&str] = &[
     "install",
@@ -860,7 +868,7 @@ pub fn request(action: &Action, snapshot: &Snapshot, impact: Impact) -> Approval
         model_note: action.confirm.clone(),
         repeats: false,
         misplaced: false,
-        closes: false,
+        closes: None,
         op: action.op.clone(),
     }
 }

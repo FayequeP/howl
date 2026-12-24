@@ -232,13 +232,17 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   The model is told how to save only when "save" itself is the order for the path, as in
   "save this note to C:\...", with nothing after the path that could put it in the note.
   Any other request that names a place asks at once instead.
-- **Closing a window.** A click, or Space, on Close, Close window, Exit or Quit plays without a
-  question only when the user's words order the close, or in a dialog an action of the
-  task opened. When they never spoke of closing, or refused it, the first such click is
-  not sent and goes back once; the next one asks the user. Words on closing that Howl
-  cannot follow ask at once, and so does a click the model wrote `confirm` on. So do
-  words around the order that may be text or take it back, as in "type eggs and close it"
-  or a later "wait": put the text in quotation marks to have both done without a question.
+- **Closing a window.** Working a control called Close, Exit or Quit, whatever its shortcut,
+  plays without a question only in a dialog an action of the task opened, or on an exact
+  order. An exact order is the user's whole latest message: "close it", "exit Notepad" or
+  "save it as july.txt and close", with or without "please", "can you", "could you",
+  "yes," or "now". It covers one close, of the window the task started in. Close does not
+  cover Exit, and a program goes by its file name, as in `notepad.exe`, never by the
+  window's title. A file name must be in quotes or end in its extension.
+  When the user never spoke of closing, or plainly refused it, the first such action is
+  not sent and goes back once; the next one asks. Any other words on closing ask at once,
+  and so does an order that a later message follows. A question asked for another reason,
+  such as a `confirm`, is asked first. "Close all windows" always needs a yes.
 - **Response is not result.** Typing, a toggle, a selection, a scroll, a focus, an
   opened or switched window and a drag between controls are seen by their own
   result. A click, a double-click, a key press and a click or drag at a point are
