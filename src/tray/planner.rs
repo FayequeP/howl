@@ -1950,6 +1950,7 @@ impl State<'_, '_> {
             saves_under,
             ..
         } = self;
+        let stopped = people.stopped;
         let mut operator = TaskOperator {
             people,
             progress,
@@ -1996,7 +1997,7 @@ impl State<'_, '_> {
             read.snapshot,
             Step::new(move |_: &Snapshot| resolved.clone()),
         );
-        let saved_file = desk.scope().saved_file();
+        let saved_file = desk.scope().saved_file(stopped);
         // A step that waited for an approval it did not get never ran: the answer's own
         // entry records it, or the stop's. A step given up for a correction is not
         // logged as stopped: the correction's own line records it.

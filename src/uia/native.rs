@@ -2,12 +2,11 @@ use super::contract::{
     Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, Toggled, TreeQuality, UiEvent,
     UiEvents, UiReader,
 };
+use super::file_save::{FileStamp, SavedFile, file_stamp};
 use crate::actions::{NativeExecutor, gesture::left_its_place};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    fs,
-    os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf, Prefix},
     rc::Rc,
     sync::{
@@ -55,10 +54,6 @@ type RuntimeId = Vec<i32>;
 type EventIndex = Arc<Mutex<HashMap<RuntimeId, ElementRef>>>;
 type InputWatch = Arc<Mutex<Option<InputEvidence>>>;
 const INVOKE_POLL: Duration = Duration::from_millis(50);
-/// How long a file must stay as it is before its save counts as finished, and how long
-/// that is waited for.
-const WRITE_SETTLES: Duration = Duration::from_millis(250);
-const WRITE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct InputEvidence {
@@ -80,7 +75,7 @@ pub struct NativeUiEvents {
     index: EventIndex,
     session: Rc<Session>,
     /// The file the last action wrote, as it was when that was seen.
-    saved: Option<(PathBuf, FileStamp)>,
+    saved: Option<SavedFile>,
 }
 
 pub(crate) struct Session {
@@ -103,22 +98,6 @@ pub(crate) struct Session {
 struct SaveAttempt {
     expected: UiEvent,
     destinations: Vec<(PathBuf, Option<FileStamp>)>,
-}
-
-#[derive(PartialEq, Eq)]
-struct FileStamp(u64, u64, u64);
-
-fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(Some(FileStamp(
-            metadata.creation_time(),
-            metadata.last_write_time(),
-            metadata.file_size(),
-        ))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-        Ok(_) => Err(std::io::ErrorKind::InvalidInput.into()),
-    }
 }
 
 impl SaveAttempt {
@@ -153,27 +132,12 @@ impl SaveAttempt {
     }
 
     /// The file that is new or changed since Save was pressed, as it is now.
-    fn written(&self) -> Option<(PathBuf, FileStamp)> {
+    fn written(&self) -> Option<SavedFile> {
         self.destinations.iter().find_map(|(path, before)| {
             let after = file_stamp(path).ok().flatten()?;
-            (before.as_ref() != Some(&after)).then(|| (path.clone(), after))
+            (before.as_ref() != Some(&after)).then(|| SavedFile::new(path.clone(), *before, after))
         })
     }
-}
-
-/// Whether a file last seen as `stamp` is there and stops changing in time, as `look` reads
-/// it. An app creates the file before it fills it.
-fn write_settles<T: PartialEq>(mut stamp: T, mut look: impl FnMut() -> Option<T>) -> bool {
-    let started = Instant::now();
-    while started.elapsed() < WRITE_WAIT {
-        thread::sleep(WRITE_SETTLES);
-        match look() {
-            Some(now) if now == stamp => return true,
-            Some(now) => stamp = now,
-            None => return false,
-        }
-    }
-    false
 }
 
 fn local_save_destination(path: PathBuf, folder: Option<&Path>) -> Option<PathBuf> {
@@ -1763,10 +1727,9 @@ impl UiEvents for NativeUiEvents {
 
 impl NativeUiEvents {
     /// The file the last action wrote through a Save As that closed, once it stopped
-    /// changing.
-    pub(crate) fn saved_file(&mut self) -> Option<PathBuf> {
-        let (path, stamp) = self.saved.take()?;
-        write_settles(stamp, || file_stamp(&path).ok().flatten()).then_some(path)
+    /// changing and is still new or changed and not empty. None once `stopped` is pressed.
+    pub(crate) fn saved_file(&mut self, stopped: &dyn Fn() -> bool) -> Option<PathBuf> {
+        self.saved.take()?.proven(stopped)
     }
 
     fn next_save_event(&mut self, timeout: Duration) -> Option<UiEvent> {
@@ -1799,6 +1762,7 @@ impl NativeUiEvents {
 #[cfg(test)]
 mod save_tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn save_requires_a_written_file_and_a_closed_dialog() {
@@ -1857,28 +1821,11 @@ mod save_tests {
         ] {
             let (folder, attempt) = pressed(named);
             fs::write(folder.join(written), "new words").unwrap();
-            let found = attempt.written().map(|(path, _)| path);
+            let found = attempt.written().map(|file| file.path().to_path_buf());
             let expected = saved.map(|name| folder.join(name));
             fs::remove_dir_all(&folder).unwrap();
             assert_eq!(found, expected, "{named} {written}");
         }
-    }
-
-    #[test]
-    fn a_file_counts_once_it_stops_changing() {
-        let settles = |looks: &[Option<u32>]| {
-            let mut looks = looks.iter().copied();
-            write_settles(0, || looks.next().expect("it is not read again"))
-        };
-        assert!(settles(&[Some(0)]));
-        assert!(settles(&[Some(40), Some(80), Some(80)]));
-        assert!(!settles(&[Some(40), None]), "the file is gone again");
-        let mut size = 0;
-        let growing = || {
-            size += 1;
-            Some(size)
-        };
-        assert!(!write_settles(0, growing));
     }
 }
 

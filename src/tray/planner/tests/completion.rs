@@ -248,7 +248,7 @@ impl Scope for Editor {
         self.opened.take().map(str::to_owned)
     }
 
-    fn saved_file(&mut self) -> Option<PathBuf> {
+    fn saved_file(&mut self, _stopped: &dyn Fn() -> bool) -> Option<PathBuf> {
         self.saved.take()
     }
 
@@ -924,12 +924,7 @@ fn a_prefilled_path_in_another_folder_is_not_a_bare_name_save() {
 
     let typed = asked(
         "save this as budget.txt",
-        vec![
-            FILE.into(),
-            SAVE_AS.into(),
-            name("budget.txt"),
-            SAVE.into(),
-        ],
+        vec![FILE.into(), SAVE_AS.into(), name("budget.txt"), SAVE.into()],
     );
     assert_eq!(typed.editor.written, [r"C:\plans\budget.txt"]);
     assert!(typed.done(), "{}", typed.message());
@@ -962,8 +957,15 @@ fn one_save_order_counts_for_one_file() {
 
 #[test]
 fn a_save_after_a_correction_counts_only_the_corrected_file() {
-    let retried =
-        |path: &str| vec![FILE.into(), SAVE_AS.into(), name(path), name(path), SAVE.into()];
+    let retried = |path: &str| {
+        vec![
+            FILE.into(),
+            SAVE_AS.into(),
+            name(path),
+            name(path),
+            SAVE.into(),
+        ]
+    };
     for (what, files, acts) in [
         (
             "old then new",
@@ -1194,5 +1196,9 @@ fn a_proven_done_states_howls_own_fact_and_drops_the_model_sentence() {
         },
     );
     assert!(unconfirmed.not_confirmed(), "{}", unconfirmed.message());
-    assert!(unconfirmed.message().contains(&said), "{}", unconfirmed.message());
+    assert!(
+        unconfirmed.message().contains(&said),
+        "{}",
+        unconfirmed.message()
+    );
 }

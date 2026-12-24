@@ -373,8 +373,8 @@ impl Scope for WindowScope {
         })
     }
 
-    fn saved_file(&mut self) -> Option<PathBuf> {
-        self.events.saved_file()
+    fn saved_file(&mut self, stopped: &dyn Fn() -> bool) -> Option<PathBuf> {
+        self.events.saved_file(stopped)
     }
 
     #[allow(unsafe_code)]
