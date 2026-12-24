@@ -229,6 +229,9 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   file name, saving in place and text the user asked to type are not affected. "Write"
   and "put" may do either: "write this to C:\..." names the place, "write The report is
   saved in C:\..." is text, and one that could be both asks at once.
+  The model is told how to save only when every word of the order is one Howl knows from
+  saving. Any other request that seems to name a place, such as "record that the photos
+  are saved in C:\...", asks at once instead.
 - **Response is not result.** Typing, a toggle, a selection, a scroll, a focus, an
   opened or switched window and a drag between controls are seen by their own
   result. A click, a double-click, a key press and a click or drag at a point are

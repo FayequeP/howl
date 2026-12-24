@@ -335,6 +335,81 @@ fn dictated_text_that_may_be_a_place_to_save_asks_and_is_not_sent_to_save_as() {
 }
 
 #[test]
+fn only_a_clear_save_is_sent_to_save_as() {
+    let wrong = [Type(NOTE, JUNE), Type(NOTE, JUNE)];
+    for (request, sent_back) in [
+        (r"save this note to C:\w\june.txt", true),
+        (r"save the open document as C:\w\june.txt", true),
+        (r"write this note to C:\w\june.txt", true),
+        (r"put this in C:\w\june.txt", true),
+        (r"make a copy of this at C:\w\june.txt", true),
+        (r"back this up to C:\w\june.txt", true),
+        (r"make sure this is saved to C:\w\june.txt", true),
+        (r"click File to save it to C:\w\june.txt", true),
+        (r"I'd like this saved to C:\w\june.txt", true),
+        (r"put what is in the note in C:\w\june.txt", true),
+        (r"put this in C:\w\june.txt in the documents folder", true),
+        (r"set the file name to C:\w\june.txt", true),
+        (r"write Buy milk and save it to C:\w\june.txt", true),
+        (
+            r"make a note that the photos are saved in C:\w\june.txt",
+            false,
+        ),
+        (r"note that the photos are saved in C:\w\june.txt", false),
+        (r"record that the photos are saved in C:\w\june.txt", false),
+        (r"include that the photos are saved in C:\w\june.txt", false),
+        (r"the note should say saved in C:\w\june.txt", false),
+        (
+            r"replace the text with The report is saved in C:\w\june.txt",
+            false,
+        ),
+        (r"start the note with Backup saved in C:\w\june.txt", false),
+        (r"write My backup lives in C:\w\june.txt", false),
+        (r"write The backup copy went to C:\w\june.txt", false),
+        (r"write Invoices were archived in C:\w\june.txt", false),
+        (r"leave Sam a reminder to save it to C:\w\june.txt", false),
+    ] {
+        let ran = run(request, &[], &wrong);
+        let back = ran
+            .prompts
+            .iter()
+            .any(|prompt| prompt.contains("was not sent"));
+        assert_eq!(back, sent_back, "{request}");
+        // The name is held to the same place, but only a clear save explains it.
+        let ran = run(request, &[], &[Type(NAME, r"C:\w\march.txt"), Save]);
+        let back = ran
+            .prompts
+            .iter()
+            .any(|prompt| prompt.contains("was not sent"));
+        assert!(!back || sent_back, "{request}");
+    }
+}
+
+#[test]
+fn a_request_that_only_mentions_a_saved_path_does_not_replace_the_place_to_save() {
+    let acts = [
+        Type(NAME, JUNE),
+        Save,
+        Type(NAME, JULY),
+        Type(NAME, JULY),
+        Save,
+    ];
+    for (said, questions) in [
+        (r"note that the photos are saved in C:\w\july.txt", 1),
+        (r"record that the photos are saved in C:\w\july.txt", 1),
+        (r"no, save it to C:\w\july.txt", 0),
+    ] {
+        let ran = run(SAVE_JUNE, &[(4, said)], &acts);
+        let kept = if questions == 0 {
+            left("", JULY, 1)
+        } else {
+            left("", JUNE, 0)
+        };
+        assert_eq!((ran.left(), ran.asked()), (kept, questions), "{said}");
+    }
+}
+
+#[test]
 fn a_path_to_write_to_is_not_typed_as_text() {
     for request in [
         r"write this note to C:\w\june.txt",
@@ -432,6 +507,51 @@ fn what_is_not_a_place_to_save_types_as_before() {
             r"put Backup saved to C:\w\june.txt in the note",
             NOTE,
             r"Backup saved to C:\w\june.txt",
+        ),
+        (
+            r"make a note that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"note down that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"jot down that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"leave a note that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"take a note that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"say The report is saved in C:\w\june.txt",
+            NOTE,
+            r"The report is saved in C:\w\june.txt",
+        ),
+        (
+            r"the note should say the report is saved in C:\w\june.txt",
+            NOTE,
+            r"the report is saved in C:\w\june.txt",
+        ),
+        (
+            r"draft a line saying the report is saved in C:\w\june.txt",
+            NOTE,
+            r"the report is saved in C:\w\june.txt",
+        ),
+        (
+            r"create a line saying the report is saved in C:\w\june.txt",
+            NOTE,
+            r"the report is saved in C:\w\june.txt",
         ),
         ("save this as june.txt", NAME, "june.txt"),
         (r"open C:\w\june.txt", NAME, JUNE),

@@ -76,6 +76,31 @@ const OTHERS: &[&str] = &[
 const SWAPS: &[&str] = &[
     "type", "enter", "input", "switch", "choose", "select", "replace", "send",
 ];
+/// Words before an order that leave it an order: "I would like you to", "try to".
+const LEADS: &[&str] = &[
+    "please", "just", "now", "also", "kindly", "actually", "instead", "i", "i'd", "you", "we",
+    "me", "us", "to", "want", "need", "like", "should", "must", "have", "let's", "let", "go",
+    "ahead", "try", "help", "remember", "don't", "dont", "do", "not", "never", "forget", "be",
+    "sure", "how", "about", "mind", "is", "it", "possible", "when", "once", "after", "you're",
+    "you've", "are", "done", "finished",
+];
+/// Verbs that work the app on the way to a save, as in "click File to save it".
+const WORKS_APP: &[&str] = &["click", "press", "use", "choose", "select", "open", "go"];
+/// Words that say what to save: "a copy of the whole note".
+const FILED: &[&str] = &[
+    "note", "notes", "document", "text", "file", "page", "copy", "backup", "export", "report",
+    "letter", "list", "sheet", "table", "image", "picture", "draft", "contents", "content", "work",
+    "changes", "name", "of", "in", "on", "from", "whole", "entire", "current", "open", "full",
+    "same", "new", "saved", "down", "out", "up", "back", "over",
+];
+/// Words that ask for a thing to be so, as in "make sure this is saved to C:\a.txt".
+const WISHES: &[&str] = &[
+    "sure", "ensure", "want", "like", "need", "needs", "should", "must",
+];
+/// Words that go with them.
+const WISHED: &[&str] = &[
+    "make", "is", "are", "be", "been", "being", "get", "gets", "got", "to",
+];
 /// Words that change what was said before them.
 const CHANGES: &[&str] = &[
     "instead",
@@ -138,6 +163,9 @@ enum Mood {
 pub(super) struct Destination {
     /// The full path; `None` when their words leave it unclear.
     path: Option<String>,
+    /// Whether their words are clearly an order to save there, and not maybe a text that only
+    /// mentions the path: only then is the model told how to save.
+    clear: bool,
     /// Their words without the paths to save to: what they may have given as text.
     rest: Vec<String>,
 }
@@ -177,10 +205,11 @@ impl Destination {
     /// The place `instructions` ask to save to, if they name one by a full path.
     pub(super) fn asked(instructions: &[String]) -> Option<Self> {
         let mut latest = None;
+        let mut clear = false;
         let mut rest = Vec::new();
         for line in instructions {
             let paths = paths(line);
-            let kept = follow(line, &paths, &mut latest);
+            let kept = follow(line, &paths, &mut latest, &mut clear);
             let mut from = 0;
             for (path, saves) in paths.iter().zip(kept) {
                 if saves {
@@ -190,7 +219,7 @@ impl Destination {
             }
             rest.push(line[from..].to_owned());
         }
-        latest.map(|path| Self { path, rest })
+        latest.map(|path| Self { path, clear, rest })
     }
 
     /// Whether `name` is the whole path.
@@ -207,7 +236,9 @@ impl Destination {
     fn name(&self, name: &str, wrong: Misplaced) -> Option<Misplaced> {
         match &self.path {
             None => Some(Misplaced::Unclear),
-            Some(_) => (!self.is(name)).then_some(wrong),
+            Some(_) if self.is(name) => None,
+            Some(_) if !self.clear => Some(Misplaced::Unclear),
+            Some(_) => Some(wrong),
         }
     }
 
@@ -233,7 +264,7 @@ impl Destination {
     ) -> Option<Misplaced> {
         (given(text, instructions) && !given(text, &self.rest)).then_some(match labelled {
             true => Misplaced::Unclear,
-            false if self.path.is_none() => Misplaced::Unclear,
+            false if self.path.is_none() || !self.clear => Misplaced::Unclear,
             false => Misplaced::Elsewhere,
         })
     }
@@ -245,12 +276,19 @@ fn same(path: &str, other: &str) -> bool {
 }
 
 /// Take what `line` says into `latest`, the destination so far: unset, unclear or a path.
-/// Returns, for each of its `paths`, whether it is a place to save to.
-fn follow(line: &str, paths: &[Found], latest: &mut Option<Option<String>>) -> Vec<bool> {
+/// `clear` is whether an order to save there is all it can be. Returns, for each of its
+/// `paths`, whether it is a place to save to.
+fn follow(
+    line: &str,
+    paths: &[Found],
+    latest: &mut Option<Option<String>>,
+    clear: &mut bool,
+) -> Vec<bool> {
     let mut saves = vec![false; paths.len()];
     let mut ordered = false;
     let given_before = latest.is_some();
     let mut carried = latest.as_ref().map(|_| Use::Save);
+    let mut carried_clear = *clear;
     let mut asked = Mood::Open;
     // Whether this line just took the place back, so that a path after it is the new one.
     let mut taken_back = false;
@@ -308,6 +346,11 @@ fn follow(line: &str, paths: &[Found], latest: &mut Option<Option<String>>) -> V
         if swaps {
             here = Some(Use::Save);
         }
+        // A clause that names no save itself goes on with the one before.
+        let orders = match purpose(&said[..said.len().min(last + 1)]) == Some(Use::Save) && !swaps {
+            true => clear_save(&said[..last]) || found.is_empty() && carried_clear,
+            false => carried_clear,
+        };
         if changes && here == Some(Use::Save)
             || latest.is_some()
                 && !found.is_empty()
@@ -336,6 +379,7 @@ fn follow(line: &str, paths: &[Found], latest: &mut Option<Option<String>>) -> V
                 Some(Use::Save)
             } else {
                 written(&said, at)
+                    .or_else(|| quoted(&said[..at]))
                     .or_else(|| purpose(&said[..=at]))
                     .or(carried)
             };
@@ -364,11 +408,17 @@ fn follow(line: &str, paths: &[Found], latest: &mut Option<Option<String>>) -> V
                     *latest = Some(None);
                 }
             } else if mood == Mood::Open && current {
-            } else if mood == Mood::Open || governed || dictated || a_folder || ordered && !current
+            } else if mood == Mood::Open
+                || governed
+                || dictated
+                || a_folder
+                || ordered && !current
+                || !orders && *clear && !current
             {
                 *latest = Some(None);
             } else {
                 *latest = Some(place);
+                *clear = orders || *clear && current;
                 ordered = true;
             }
         }
@@ -401,6 +451,7 @@ fn follow(line: &str, paths: &[Found], latest: &mut Option<Option<String>>) -> V
             }
         }
         carried = here;
+        carried_clear = orders;
     }
     saves
 }
@@ -504,6 +555,66 @@ fn written(said: &[Said], end: usize) -> Option<Use> {
     } else {
         None
     }
+}
+
+/// Whether `said`, the words up to a path, is an order to save there and nothing else. It
+/// goes by words it knows: any other may belong to a text that only mentions the path.
+fn clear_save(said: &[Said]) -> bool {
+    let leads = |part: &Said| {
+        [LEADS, FILLERS, MODALS, TAKES_BACK]
+            .iter()
+            .any(|list| part.is(list))
+    };
+    let known = |part: &Said| [THINGS, FILED, INTO].iter().any(|list| part.is(list));
+    let at = said
+        .iter()
+        .position(|part| !leads(part) || part.is(&["go"]));
+    let Some((verb, rest)) = at.and_then(|at| said[at..].split_first()) else {
+        return false;
+    };
+    let wishes = said.iter().any(|part| part.is(WISHES))
+        && said.iter().any(|part| part.is(TELLS))
+        && !(verb.is(FILED)
+            || verb.is(PUTS) && !rest.first().is_some_and(|next| next.is(&["sure"])));
+    if wishes
+        && said.iter().all(|part| {
+            leads(part) || known(part) || part.is(WISHES) || part.is(WISHED) || part.is(TELLS)
+        })
+    {
+        return true;
+    }
+    if orders_save(verb) || verb.is(&["saving"]) {
+        return true;
+    }
+    if verb.is(WORKS_APP) {
+        let save = rest
+            .windows(2)
+            .any(|two| two[0].is(&["to"]) && orders_save(&two[1]));
+        return save || rest.iter().all(known);
+    }
+    // "The note that is open", "what is in the note".
+    let describes =
+        |at: usize| rest[at].is(STATES) && at > 0 && rest[at - 1].is(&["that", "what", "which"]);
+    (verb.is(PUTS) || verb.is(&["back", "set", "change"]))
+        && (0..rest.len()).all(|at| known(&rest[at]) || describes(at))
+}
+
+/// The text that `said`, the words up to a path, gives after "say", "a line saying" or "a
+/// note that".
+fn quoted(said: &[Said]) -> Option<Use> {
+    let from = said.iter().enumerate().position(|(at, part)| {
+        let that = part.is(&["that"]) && !said.get(at + 1).is_some_and(|next| next.is(STATES));
+        let of_text = |note: &Said| note.is(TEXT_PLACES) || note.is(&["down", "line", "reminder"]);
+        part.is(&["say", "says", "saying"])
+            || that
+                && at > 0
+                && of_text(&said[at - 1])
+                && !(at > 1 && said[at - 2].is(&["the", "my", "your", "this"]))
+    })?;
+    let (before, text) = (&said[..from], &said[from + 1..]);
+    let saves = before.iter().any(orders_save);
+    let tells = text.iter().any(|part| part.is(TELLS));
+    (tells && !saves).then_some(Use::Text)
 }
 
 /// Whether `said` sends its path on to someone, as "send C:\a.txt to Sam" does.
@@ -890,6 +1001,10 @@ mod tests {
             (r"type C:\w\july.txt into the note", r"C:\w\june.txt"),
             (r"don't save it to C:\w\march.txt", r"C:\w\june.txt"),
             ("did it save?", r"C:\w\june.txt"),
+            (
+                r"where is it saved? it should be in C:\w\july.txt",
+                r"C:\w\july.txt",
+            ),
             ("did it save", r"C:\w\june.txt"),
             (r"did you save it to C:\w\march.txt?", r"C:\w\june.txt"),
             ("yes", r"C:\w\june.txt"),
