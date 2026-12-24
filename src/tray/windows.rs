@@ -1144,7 +1144,11 @@ impl App {
     }
 
     /// Start the mute for a reply that is about to be spoken, and its short poll.
+    /// With spoken replies off nothing will be spoken, so nothing is muted.
     fn begin_reply(&mut self) {
+        if !self.speech.enabled() {
+            return;
+        }
         if let Some(after) = open_mic::reply_started(&mut self.reply_mute, Instant::now()) {
             self.arm_mute_timer(after);
         }
@@ -6279,6 +6283,67 @@ $form.Controls.Add($edit)
             app.listening_mode(),
             ListenMode::Open,
             "the microphone is back after the prompt"
+        );
+    }
+
+    /// The menu's saved-task delete prompt starts a reply only when spoken replies
+    /// are on. With them off the box still opens and a Stop still closes it, but no
+    /// reply starts and the hands-free microphone is not muted for one.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_delete_prompt_mutes_only_when_spoken_replies_are_on() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        let hwnd = app.command.0 as isize;
+        let stop_the_box = || {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                unsafe {
+                    let _ =
+                        PostMessageW(Some(HWND(hwnd as *mut _)), STOP_EVENT, WPARAM(0), LPARAM(0));
+                }
+                Instant::now()
+            })
+        };
+
+        app.apply_speak_replies(false, false, false);
+        app.menu_tasks = vec!["morning".into()];
+        let stop = stop_the_box();
+        app.saved_task(saved::MENU_FIRST + 1);
+        let at_stop = stop.join().expect("the stop was posted");
+        let _ = super::safety::take_pending();
+        assert!(
+            !app.reply_mute.muted_at(at_stop),
+            "with replies off the delete prompt must not mute the microphone"
+        );
+        assert!(
+            app.speech.hushed(),
+            "the prompt opened and the Stop closed its box"
+        );
+        assert_eq!(
+            app.voice_hint_detail.as_deref(),
+            Some("Kept \"morning\"."),
+            "the box still answered No for the saved task"
+        );
+
+        app.apply_speak_replies(true, false, false);
+        app.menu_tasks = vec!["evening".into()];
+        let stop = stop_the_box();
+        app.saved_task(saved::MENU_FIRST + 1);
+        let at_stop = stop.join().expect("the stop was posted");
+        let _ = super::safety::take_pending();
+        assert!(
+            app.reply_mute.muted_at(at_stop),
+            "with replies on the spoken delete prompt still mutes the microphone"
+        );
+        assert!(
+            app.speech.hushed(),
+            "the prompt opened and the Stop closed its box"
+        );
+        assert_eq!(
+            app.voice_hint_detail.as_deref(),
+            Some("Kept \"evening\"."),
+            "the box still answered No for the saved task"
         );
     }
 
