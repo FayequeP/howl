@@ -387,13 +387,7 @@ fn only_save_to_a_path_is_sent_to_save_as() {
         r"make sure this is saved to C:\w\june.txt",
         r"set the file name to C:\w\june.txt",
         r"store this note at C:\w\june.txt",
-        r"record that the photos are saved in C:\w\june.txt",
-        r"write My backup lives in C:\w\june.txt",
-        r"leave Sam a reminder to save it to C:\w\june.txt",
         r"save a note of the file at C:\w\june.txt",
-        r"save the file name C:\w\june.txt in the note",
-        r"use the file name C:\w\june.txt in the note as an example",
-        r"use the file name C:\w\june.txt as the first line of the note",
     ] {
         assert!(!explains_saving(request), "{request}");
         let ran = run(request, &[], &[Type(NOTE, JUNE)]);
@@ -402,6 +396,47 @@ fn only_save_to_a_path_is_sent_to_save_as() {
         assert_eq!(
             (ran.left(), ran.asked()),
             (left("", JUNE, 1), 0),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn a_path_mentioned_only_never_saves_without_a_question() {
+    for request in [
+        r"record that the photos are saved in C:\w\june.txt",
+        r"write My backup lives in C:\w\june.txt",
+        r"leave Sam a reminder to save it to C:\w\june.txt",
+        r"save the file name C:\w\june.txt in the note",
+        r"use the file name C:\w\june.txt in the note as an example",
+        r"use the file name C:\w\june.txt as the first line of the note",
+        r"Add this line to the footer, Save location: C:\w\june.txt",
+        r"Write this field label, Save error in C:\w\june.txt",
+        r"save a bookmark for the report at C:\w\june.txt",
+        r#"save this note to C:\w\may.txt, copy "hello" to C:\w\june.txt"#,
+    ] {
+        assert!(!explains_saving(request), "{request}");
+        let ran = run(request, &[], &[Type(NOTE, JUNE)]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+    }
+    for request in [
+        r"actually leave a note about the file at C:\w\june.txt",
+        r"open C:\w\june.txt",
+        r"type C:\w\june.txt into the note",
+        r#"let's say it is saved in C:\w\june.txt"#,
+    ] {
+        let ran = run(request, &[], &[Type(NOTE, JUNE)]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left(JUNE, "", 0), 0),
+            "{request}"
+        );
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", JUNE, 0), 1),
             "{request}"
         );
     }

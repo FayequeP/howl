@@ -163,6 +163,9 @@ pub(super) struct Destination {
     save_to: bool,
     /// Their words without the paths to save to: what they may have given as text.
     rest: Vec<String>,
+    /// The words only mention a path and order no save: saving there asks, while what they
+    /// gave as text may still be typed.
+    mention: bool,
 }
 
 /// What is wrong with an action, as far as the destination goes.
@@ -202,6 +205,7 @@ impl Destination {
         let mut latest: Option<Option<String>> = None;
         let mut save_to = false;
         let mut rest = Vec::new();
+        let mut mention = false;
         for line in instructions {
             let paths = paths(line);
             let before = latest.clone();
@@ -213,8 +217,13 @@ impl Destination {
                 latest = Some(exact.map(|_| paths[0].text.clone()));
                 save_to = exact == Some(Exact::Save);
                 kept[0] |= exact.is_some();
+                mention = false;
             } else if before.is_none() {
                 save_to = save_order(line, &paths);
+                if !paths.is_empty() && !ordered_first(line, &paths) {
+                    mention = latest.is_none();
+                    latest = Some(None);
+                }
             }
             let mut from = 0;
             for (path, saves) in paths.iter().zip(kept) {
@@ -229,6 +238,7 @@ impl Destination {
             path,
             save_to,
             rest,
+            mention,
         })
     }
 
@@ -254,12 +264,18 @@ impl Destination {
 
     /// What is wrong with typing `text` into the file-name box.
     pub(super) fn typed_as_name(&self, text: &str) -> Option<Misplaced> {
+        if self.mention {
+            return None;
+        }
         self.name(text, Misplaced::NotWhole)
             .filter(|_| !text.trim().is_empty())
     }
 
     /// What is wrong with saving while the file-name box holds `name`.
     pub(super) fn saved_as(&self, name: &str) -> Option<Misplaced> {
+        if self.mention {
+            return Some(Misplaced::Unclear);
+        }
         self.name(name, Misplaced::Unsaved)
     }
 
@@ -272,6 +288,9 @@ impl Destination {
         labelled: bool,
         instructions: &[String],
     ) -> Option<Misplaced> {
+        if self.mention {
+            return None;
+        }
         (given(text, instructions) && !given(text, &self.rest)).then_some(match labelled {
             true => Misplaced::Unclear,
             false if self.path.is_none() || !self.save_to => Misplaced::Unclear,
@@ -331,6 +350,7 @@ fn follow(line: &str, paths: &[Found], latest: &mut Option<Option<String>>) -> V
         let replaces = match (&*latest, found.as_slice()) {
             (Some(Some(latest)), [(_, old), (at, _)]) => {
                 same(latest, &paths[*old].text)
+                    && *at > 0
                     && !into_text(&said)
                     && says(&["replace", "switch", "change"])
                     && said[at - 1].is(&["to", "with", "for", "by"])
@@ -375,7 +395,7 @@ fn follow(line: &str, paths: &[Found], latest: &mut Option<Option<String>>) -> V
                 .checked_sub(1)
                 .map_or(0, |last| found[last].0 + 1)
                 .min(at);
-            let used = if swaps {
+            let used = if swaps || named_as_file(&said, at) {
                 Some(Use::Save)
             } else {
                 written(&said, at)
@@ -689,6 +709,130 @@ fn quoted(said: &[Said]) -> Option<Use> {
     (tells && !saves).then_some(Use::Text)
 }
 
+/// Whether `said`, after the path at `at`, says it is the name the file is to have, as
+/// "use C:\a.txt as the file name" does.
+fn named_as_file(said: &[Said], at: usize) -> bool {
+    let words: Vec<&str> = said[at + 1..]
+        .iter()
+        .map_while(|part| match part {
+            Said::Word(word) => Some(word.as_str()),
+            _ => None,
+        })
+        .collect();
+    let Some(rest) = words.strip_prefix(&["as"]) else {
+        return false;
+    };
+    let rest = rest
+        .strip_prefix(&["the", "file", "name"])
+        .or_else(|| rest.strip_prefix(&["a", "file", "name"]))
+        .or_else(|| rest.strip_prefix(&["my", "file", "name"]))
+        .or_else(|| rest.strip_prefix(&["the", "filename"]))
+        .or_else(|| rest.strip_prefix(&["a", "filename"]))
+        .or_else(|| rest.strip_prefix(&["my", "filename"]))
+        .or_else(|| rest.strip_prefix(&["file", "name"]))
+        .or_else(|| rest.strip_prefix(&["filename"]))
+        .or_else(|| rest.strip_prefix(&["the", "name", "of", "the", "file"]));
+    rest.is_some_and(|rest| rest.iter().all(|word| matches!(*word, "please" | "now")))
+}
+
+/// The words a first request may say before an order to save, and still be only that
+/// order.
+fn leads_first(part: &Said) -> bool {
+    part.is(OPENS) || part.is(FILLERS) || part.is(MODALS) || part.is(&["you", "just", "kindly"])
+}
+
+/// Whether `words`, which stand between a save verb and its path, name a thing saved by
+/// one of the exact first-request forms.
+fn first_phrase(words: &[&str]) -> bool {
+    match words {
+        ["it"] | ["this"] => true,
+        [det @ ("the" | "my" | "this"), noun] => {
+            matches!(*det, "the" | "my" | "this") && matches!(*noun, "note" | "document" | "file")
+        }
+        ["the" | "my" | "this", "open", noun] => {
+            matches!(*noun, "note" | "document" | "file")
+        }
+        _ => false,
+    }
+}
+
+/// Whether `said`, the first-request clause with its path at `at`, is a listed exact
+/// order to save to that path, rather than only a mention of it.
+fn clause_orders(said: &[Said], at: usize) -> bool {
+    if numbers(&said[at]).len() != 1 {
+        return false;
+    }
+    let mut start = 0;
+    while start < at && leads_first(&said[start]) {
+        start += 1;
+    }
+    if start >= at {
+        return false;
+    }
+    if said[start].is(&["use"]) {
+        return at == start + 1 && named_as_file(said, at);
+    }
+    if !said[at + 1..].iter().all(|part| part.is(CLOSES)) {
+        return false;
+    }
+    let mut words = Vec::new();
+    for part in &said[start..at] {
+        match part {
+            Said::Word(word) => words.push(word.as_str()),
+            _ => return false,
+        }
+    }
+    match words.as_slice() {
+        ["write", "this", "note", "to"] => true,
+        ["save", "a", "copy", "of", "this", "note", "to"] => true,
+        ["save", "a", "note", "of", "the", "file", "at"] => true,
+        ["make", "sure", "this", "is", "saved", "to"] => true,
+        ["set", "the", "file", "name", "to"] => true,
+        ["store", "this", "note", "at"] => true,
+        [
+            "save" | "store" | "put" | "move",
+            rest @ ..,
+            "to" | "as" | "in",
+        ] if !rest.is_empty() && first_phrase(rest) => true,
+        _ => false,
+    }
+}
+
+/// Whether the first request `line` orders a save to its one path, and does nothing else
+/// with it. Only the exact whole-message forms a correction may take, or a listed order to
+/// save, count; any other request with a path only mentions it.
+fn ordered_first(line: &str, paths: &[Found]) -> bool {
+    if paths.len() != 1 {
+        return false;
+    }
+    if exact(line, paths).is_some() || save_order(line, paths) {
+        return true;
+    }
+    let prefix = &line[..paths[0].at];
+    if prefix.contains([',', ';', ':', '—', '–']) {
+        return false;
+    }
+    let marked = marked(line, paths);
+    let mut ordered = false;
+    for clause in clauses(&marked) {
+        let found: Vec<usize> = clause
+            .said
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| !numbers(part).is_empty())
+            .map(|(at, _)| at)
+            .collect();
+        if found.is_empty() {
+            continue;
+        }
+        if found.len() != 1 || !clause_orders(&clause.said, found[0]) {
+            return false;
+        }
+        ordered = true;
+    }
+    ordered
+}
+
 /// Whether `said` sends its path on to someone, as "send C:\a.txt to Sam" does.
 fn sends_on(said: &[Said]) -> bool {
     let last = said.iter().rposition(|part| !numbers(part).is_empty());
@@ -763,6 +907,12 @@ fn marked(line: &str, paths: &[Found]) -> String {
         "i need to ",
         "i'd like to ",
         "i would like to ",
+        "i want you to ",
+        "i need you to ",
+        "i'd like you to ",
+        "i would like you to ",
+        "don't forget to ",
+        "dont forget to ",
     ] {
         marked = marked.replace(wish, "");
     }
@@ -824,9 +974,28 @@ fn path_end(text: &str, before: Option<char>) -> (usize, bool) {
         matches!(c, '"' | '”') || Some(c) == close && !next.is_some_and(char::is_alphanumeric)
     });
     if let Some((end, mark)) = ends.next() {
-        let apostrophe = !matches!(mark, '"' | '”') && ends.any(|(_, other)| other == mark);
-        return (end, !apostrophe || has_ending(&text[..end]));
+        if Some(mark) == close || !matches!(mark, '"' | '”') {
+            let apostrophe = !matches!(mark, '"' | '”') && ends.any(|(_, other)| other == mark);
+            return (end, !apostrophe || has_ending(&text[..end]));
+        }
+        // A double quote that opened before the words around a path ends a quoted path
+        // where the path itself ends, never in the middle of later words.
+        let (word_end, exact) = scan_path(&text[..end]);
+        let trimmed = text[..end].trim_end().len();
+        if word_end == trimmed
+            || has_ending(&text[..word_end])
+            || text[..word_end].ends_with(['\\', '/'])
+            || !exact
+        {
+            return (word_end, exact);
+        }
+        return (end, true);
     }
+    scan_path(text)
+}
+
+/// How long the path at the start of `text` is, by its file ending and the words after it.
+fn scan_path(text: &str) -> (usize, bool) {
     let more = |rest: &str| {
         rest.split_whitespace()
             .any(|word| word.contains('\\') || has_ending(bare(word)))
@@ -912,6 +1081,11 @@ mod tests {
         let said: Vec<String> = said.iter().map(|&line| line.to_owned()).collect();
         match Destination::asked(&said) {
             None => "-".into(),
+            Some(Destination {
+                path: None,
+                mention: true,
+                ..
+            }) => "-".into(),
             Some(Destination { path: None, .. }) => "?".into(),
             Some(Destination {
                 path: Some(path), ..
@@ -924,13 +1098,7 @@ mod tests {
         for (said, path) in [
             (r"save this note to C:\w\june.txt", r"C:\w\june.txt"),
             (r"Please save it as C:\w\june.txt.", r"C:\w\june.txt"),
-            (r"put a copy of this in C:\w\june.txt", r"C:\w\june.txt"),
             (r"store this note at C:\w\june.txt", r"C:\w\june.txt"),
-            (r"make a copy of this at C:\w\june.txt", r"C:\w\june.txt"),
-            (
-                r"export the sheet to \\nas\team\june.csv",
-                r"\\nas\team\june.csv",
-            ),
             (r"can you save this to C:\w\june.txt?", r"C:\w\june.txt"),
             (r"I want to save this to C:\w\june.txt", r"C:\w\june.txt"),
             (
@@ -945,7 +1113,6 @@ mod tests {
                 r"make sure this is saved to C:\w\june.txt",
                 r"C:\w\june.txt",
             ),
-            (r"save this, please, to C:\w\june.txt", r"C:\w\june.txt"),
             (
                 r"type Buy milk and save it to C:\w\june.txt",
                 r"C:\w\june.txt",
@@ -956,18 +1123,6 @@ mod tests {
             ),
             (
                 r"save it to C:\w\june.txt but don't close it",
-                r"C:\w\june.txt",
-            ),
-            (
-                r"save this as C:\w\june.txt, not C:\w\march.txt",
-                r"C:\w\june.txt",
-            ),
-            (
-                r"save this to C:\w\june.txt instead of C:\w\march.txt",
-                r"C:\w\june.txt",
-            ),
-            (
-                r"don't save it to C:\w\march.txt but to C:\w\june.txt",
                 r"C:\w\june.txt",
             ),
             (
@@ -989,14 +1144,8 @@ mod tests {
                 r"save it to C:\w\new notes and type Buy milk",
                 r"C:\w\new notes",
             ),
-            (r"save note.txt as C:\w\june.txt", r"C:\w\june.txt"),
-            (r"back this up to C:\w\june.txt", r"C:\w\june.txt"),
             (
                 r"save this to C:\w\june.txt and call me when done",
-                r"C:\w\june.txt",
-            ),
-            (
-                r"save this to C:\w\june.txt because I need it",
                 r"C:\w\june.txt",
             ),
             (r"save the open document as C:\w\june.txt", r"C:\w\june.txt"),
@@ -1030,10 +1179,6 @@ mod tests {
             (
                 r"save it to C:\Acme, Inc\june.txt",
                 r"C:\Acme, Inc\june.txt",
-            ),
-            (
-                r"save it to C:\w\june.txt, then open D:\x\y.txt",
-                r"C:\w\june.txt",
             ),
         ] {
             assert_eq!(asked(&[said]), path, "{said}");
@@ -1127,16 +1272,6 @@ mod tests {
         for (said, path) in [
             (r"write this note to C:\w\june.txt", r"C:\w\june.txt"),
             (r"put this in C:\w\june.txt", r"C:\w\june.txt"),
-            (r"write Buy milk to C:\w\june.txt", r"C:\w\june.txt"),
-            (r"write My name is Sam to C:\w\june.txt", r"C:\w\june.txt"),
-            (
-                r"write what is in the note to C:\w\june.txt",
-                r"C:\w\june.txt",
-            ),
-            (r"put this note as it is in C:\w\june.txt", r"C:\w\june.txt"),
-            (r"put a backup in C:\w\june.txt", r"C:\w\june.txt"),
-            (r"write the saved note to C:\w\june.txt", r"C:\w\june.txt"),
-            (r"put the list I have in C:\w\june.txt", r"C:\w\june.txt"),
             (
                 r"write a note that the photos are saved in C:\w\june.txt",
                 "-",
@@ -1148,15 +1283,7 @@ mod tests {
             (r"put the note that I had saved in C:\w\june.txt", "?"),
             (r"write We store the photos in C:\w\june.txt", "?"),
             (
-                r"write this to C:\w\june.txt in the text format",
-                r"C:\w\june.txt",
-            ),
-            (
                 r"write Buy milk and save it to C:\w\july.txt",
-                r"C:\w\july.txt",
-            ),
-            (
-                r"write The report is saved in C:\w\june.txt, then save it to C:\w\july.txt",
                 r"C:\w\july.txt",
             ),
             (r"write The report is saved in C:\w\june.txt", "-"),
@@ -1187,6 +1314,181 @@ mod tests {
         ] {
             assert_eq!(asked(&[june, said]), path, "{said}");
         }
+    }
+
+    #[test]
+    fn a_quoted_pair_in_a_correction_asks_instead_of_panicking() {
+        let june = r"save this note to C:\w\june.txt";
+        for said in [
+            r#""C:\w\june.txt to C:\w\july.txt" change it"#,
+            r#""C:\w\june.txt or C:\w\july.txt" switch to the second"#,
+        ] {
+            assert_eq!(asked(&[june, said]), "?", "{said}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_choice_in_a_correction_asks() {
+        let june = r"save this note to C:\w\june.txt";
+        for said in [
+            r#"change it to "C:\w\june.txt or C:\w\july.txt""#,
+            r#"switch it to "C:\w\june.txt or C:\w\july.txt""#,
+            r#"change it to "C:\w\june.txt" or "C:\w\july.txt""#,
+            r"change it to C:\w\june.txt or C:\w\july.txt",
+        ] {
+            assert_eq!(asked(&[june, said]), "?", "{said}");
+        }
+    }
+
+    #[test]
+    fn let_say_it_is_saved_keeps_the_destination_open() {
+        let june = r"save this note to C:\w\june.txt";
+        for said in [
+            r#"let's say it is saved in C:\w\july.txt"#,
+            r#"just say it's saved in C:\w\july.txt"#,
+            r#"let's say we save it in C:\w\july.txt"#,
+            "let's say it is saved in july",
+        ] {
+            assert_eq!(asked(&[june, said]), "?", "{said}");
+        }
+    }
+
+    #[test]
+    fn a_path_used_as_the_file_name_is_a_place_to_save() {
+        for said in [
+            r"use C:\w\june.txt as the file name",
+            r"please use C:\w\june.txt as the file name and click Save",
+            r"use C:\w\june.txt as the file name and save this note",
+            r"use C:\w\june.txt as the filename",
+            r"use C:\w\june.txt as my file name",
+        ] {
+            assert_eq!(asked(&[said]), r"C:\w\june.txt", "{said}");
+            let line = said.to_owned();
+            let destination =
+                Destination::asked(std::slice::from_ref(&line)).expect("a place to save");
+            assert!(
+                destination
+                    .typed_elsewhere(r"C:\w\june.txt", false, &[line])
+                    .is_some(),
+                "{said}"
+            );
+            assert!(destination.saved_as(r"C:\w\june.txt").is_none(), "{said}");
+        }
+        let may = r"save this note to C:\w\may.txt";
+        for said in [
+            r"use C:\w\june.txt as the file name",
+            r"please use C:\w\june.txt as the file name and click Save",
+        ] {
+            assert_eq!(asked(&[may, said]), "?", "{said}");
+        }
+    }
+
+    #[test]
+    fn a_first_request_outside_the_exact_save_forms_asks() {
+        for said in [
+            r"save it to C:\w\june.txt, then open D:\x\y.txt",
+            r"save this, please, to C:\w\june.txt",
+            r"save this as C:\w\june.txt, not C:\w\march.txt",
+            r"save this to C:\w\june.txt instead of C:\w\march.txt",
+            r"don't save it to C:\w\march.txt but to C:\w\june.txt",
+            r"save this to C:\w\june.txt because I need it",
+            r"write Buy milk to C:\w\june.txt",
+            r"write My name is Sam to C:\w\june.txt",
+            r"write what is in the note to C:\w\june.txt",
+            r"put this note as it is in C:\w\june.txt",
+            r"put the list I have in C:\w\june.txt",
+            r"write this to C:\w\june.txt in the text format",
+            r"write The report is saved in C:\w\june.txt, then save it to C:\w\july.txt",
+            r#"save this note to C:\w\may.txt, copy "hello" to C:\w\june.txt"#,
+            r"record that the photos are saved in C:\w\june.txt",
+            r"write My backup lives in C:\w\june.txt",
+            r"leave Sam a reminder to save it to C:\w\june.txt",
+            r"save the file name C:\w\june.txt in the note",
+            r"use the file name C:\w\june.txt in the note as an example",
+            r"use the file name C:\w\june.txt as the first line of the note",
+            r"Add this line to the footer, Save location: C:\w\june.txt",
+            r"Write this field label, Save error in C:\w\june.txt",
+            r"save a bookmark for the report at C:\w\june.txt",
+            r"put a copy of this in C:\w\june.txt",
+            r"make a copy of this at C:\w\june.txt",
+            r"export the sheet to \\nas\team\june.csv",
+            r"save note.txt as C:\w\june.txt",
+            r"back this up to C:\w\june.txt",
+            r"put a backup in C:\w\june.txt",
+            r"write the saved note to C:\w\june.txt",
+        ] {
+            assert_eq!(asked(&[said]), "?", "{said}");
+        }
+        for (said, path) in [
+            (r"save this to C:\w\june.txt", r"C:\w\june.txt"),
+            (r"save this as C:\w\june.txt", r"C:\w\june.txt"),
+            (r"save this note to C:\w\june.txt", r"C:\w\june.txt"),
+            (r"save it to C:\w\june.txt and close it", r"C:\w\june.txt"),
+            (r"write this note to C:\w\june.txt", r"C:\w\june.txt"),
+            (r"put this in C:\w\june.txt", r"C:\w\june.txt"),
+            (r"set the file name to C:\w\june.txt", r"C:\w\june.txt"),
+            (r"store this note at C:\w\june.txt", r"C:\w\june.txt"),
+            (
+                r"save a copy of this note to C:\w\june.txt",
+                r"C:\w\june.txt",
+            ),
+            (
+                r"save a note of the file at C:\w\june.txt",
+                r"C:\w\june.txt",
+            ),
+            (
+                r"make sure this is saved to C:\w\june.txt",
+                r"C:\w\june.txt",
+            ),
+            (
+                r"write Buy milk and save it to C:\w\june.txt",
+                r"C:\w\june.txt",
+            ),
+            (r"Open Notepad. Save it to C:\w\june.txt.", r"C:\w\june.txt"),
+            (r"use C:\w\june.txt as the file name", r"C:\w\june.txt"),
+        ] {
+            assert_eq!(asked(&[said]), path, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_mentioned_path_never_authorizes_saving() {
+        for said in [
+            r"actually leave a note about the file at C:\w\june.txt",
+            r"open C:\w\june.txt",
+            r"type C:\w\june.txt into the note",
+            r"go to C:\w",
+            r#"let's say it is saved in C:\w\june.txt"#,
+        ] {
+            let line = said.to_owned();
+            let destination =
+                Destination::asked(std::slice::from_ref(&line)).expect("the path is mentioned");
+            assert!(destination.saved_as(r"C:\w\june.txt").is_some(), "{said}");
+            assert!(
+                destination
+                    .typed_elsewhere(r"C:\w\june.txt", false, &[line])
+                    .is_none(),
+                "{said}"
+            );
+        }
+        for said in [
+            r"Add this line to the footer, Save location: C:\w\june.txt",
+            r"Write this field label, Save error in C:\w\june.txt",
+            r"save a bookmark for the report at C:\w\june.txt",
+            r"record that the photos are saved in C:\w\june.txt",
+            r#"save this note to C:\w\may.txt, copy "hello" to C:\w\june.txt"#,
+        ] {
+            let line = said.to_owned();
+            let destination = Destination::asked(&[line]).expect("the path is mentioned");
+            assert!(destination.saved_as(r"C:\w\june.txt").is_some(), "{said}");
+            assert!(
+                destination.typed_as_name(r"C:\w\june.txt").is_some(),
+                "{said}"
+            );
+        }
+        let line = r"save this note to C:\w\june.txt".to_owned();
+        let destination = Destination::asked(&[line]).unwrap();
+        assert!(destination.saved_as(r"C:\w\june.txt").is_none());
     }
 
     #[test]
