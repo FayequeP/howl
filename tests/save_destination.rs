@@ -285,7 +285,6 @@ fn a_correction_asked_politely_replaces_the_name_already_typed() {
         (r"could you save it as C:\w\july.txt?", 0),
         (r"no, save the open document as C:\w\july.txt instead", 0),
         ("did it save?", 1),
-        (r"did you save it to C:\w\july.txt?", 1),
     ] {
         let ran = run(SAVE_JUNE, &[(4, said)], &[Type(NAME, JUNE), Save, Save]);
         assert_eq!(
@@ -303,17 +302,25 @@ fn a_correction_asked_politely_replaces_the_name_already_typed() {
 #[test]
 fn a_path_given_instead_is_saved_and_the_first_one_is_not() {
     for said in [
-        r"go with C:\w\july.txt instead",
-        r"switch it to C:\w\july.txt instead",
-        r"type C:\w\july.txt instead",
-        r"would you mind saving it to C:\w\july.txt instead?",
-        r"I want this note saved to C:\w\july.txt",
-        r"put my notes in C:\w\july.txt",
+        r"no, C:\w\july.txt",
         r"to C:\w\july.txt",
+        r"No. Save it to C:\w\july.txt!",
+        r"sorry, I meant C:\w\july.txt",
+        r"no wait, use C:\w\july.txt",
+        r"go with C:\w\july.txt instead",
+        r"change it to C:\w\july.txt please",
+        r"switch it to C:\w\july.txt",
+        r"make it C:\w\july.txt",
+        r"actually, make that C:\w\july.txt",
+        r"it should be C:\w\july.txt",
+        r"it should go to C:\w\july.txt",
+        r"I want it saved to C:\w\july.txt",
+        r"I want this note saved to C:\w\july.txt",
         r"no, save it as C:\w\july.txt instead",
-        r"is that right? no, C:\w\july.txt",
-        r"C:\w\july.txt instead of C:\w\june.txt",
-        r"save it to C:\w\july.txt because the other one is taken",
+        r"store the note in C:\w\july.txt",
+        r"put it in C:\w\july.txt, please",
+        r"can you please move this file to C:\w\july.txt?",
+        r#"save it to "C:\w\july.txt""#,
     ] {
         let ran = run(SAVE_JUNE, &[(1, said)], &[Type(NAME, JULY), Save]);
         assert_eq!((ran.left(), ran.asked()), (left("", JULY, 1), 0), "{said}");
@@ -366,12 +373,15 @@ fn only_save_to_a_path_is_sent_to_save_as() {
         r"save this note to C:\w\june.txt",
         r"save the open document as C:\w\june.txt",
         r"please save it to C:\w\june.txt",
-        r"save a copy of this note to C:\w\june.txt",
-        r"write Buy milk and save it to C:\w\june.txt",
+        r"can you save this to C:\w\june.txt?",
+        r"Open Notepad. Save it to C:\w\june.txt.",
     ] {
         assert!(explains_saving(request), "{request}");
     }
     for request in [
+        r"write Buy milk and save it to C:\w\june.txt",
+        r"write Buy milk. Save it to C:\w\june.txt",
+        r"save a copy of this note to C:\w\june.txt",
         r"write this note to C:\w\june.txt",
         r"put this in C:\w\june.txt",
         r"make sure this is saved to C:\w\june.txt",
@@ -453,6 +463,17 @@ fn a_path_only_mentioned_later_never_becomes_the_place_to_save() {
         r"add this line to the footer, Save location: C:\w\july.txt".to_owned(),
         r"no, C:\w\july.txt is just for my notes".to_owned(),
         r"it is from C:\w\july.txt".to_owned(),
+        r"actually C:\w\july.txt contains the originals".to_owned(),
+        r"I have C:\w\july.txt open".to_owned(),
+        r"C:\w\july.txt for reference only".to_owned(),
+        r"print the document at C:\w\july.txt".to_owned(),
+        r#"write "The record" to C:\w\july.txt"#.to_owned(),
+        r#"copy "hello" to C:\w\july.txt"#.to_owned(),
+        r"did you save it to C:\w\july.txt?".to_owned(),
+        r"save a link to C:\w\july.txt".to_owned(),
+        r"save it to: C:\w\july.txt".to_owned(),
+        r"to C:\w\july.txt or C:\w\march.txt".to_owned(),
+        r"C:\w\july.txt".to_owned(),
     ];
     for into in ["in", "into", "on", "under", "at"] {
         for place in ["my notes", "the list", "the last line", "the footer"] {
@@ -479,7 +500,26 @@ fn a_path_only_mentioned_later_never_becomes_the_place_to_save() {
                 "{said}"
             );
         }
+        let ran = run(SAVE_JUNE, &[(4, said)], &[Type(NAME, JUNE), Save, Save]);
+        assert_eq!((ran.left(), ran.asked()), (left("", JUNE, 0), 1), "{said}");
     }
+}
+
+#[test]
+fn a_yes_to_a_name_settles_a_place_a_later_message_left_unclear() {
+    let said = [(1, r"I have C:\w\july.txt open")];
+    let acts = [Type(NAME, JUNE), Save];
+    let ran = run_on(SAVE_JUNE, &said, &acts, Approval::Approved, |screen| {
+        screen.save_name(NAME)
+    });
+    assert_eq!((ran.left(), ran.asked()), (left("", JUNE, 1), 1));
+}
+
+#[test]
+fn a_correction_to_the_same_path_keeps_it() {
+    let said = [(1, r"yes, save it to c:\w\JUNE.txt")];
+    let ran = run(SAVE_JUNE, &said, &[Type(NAME, JUNE), Save]);
+    assert_eq!((ran.left(), ran.asked()), (left("", JUNE, 1), 0));
 }
 
 #[test]
@@ -488,6 +528,11 @@ fn a_label_that_begins_with_save_is_not_sent_to_save_as() {
         r"Add this line to the footer, Save location: C:\w\june.txt",
         r"For the title line, use the following label, Save destination: C:\w\june.txt",
         r"Write down the following field, Save folder: C:\w\june.txt",
+        r"Add this line to the footer, Save to: C:\w\june.txt",
+        r"Add this line to the footer, Save file — C:\w\june.txt",
+        r"Add this line to the footer. Save it to C:\w\june.txt",
+        r"Write this field label, Save error in C:\w\june.txt",
+        r"Save it to: C:\w\june.txt",
     ] {
         assert!(!explains_saving(request), "{request}");
     }
