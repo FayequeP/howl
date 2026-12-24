@@ -226,7 +226,9 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   cannot follow, which may be a correction. So does a box only labelled File name.
   A dialog with another title than "Save As", as on Windows in another language, is
   not recognised, so there even the right path asks and Save is not checked. A bare
-  file name, saving in place and text the user asked to type are not affected.
+  file name, saving in place and text the user asked to type are not affected. "Write"
+  and "put" may do either: "write this to C:\..." names the place, "write The report is
+  saved in C:\..." is text, and one that could be both asks at once.
 - **Response is not result.** Typing, a toggle, a selection, a scroll, a focus, an
   opened or switched window and a drag between controls are seen by their own
   result. A click, a double-click, a key press and a click or drag at a point are

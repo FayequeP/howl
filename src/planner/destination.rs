@@ -34,6 +34,38 @@ const TEXTS: &[&str] = &[
     "type", "enter", "insert", "paste", "add", "append", "input", "fill", "dictate",
 ];
 const TEXT_PLACES: &[&str] = &["note", "document", "text", "editor", "page"];
+/// Verbs that file a thing, as "put this in C:\a.txt" does, or dictate a text, as "write The
+/// report is saved in C:\a.txt" does.
+const WRITES: &[&str] = &["write", "put"];
+/// Words that make a statement of what stands around them.
+const STATES: &[&str] = &[
+    "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "it's", "that's",
+    "they're", "i've", "we've",
+];
+/// Words that make one describe a thing instead, as in "what is in the note".
+const DESCRIBES: &[&str] = &[
+    "what", "whatever", "which", "who", "where", "how", "as", "that",
+];
+/// Words a thing to file begins with, and a text need not.
+const THINGS: &[&str] = &[
+    "this",
+    "that",
+    "these",
+    "those",
+    "it",
+    "them",
+    "the",
+    "my",
+    "your",
+    "our",
+    "a",
+    "an",
+    "all",
+    "everything",
+    "what",
+    "whatever",
+    "where",
+];
 /// Verbs that do something else with a path.
 const OTHERS: &[&str] = &[
     "replace", "open", "go", "navigate", "visit", "browse", "search", "find", "look", "show",
@@ -88,6 +120,8 @@ enum Use {
     Save,
     Text,
     Other,
+    /// A place to save or part of a text.
+    Unclear,
 }
 
 /// What a clause is, by its own first words and the mark its sentence ends with.
@@ -246,6 +280,10 @@ fn follow(line: &str, paths: &[Found], latest: &mut Option<Option<String>>) -> V
         let quiet = asks && mood == Mood::Open && found.is_empty();
         let changes = (says(CHANGES) || begins) && mood != Mood::Status;
         let mut here = purpose(&said).or(carried);
+        let last = found.last().map_or(said.len(), |&(at, _)| at);
+        if written(&said, last) == Some(Use::Text) && (!found.is_empty() || latest.is_none()) {
+            here = Some(Use::Text);
+        }
         // "Replace C:\a.txt with C:\b.txt", when it is to be saved to the first.
         let replaces = match (&*latest, found.as_slice()) {
             (Some(Some(latest)), [(_, old), (at, _)]) => {
@@ -297,11 +335,16 @@ fn follow(line: &str, paths: &[Found], latest: &mut Option<Option<String>>) -> V
             let used = if swaps {
                 Some(Use::Save)
             } else {
-                purpose(&said[..=at]).or(carried)
+                written(&said, at)
+                    .or_else(|| purpose(&said[..=at]))
+                    .or(carried)
             };
+            let dictated = dictated || used == Some(Use::Unclear);
             // "Copy C:\a.txt to C:\b.txt" is about files, not about saving this one.
             let about_files = nth > 0 && !saves[found[nth - 1].1];
-            if used != Some(Use::Save) || about_files && !before.iter().any(|part| part.is(SAVES)) {
+            if !matches!(used, Some(Use::Save | Use::Unclear))
+                || about_files && !before.iter().any(|part| part.is(SAVES))
+            {
                 continue;
             }
             saves[path] = true;
@@ -401,6 +444,66 @@ fn into_text(said: &[Said]) -> bool {
     let after = &said[last.map_or(0, |at| at + 1)..];
     let into = after.iter().position(|part| part.is(&["in", "into"]));
     into.is_some_and(|at| after[at..].iter().any(|part| part.is(TEXT_PLACES)))
+}
+
+/// What "write" or "put" in `said` does with the words up to the one at `end`, a path if
+/// there is one, when they may be a text and not only a thing to file.
+fn written(said: &[Said], end: usize) -> Option<Use> {
+    let verb = said[..end]
+        .iter()
+        .position(|part| part.is(WRITES) || part.is(SAVES) || part.is(TEXTS))
+        .filter(|&at| said[at].is(WRITES))?;
+    let down = usize::from(said.get(verb + 1).is_some_and(|part| part.is(&["down"])));
+    let text = &said[(verb + 1 + down).min(end)..end];
+    let says = |list: &[&str]| text.iter().any(|part| part.is(list));
+    let first = text.first()?;
+    // "In the note", but not "in the text format".
+    let after = &said[end..];
+    let into_the_text = (2..after.len()).any(|at| {
+        after[at - 2].is(&["in", "into"])
+            && after[at - 1].is(&["the", "my", "this", "a", "your"])
+            && after[at].is(TEXT_PLACES)
+            && !after.get(at + 1).is_some_and(|next| {
+                matches!(next, Said::Word(_)) && !next.is(TEXT_PLACES) && !next.is(GOES_ON)
+            })
+    });
+    let write = said[verb].is(&["write"]);
+    // "That it is saved", "a note that it is saved", "in the note that it is saved"; but
+    // "the note that is saved" is a thing.
+    let that = text.windows(4).any(|four| {
+        let note = write && four[0].is(&["a"])
+            || four[0].is(&["the", "my"]) && first.is(&["in", "into"]) && four[1].is(TEXT_PLACES);
+        note && four[2].is(&["that"]) && !four[3].is(STATES)
+    });
+    let quotes = that || first.is(&["that"]) || says(&["saying", "says"]);
+    let states = text.iter().enumerate().any(|(at, part)| {
+        let from = usize::from(first.is(&["that"]));
+        part.is(STATES) && !text[from.min(at)..at].iter().any(|part| part.is(DESCRIBES))
+    });
+    // "The saved note" is a thing too.
+    let tells = text.iter().enumerate().any(|(at, part)| {
+        part.is(TELLS) && !(at > 0 && text[at - 1].is(&["the", "my", "your", "a", "this"]))
+    });
+    // "The report is in C:\a.txt" says where it is; "is Sam to C:\a.txt" may not.
+    let place =
+        matches!(text, [.., is, into] if is.is(&["is", "are", "was", "were"]) && into.is(INTO));
+    let saves = tells || says(&["save"]);
+    let literal = !first.is(THINGS);
+    let writes = literal && write;
+    let no_path = end == said.len();
+    if (quotes || states) && (tells || place || no_path)
+        || into_the_text && (saves || literal)
+        || writes && (saves || no_path)
+    {
+        Some(Use::Text)
+    } else if saves
+        || writes && says(SAVES)
+        || into_the_text && text.last().is_some_and(|part| part.is(INTO))
+    {
+        Some(Use::Unclear)
+    } else {
+        None
+    }
 }
 
 /// Whether `said` sends its path on to someone, as "send C:\a.txt to Sam" does.
@@ -837,6 +940,77 @@ mod tests {
             "save it to \"C:\\w\\june.txt and C:\\w\\july.txt\"",
         ] {
             assert_eq!(asked(&[said]), "?", "{said}");
+        }
+    }
+
+    #[test]
+    fn write_and_put_file_a_thing_but_dictate_a_statement() {
+        for (said, path) in [
+            (r"write this note to C:\w\june.txt", r"C:\w\june.txt"),
+            (r"put this in C:\w\june.txt", r"C:\w\june.txt"),
+            (r"write Buy milk to C:\w\june.txt", r"C:\w\june.txt"),
+            (r"write My name is Sam to C:\w\june.txt", r"C:\w\june.txt"),
+            (
+                r"write what is in the note to C:\w\june.txt",
+                r"C:\w\june.txt",
+            ),
+            (r"put this note as it is in C:\w\june.txt", r"C:\w\june.txt"),
+            (r"put a backup in C:\w\june.txt", r"C:\w\june.txt"),
+            (r"write the saved note to C:\w\june.txt", r"C:\w\june.txt"),
+            (r"put the list I have in C:\w\june.txt", r"C:\w\june.txt"),
+            (
+                r"write a note that the photos are saved in C:\w\june.txt",
+                "-",
+            ),
+            (
+                r"put in the note that the report is saved in C:\w\june.txt",
+                "-",
+            ),
+            (r"put the note that I had saved in C:\w\june.txt", "?"),
+            (r"write We store the photos in C:\w\june.txt", "?"),
+            (
+                r"write this to C:\w\june.txt in the text format",
+                r"C:\w\june.txt",
+            ),
+            (
+                r"write Buy milk and save it to C:\w\july.txt",
+                r"C:\w\july.txt",
+            ),
+            (
+                r"write The report is saved in C:\w\june.txt, then save it to C:\w\july.txt",
+                r"C:\w\july.txt",
+            ),
+            (r"write The report is saved in C:\w\june.txt", "-"),
+            (
+                r"write down that the photos are saved in C:\w\june.txt",
+                "-",
+            ),
+            (
+                r"write a line saying the backup is stored at C:\w\june.txt",
+                "-",
+            ),
+            (r"put Backup saved to C:\w\june.txt in the note", "-"),
+            (r"write The report is in C:\w\june.txt", "-"),
+            (r"write Photos saved in C:\w\june.txt", "-"),
+            (r"write Remember to save it to C:\w\june.txt", "-"),
+            (r"can you write that I saved it in C:\w\june.txt?", "-"),
+            (r"write the report saved in C:\w\june.txt", "?"),
+            (r"put this back where it was saved in C:\w\june.txt", "?"),
+            (r"write The report is done, saved in C:\w\june.txt", "?"),
+        ] {
+            assert_eq!(asked(&[said]), path, "{said}");
+        }
+        let june = r"save this note to C:\w\june.txt";
+        for (said, path) in [
+            (
+                r"write The old one is saved in C:\w\may.txt",
+                r"C:\w\june.txt",
+            ),
+            (r"write it to C:\w\july.txt instead", r"C:\w\july.txt"),
+            (r"no, put it in C:\w\july.txt", r"C:\w\july.txt"),
+            ("write it as july", "?"),
+        ] {
+            assert_eq!(asked(&[june, said]), path, "{said}");
         }
     }
 

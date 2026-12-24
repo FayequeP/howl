@@ -319,6 +319,40 @@ fn a_path_given_instead_is_saved_and_the_first_one_is_not() {
 }
 
 #[test]
+fn dictated_text_that_may_be_a_place_to_save_asks_and_is_not_sent_to_save_as() {
+    let request = r"write the report saved in C:\w\june.txt";
+    let ran = run(
+        request,
+        &[],
+        &[Type(NOTE, r"the report saved in C:\w\june.txt")],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1));
+    assert!(
+        ran.prompts
+            .iter()
+            .all(|prompt| !prompt.contains("was not sent"))
+    );
+}
+
+#[test]
+fn a_path_to_write_to_is_not_typed_as_text() {
+    for request in [
+        r"write this note to C:\w\june.txt",
+        r"put this in C:\w\june.txt",
+        r"write Buy milk and save it to C:\w\june.txt",
+    ] {
+        let ran = run(request, &[], &[Type(NOTE, JUNE), Type(NOTE, JUNE)]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", JUNE, 1), 0),
+            "{request}"
+        );
+    }
+}
+
+#[test]
 fn a_box_only_labelled_file_name_asks_even_for_the_whole_path() {
     let ran = run_on(
         SAVE_JUNE,
@@ -378,6 +412,26 @@ fn what_is_not_a_place_to_save_types_as_before() {
             r"save this to C:\w\new notes and type Buy milk",
             NOTE,
             "Buy milk",
+        ),
+        (
+            r"write The report is saved in C:\w\june.txt",
+            NOTE,
+            r"The report is saved in C:\w\june.txt",
+        ),
+        (
+            r"write down that the photos are saved in C:\w\june.txt",
+            NOTE,
+            r"the photos are saved in C:\w\june.txt",
+        ),
+        (
+            r"write a line saying the backup is stored at C:\w\june.txt",
+            NOTE,
+            r"the backup is stored at C:\w\june.txt",
+        ),
+        (
+            r"put Backup saved to C:\w\june.txt in the note",
+            NOTE,
+            r"Backup saved to C:\w\june.txt",
         ),
         ("save this as june.txt", NAME, "june.txt"),
         (r"open C:\w\june.txt", NAME, JUNE),
