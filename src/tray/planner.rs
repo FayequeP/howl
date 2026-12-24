@@ -3709,7 +3709,14 @@ pub fn run(
             .map(|element| log_target(element, op, &words, typed, seen, &planned.noted))
     };
     // The maskers the pill and the log use, applied before anything is cut.
-    let mask = |text: &str| activity_log::mask_noted(&private.hide(text), &planned.noted);
+    let mask = |text: &str| {
+        let mut text = activity_log::mask_noted(&private.hide(text), &planned.noted);
+        // A short value is left inside a longer word until here.
+        for value in &meant {
+            text = text.replace(value.as_str(), activity_log::HIDDEN_TEXT);
+        }
+        text
+    };
     let mut ended = ended(
         &planned.task,
         outcome,
@@ -14393,6 +14400,29 @@ mod tests {
             }
         }
         assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn a_reply_keeps_no_short_value_inside_other_letters() {
+        for (value, held) in [("李梅", "客户李梅"), ("Q7", "IDQ7")] {
+            for (what, target) in [("typed", r#""control":1"#), ("planned", r#""name":"Nope""#)] {
+                let mut rig = Rig::new();
+                rig.desk.windows = vec![Window::new("Form", &[(Role::Edit, "Search")], &rig.log)];
+                let first =
+                    format!(r#"{{"act":1,"step":1,"do":"type",{target},"text":"{value}"}}"#);
+                let reply = format!(r#"{{"ask":"Is Lilac {held} the right one?"}}"#);
+                let mut model =
+                    model(&[&[r#"{"step":1,"goal":"It is entered"}"#, &first], &[&reply]]);
+                let mut planned = with_private_note(task("tidy up"));
+                let ended = rig.run(&mut planned, &mut model, true, usize::MAX);
+                assert_eq!(rig.actions().len(), usize::from(what == "typed"));
+                let answer = ended.answer.expect("the model's question");
+                for kept in [answer, ended.ending] {
+                    assert!(kept.contains("the right one?"), "{what}: {kept}");
+                    assert!(!kept.contains(value), "{what}: {kept}");
+                }
+            }
+        }
     }
 
     #[test]
