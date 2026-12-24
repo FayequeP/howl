@@ -3624,7 +3624,7 @@ pub fn run(
         state: &state,
         inner: inbox,
     };
-    let outcome = task.run(&mut Boundaries {
+    let mut outcome = task.run(&mut Boundaries {
         model: &mut Gate {
             model,
             state: &state,
@@ -3636,6 +3636,13 @@ pub fn run(
         clock,
     });
     let mut state = state.into_inner();
+    // The loop cut the names in its description and knows no notes to mask first.
+    if let Outcome::Stuck(Stuck::Repeated { act, description }) = &mut outcome
+        && let Some(act) = task.queue().act(*act)
+        && let Some(read) = &state.last
+    {
+        *description = state.naming().kept_description(&act.action.op, &read.table);
+    }
     let stopped = (state.people.stopped)();
     let program = state.program();
     planned.ids = state.ids;
@@ -3956,7 +3963,7 @@ fn ended(
             StepOutcome::Blocked,
             format!(
                 "Stopped: Howl never runs administrator actions (\"{}\"). {progress}",
-                shell::brief(&name, 32)
+                shell::brief(&mask(&name), 32)
             ),
             false,
             Some(reply_speech::blocked(executed_any)),
@@ -13936,6 +13943,102 @@ mod tests {
             }
         }
         assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn an_ending_for_an_action_that_changes_nothing_keeps_no_part_of_a_note_word() {
+        const PRIVATE: &str = "Wisteriacrescent";
+        // A name is cut after 60 characters, here inside the private word.
+        let long = |start: &str| format!("{start:-<54} {PRIVATE} - Editor");
+        let cut = long("Plan ");
+        let short = format!("{PRIVATE} - Editor");
+        let plain = "Recipes - Editor";
+        let named: &'static str = long("Refresh ").leak();
+        let option = format!(
+            r#""do":"select","control":1,"option":"{}""#,
+            long("Weekly ")
+        );
+        let cases = [
+            (
+                "press",
+                r#""do":"press","keys":"down""#.to_owned(),
+                "Refresh",
+            ),
+            ("click", r#""do":"click","control":1"#.to_owned(), "Refresh"),
+            ("control", r#""do":"click","control":1"#.to_owned(), named),
+            ("option", option, "Kind"),
+        ];
+        let mut leaks = Vec::new();
+        for title in [cut.as_str(), &short, plain] {
+            for (what, act, button) in &cases {
+                let mut rig = Rig::new();
+                rig.desk.windows = vec![Window::new(title, &[(Role::Button, button)], &rig.log)];
+                rig.desk.windows[0].silent = true;
+                let mut context = Context::default();
+                context.notes.set_about(&format!("My case is {PRIVATE}"));
+                let mut planned = task("tidy up");
+                planned.set_context(context);
+                let mut model = Insists {
+                    acts: vec![act.clone(); 6],
+                    next: 0,
+                };
+                let ended =
+                    rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+                let case = format!("{what}, {title}");
+                assert!(
+                    ended
+                        .ending
+                        .contains("The same action keeps changing nothing: "),
+                    "{case}: {}",
+                    ended.ending
+                );
+                let mut kept = rig.log_lines();
+                kept.extend([ended.ending.clone(), ended.result.message.clone()]);
+                kept.extend(ended.note.clone().into_iter().chain(ended.pill.clone()));
+                kept.retain(|line| line.contains("Wist"));
+                leaks.extend(kept.into_iter().map(|line| format!("{case}: {line}")));
+                if title == plain {
+                    assert!(
+                        ended.ending.contains("in \"Recipes - Editor\""),
+                        "{case}: {}",
+                        ended.ending
+                    );
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn an_administrator_ending_keeps_no_part_of_a_note_word_cut_from_a_name() {
+        let ending = |name: &'static str| {
+            let mut rig = Rig::new();
+            rig.desk.windows = vec![Window::new("Form", &[(Role::Button, name)], &rig.log)];
+            let mut context = Context::default();
+            context.notes.set_about("My case is Wisteriacrescent");
+            let mut planned = task("tidy up");
+            planned.set_context(context);
+            let mut model = Insists {
+                acts: vec![r#""do":"click","control":1"#.to_owned()],
+                next: 0,
+            };
+            let ended = rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+            assert_eq!(ended.result.outcome, StepOutcome::Blocked, "{name}");
+            assert!(rig.actions().is_empty(), "{name}");
+            ended.ending
+        };
+        for name in [
+            // Cut after 31 characters, inside the private word.
+            "Run as administrator ---- Wisteriacrescent",
+            "Run as administrator Wisteriacrescent",
+        ] {
+            let ending = ending(name);
+            assert!(!ending.contains("Wist"), "{name}: {ending}");
+        }
+        assert_eq!(
+            ending("Run as administrator"),
+            "Stopped: Howl never runs administrator actions (\"Run as administrator\"). 0 steps done."
+        );
     }
 
     #[test]
