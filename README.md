@@ -132,11 +132,13 @@ settings too.
 
 ## Run and check
 
-Use stable Rust (on Windows, install the free MSVC C++ Build Tools and
-Windows SDK for the default Rust toolchain).
+Rust is pinned in [rust-toolchain.toml](rust-toolchain.toml). `rustup` reads it
+automatically in this folder, including `rustfmt` and `clippy`; run
+`rustup toolchain install` once to install that version. On Windows, also
+install the free MSVC C++ Build Tools and Windows SDK.
 
 ```sh
-rustup component add rustfmt clippy
+rustup toolchain install
 cargo run --locked --bin howl-tray
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
