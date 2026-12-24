@@ -1249,6 +1249,102 @@ mod tests {
         assert_eq!(at_96.content_height, scrolled.content_height);
     }
 
+    /// The width a label takes, a little over the real Segoe UI average so a row
+    /// that passes here fits on Windows.
+    fn estimate(dpi: i32, px: i32, percent: i32, text: &str) -> i32 {
+        scale(dpi, (text.chars().count() as i32 * px * percent + 99) / 100)
+    }
+
+    fn actions_need(dpi: i32, view: &View, primary_gap: i32, link_gap: i32) -> i32 {
+        let mut need = 0;
+        if let Some(primary) = view.primary() {
+            need += estimate(dpi, 14, 60, &primary.label) + scale(dpi, 28);
+            need += scale(dpi, primary_gap);
+        }
+        for (index, link) in view.links().iter().enumerate() {
+            if index > 0 {
+                need += scale(dpi, link_gap);
+            }
+            need += estimate(dpi, 14, 60, &link.label) + scale(dpi, 8);
+        }
+        need
+    }
+
+    #[test]
+    fn the_detail_keeps_its_words_at_the_minimum_widths() {
+        let mut downloading = local_view();
+        downloading.picked = Item::Local(CATALOG[0]);
+        downloading.on_disk = vec![nothing(); CATALOG.len()];
+        let mut cloud = local_view();
+        cloud.picked = Item::OpenAi;
+        cloud.address = "https://api.openai.com/v1".to_owned();
+        cloud.saved_key = true;
+        for dpi in [96, 120, 144, 192] {
+            for (width, height) in [(416, 328), (464, 354)] {
+                for view in [&downloading, &cloud] {
+                    let layout = layout(scale(dpi, width), scale(dpi, height), dpi, view, 0);
+                    let inner = layout.detail.width() - scale(dpi, 16);
+                    let in_use_row = estimate(dpi, 13, 50, IN_USE)
+                        + scale(dpi, 8)
+                        + estimate(dpi, 12, 50, view.privacy())
+                        + scale(dpi, 22);
+                    assert!(
+                        inner >= in_use_row,
+                        "{dpi} {width}x{height}: {} px of detail, the in-use row needs {in_use_row} px",
+                        layout.detail.width()
+                    );
+                    let one_row = actions_need(dpi, view, 8, 6);
+                    if inner < one_row {
+                        assert!(
+                            layout.actions.height() > scale(dpi, ACTION_HEIGHT),
+                            "{dpi} {width}x{height}: actions need {one_row} px in {inner} px and never wrap"
+                        );
+                    }
+                    assert!(layout.actions.bottom <= layout.detail.bottom);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_detail_fits_a_short_window_at_150_and_200_percent() {
+        let mut cloud = local_view();
+        cloud.picked = Item::OpenAi;
+        cloud.address = "https://api.openai.com/v1".to_owned();
+        cloud.saved_key = true;
+        cloud.key_note = "A key is saved for this address.".to_owned();
+        cloud.message = "The key could not be saved: it was refused.".to_owned();
+        for dpi in [96, 120, 144, 192] {
+            for (width, height) in [(712, 332), (712, 360)] {
+                let layout = layout(scale(dpi, width), scale(dpi, height), dpi, &cloud, 0);
+                let first = layout.fields.first().expect("OpenAI has fields").1;
+                let last = layout.fields.last().expect("OpenAI has fields").1;
+                assert!(
+                    layout.where_line.bottom <= first.top - scale(dpi, LABEL_HEIGHT),
+                    "{dpi} {height}: the where line runs into the Address label"
+                );
+                assert!(
+                    last.bottom <= layout.actions.top,
+                    "{dpi} {height}: the last field at {} runs into the actions at {}",
+                    last.bottom,
+                    layout.actions.top
+                );
+                assert!(
+                    layout.progress_text.bottom <= layout.actions.top,
+                    "{dpi} {height}: progress runs into the actions"
+                );
+                assert!(
+                    layout.note.bottom <= layout.message.top,
+                    "{dpi} {height}: the note and the message share a band"
+                );
+                assert!(
+                    layout.message.bottom <= layout.actions.top,
+                    "{dpi} {height}: the message runs into the actions"
+                );
+            }
+        }
+    }
+
     #[test]
     fn long_names_stay_inside_the_list_and_detail() {
         // The longest strings the window can show, against the widths the layout
@@ -1503,7 +1599,7 @@ mod tests {
 #[cfg(windows)]
 pub use ui::{Event, Host, create, dialog_message, focus_list, set_view};
 #[cfg(all(windows, test))]
-pub(crate) use ui::{primary_button, save_window_png};
+pub(crate) use ui::{primary_button, save_window_png, save_window_png_region};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -3272,6 +3368,37 @@ mod ui {
         let pixels = unsafe { capture(window, client.right, client.bottom) };
         std::fs::create_dir_all(dir)?;
         write_png(dir, name, client.right, client.bottom, &pixels)
+    }
+
+    /// Save only `region` (in client coordinates) of the window's pixels.
+    #[cfg(test)]
+    pub(crate) fn save_window_png_region(
+        window: HWND,
+        dir: &std::path::Path,
+        name: &str,
+        region: Rect,
+    ) -> std::io::Result<std::path::PathBuf> {
+        let mut client = RECT::default();
+        unsafe { GetClientRect(window, &mut client)? };
+        let left = region.left.clamp(0, client.right);
+        let right = region.right.clamp(0, client.right);
+        let top = region.top.clamp(0, client.bottom);
+        let bottom = region.bottom.clamp(0, client.bottom);
+        if right <= left || bottom <= top {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the visible region is empty",
+            ));
+        }
+        let pixels = unsafe { capture(window, client.right, client.bottom) };
+        let row = (client.right * 4) as usize;
+        let mut shown = Vec::with_capacity(((right - left) * (bottom - top) * 4) as usize);
+        for y in top..bottom {
+            let start = y as usize * row + (left * 4) as usize;
+            shown.extend_from_slice(&pixels[start..start + ((right - left) * 4) as usize]);
+        }
+        std::fs::create_dir_all(dir)?;
+        write_png(dir, name, right - left, bottom - top, &shown)
     }
 
     /// The window as RGBA rows, top row first.
