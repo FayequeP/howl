@@ -985,6 +985,27 @@ impl Naming<'_> {
         unless_a_window(labels.join(" onto "), self.typed, self.seen_windows)
     }
 
+    /// [`safety::describe`] as the words kept after a question: no text an action would
+    /// type or add, because a refused one was never sent and so no masker knows it. The
+    /// question itself keeps the full description.
+    fn kept_description(&self, op: &Op, table: &Table) -> String {
+        safety::describe_with(op, table, &|slot| match slot {
+            Slot::Text(_) => activity_log::HIDDEN_TEXT.to_owned(),
+            Slot::Keys(keys) => keys.to_owned(),
+            Slot::Control(row) => self.kept_name(&row.name),
+            Slot::Option(text) | Slot::App(text) | Slot::Window(text) | Slot::Label(text) => {
+                self.kept_name(text)
+            }
+        })
+    }
+
+    /// A name as an ending keeps it, masked before it is cut: a cut inside a private word
+    /// would leave a part no masker knows.
+    fn kept_name(&self, name: &str) -> String {
+        let masked = activity_log::mask_noted(&self.typed.hide(name), self.noted);
+        safety::quote(&masked, 60)
+    }
+
     /// `text`, which the model wrote, with any word of the notes or recent tasks its
     /// planner was shown hidden, unless the user's words or the screen say it too (see
     /// [`activity_log::hide_noted`]).
@@ -1052,9 +1073,8 @@ impl State<'_, '_> {
         if self.stopped() {
             return false;
         }
-        let description = format!("Open {}", safety::quote(app, 60));
         let answer = (self.people.ask)(&Question {
-            description: description.clone(),
+            description: format!("Open {}", safety::quote(app, 60)),
             reason: impact.reason(),
             model_note: None,
             kind: Kind::of(impact),
@@ -1063,11 +1083,12 @@ impl State<'_, '_> {
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
             self.log_answer(op, answer);
         }
+        let kept = format!("Open {}", self.naming().kept_name(app));
         match answer {
             Some(Answer::Approved) => return true,
-            Some(Answer::TimedOut) => self.halt = Some(Halt::NoAnswer(description)),
+            Some(Answer::TimedOut) => self.halt = Some(Halt::NoAnswer(kept)),
             Some(Answer::Declined | Answer::Stopped) | None => {
-                self.halt = Some(Halt::Declined(description));
+                self.halt = Some(Halt::Declined(kept));
             }
         }
         false
@@ -1277,7 +1298,7 @@ impl State<'_, '_> {
         if let Some(answer) = answer.filter(|answer| *answer != Answer::Stopped) {
             self.log_answer(&action.op, answer);
         }
-        let kept = kept_description(&action.op, table);
+        let kept = self.naming().kept_description(&action.op, table);
         match answer {
             Some(Answer::Approved) => return true,
             Some(Answer::TimedOut) => self.halt = Some(Halt::NoAnswer(kept)),
@@ -2183,7 +2204,7 @@ impl Operator for TaskOperator<'_, '_> {
         }
         // The question above keeps the full target; the ending keeps none of
         // the value a refused write proposed, which no masker knows.
-        let kept = kept_description(&self.action.op, &self.table);
+        let kept = self.naming().kept_description(&self.action.op, &self.table);
         self.halt = match answer {
             Some(Answer::Approved) => None,
             Some(Answer::TimedOut) => Some(Halt::NoAnswer(kept)),
@@ -2315,7 +2336,7 @@ impl Operator for TaskOperator<'_, '_> {
                 CONFIRM_TIMEOUT.as_secs(),
             ));
         }
-        let kept = kept_description(&self.action.op, &table);
+        let kept = self.naming().kept_description(&self.action.op, &table);
         self.halt = match answer {
             Some(Answer::Approved) => None,
             Some(Answer::TimedOut) => Some(Halt::NoAnswer(kept)),
@@ -2482,7 +2503,7 @@ impl Approver for Bridge<'_, '_, '_> {
         let kept = state
             .last
             .as_ref()
-            .map(|read| kept_description(&request.op, &read.table))
+            .map(|read| state.naming().kept_description(&request.op, &read.table))
             .unwrap_or_else(|| request.description.clone());
         match answer {
             Some(Answer::Approved) => {
@@ -2496,11 +2517,10 @@ impl Approver for Bridge<'_, '_, '_> {
                 });
                 Approval::Declined
             }
-            Some(Answer::Declined) => {
+            Some(Answer::Declined | Answer::Stopped) | None => {
                 state.halt = Some(Halt::Declined(kept));
                 Approval::Declined
             }
-            Some(Answer::Stopped) | None => Approval::Declined,
         }
     }
 }
@@ -3721,20 +3741,6 @@ fn planned_text(task: &Task) -> Vec<String> {
         })
         .filter(|text| !text.is_empty())
         .collect()
-}
-
-/// [`safety::describe`] as the words kept after a question: no text an action would
-/// type or add, because a refused one was never sent and so no masker knows it. The
-/// question itself keeps the full description.
-fn kept_description(op: &Op, table: &Table) -> String {
-    safety::describe_with(op, table, &|slot| match slot {
-        Slot::Text(_) => activity_log::HIDDEN_TEXT.to_owned(),
-        Slot::Keys(keys) => keys.to_owned(),
-        Slot::Control(row) => safety::quote(&row.name, 60),
-        Slot::Option(text) | Slot::App(text) | Slot::Window(text) | Slot::Label(text) => {
-            safety::quote(text, 60)
-        }
-    })
 }
 
 /// Why a task stopped when nobody answered whether to repeat `action`: it was sent before,
@@ -13846,6 +13852,117 @@ mod tests {
             ended.result.outcome,
             StepOutcome::Completed(Verification::Unknown)
         );
+    }
+
+    #[test]
+    fn an_ending_after_a_question_keeps_no_part_of_a_note_word_cut_from_a_name() {
+        const PRIVATE: &str = "Wisteriacrescent";
+        // The question cuts a name after 60 characters, here inside the private word.
+        let long = |start: &str| format!("{start:-<54} {PRIVATE} - Editor");
+        let cut = long("Plan ");
+        let short = format!("{PRIVATE} - Editor");
+        let plain = "Recipes - Editor";
+        let press = r#""do":"press","keys":"enter""#;
+        let toggle = r#""do":"toggle","control":1"#;
+        let click = |name: &str| format!(r#""do":"click","name":"{name}""#);
+        let send: &'static str = long("Send ").leak();
+        let choose = format!(
+            r#""do":"select","control":1,"option":"{}""#,
+            long("Delete ")
+        );
+        let cases = [
+            ("send", press.to_owned(), "Close", 1),
+            ("close", click("Close"), "Close", 2),
+            ("toggle", toggle.to_owned(), "Close", 2),
+            ("control", click(send), send, 1),
+            ("option", choose, "Kind", 1),
+        ];
+        let mut leaks = Vec::new();
+        for title in [cut.as_str(), &short, plain] {
+            for (what, act, button, times) in &cases {
+                for (answer, stops) in [
+                    (Answer::Declined, false),
+                    (Answer::TimedOut, false),
+                    (Answer::Stopped, true),
+                    (Answer::Stopped, false),
+                ] {
+                    let mut rig = Rig::new();
+                    rig.stop_while_asked = stops;
+                    rig.desk.windows =
+                        vec![Window::new(title, &[(Role::Button, button)], &rig.log)];
+                    let mut context = Context::default();
+                    context.notes.set_about(&format!("My case is {PRIVATE}"));
+                    let mut planned = task("tidy up");
+                    planned.set_context(context);
+                    let mut model = Insists {
+                        acts: vec![act.clone(); *times],
+                        next: 0,
+                    };
+                    let ended = rig.run_answering(&mut planned, &mut model, answer, usize::MAX);
+                    let case = format!("{what}, {answer:?}, stops {stops}, {title}");
+                    assert!(rig.actions().is_empty(), "{case}");
+                    assert_eq!(rig.questions.len(), 1, "{case}");
+                    let asked = &rig.questions[0].description;
+                    let named = title != plain || matches!(*what, "control" | "option");
+                    assert_eq!(asked.contains("Wist"), named, "{case}: {asked}");
+
+                    let mut runs = crate::run_view::RunLog::default();
+                    let now = std::time::Instant::now();
+                    runs.begin(1, None, std::time::SystemTime::now(), now);
+                    let ending = crate::run_view::Ending {
+                        end: crate::run_view::End::Stopped,
+                        request: &ended.request,
+                        ending: &ended.ending,
+                        reply: ended.answer.as_deref(),
+                    };
+                    runs.end(1, ending, now);
+                    runs.show(1);
+                    let kept = runs.shown().unwrap().ending.clone();
+                    let note = ended.note.clone().unwrap_or_default();
+                    let mut lines = rig.log_lines();
+                    lines.extend([kept.clone(), note, ended.result.message.clone()]);
+                    lines.extend(ended.pill.clone());
+                    lines.retain(|line| line.contains("Wist"));
+                    leaks.extend(lines.into_iter().map(|line| format!("{case}: {line}")));
+                    if stops {
+                        assert_eq!(kept, "Stopped. 0 steps done.", "{case}");
+                    } else if *button == "Close" && *what != "send" {
+                        assert!(kept.contains("\"Close\" (button)"), "{case}: {kept}");
+                    }
+                    if title == plain && *button == "Close" && !stops {
+                        assert!(kept.contains("in \"Recipes - Editor\""), "{case}: {kept}");
+                    }
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn an_open_refused_for_what_it_starts_keeps_no_part_of_a_note_word() {
+        let app = format!("{:-<54} Wisteriacrescent", "Plan ");
+        for answer in [Answer::Declined, Answer::TimedOut] {
+            let mut rig = Rig::new();
+            let starts: &'static str = app.clone().leak();
+            rig.desk.starts = vec![(starts, r"C:\Example\Unfamiliar.exe")];
+            let mut context = Context::default();
+            context.notes.set_about("My case is Wisteriacrescent");
+            let mut planned = task("open my plan");
+            planned.set_context(context);
+            let mut model = Insists {
+                acts: vec![format!(r#""do":"open","app":"{app}""#)],
+                next: 0,
+            };
+            let ended = rig.run_answering(&mut planned, &mut model, answer, usize::MAX);
+            assert_eq!(rig.questions.len(), 1);
+            assert!(rig.questions[0].description.contains("Wist"));
+            assert!(
+                !ended.ending.contains("Wist"),
+                "{answer:?}: {}",
+                ended.ending
+            );
+            assert!(ended.ending.contains("open"), "{}", ended.ending);
+        }
     }
 
     #[test]
