@@ -694,6 +694,12 @@ fn a_close_the_user_only_agreed_to_is_not_done() {
     assert_eq!(ran.questions.len(), 1);
     assert_eq!(ran.editor.at, At::Gone);
     assert!(ran.not_confirmed(), "{}", ran.message());
+
+    // Exit may close more than the window they spoke of.
+    let exit = vec![FILE.into(), EXIT.into()];
+    let ran = play(task("close it"), Editor::default(), exit, None, true);
+    assert_eq!(ran.editor.at, At::Gone);
+    assert!(ran.not_confirmed(), "{}", ran.message());
 }
 
 #[test]
@@ -779,9 +785,15 @@ fn a_correction_counts_only_once_its_own_file_is_saved() {
 
 #[test]
 fn a_task_that_finishes_howls_own_work_is_not_done_by_a_save() {
-    let mut planned = task("");
-    let howls = "Finish this saved task: save it";
-    planned.task = Task::resume(howls, Impact::Routine, Limits::default());
-    let ran = play(planned, Editor::default(), save_as(BUDGET), None, true);
-    assert!(ran.not_confirmed(), "{}", ran.message());
+    let order = r"save this to C:\plans\budget.txt";
+    let mut acts = save_as(BUDGET);
+    acts.insert(0, FILE.into());
+    for (said, acts) in [(None, save_as(BUDGET)), (Some((1, order)), acts)] {
+        let mut planned = task("");
+        let howls = "Finish this saved task: save it";
+        planned.task = Task::resume(howls, Impact::Routine, Limits::default());
+        let ran = play(planned, Editor::default(), acts, said, true);
+        assert_eq!(ran.editor.written, [BUDGET]);
+        assert!(ran.not_confirmed(), "{}", ran.message());
+    }
 }
