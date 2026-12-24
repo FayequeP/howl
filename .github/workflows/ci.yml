@@ -10,9 +10,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
-      - run: rustup component add rustfmt clippy
+      - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
         with:
           cache-bin: "false"
@@ -31,15 +29,41 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
-      - run: rustup component add rustfmt clippy
+      - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
         with:
           cache-bin: "false"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  toolchain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install --no-self-update
+      - name: Check one Rust version is pinned for CI, releases and local work
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' rust-toolchain.toml 2>/dev/null || true)
+          if [ -z "$channel" ]; then
+            echo "rust-toolchain.toml must pin one exact Rust version in channel = \"X.Y.Z\"" >&2
+            exit 1
+          fi
+          active=$(rustc --version | cut -d' ' -f2)
+          if [ "$active" != "$channel" ]; then
+            echo "rustc is $active, not the pinned $channel" >&2
+            exit 1
+          fi
+          if grep -rnE 'rustup[[:space:]]+(update|default)[[:space:]]' .github/workflows; then
+            echo "A workflow changes rustup's default channel; raise the version in rust-toolchain.toml instead." >&2
+            exit 1
+          fi
+          if grep -rnE 'rustup[[:space:]]+toolchain[[:space:]]+install[[:space:]]+[^-[:space:]]' .github/workflows; then
+            echo "A workflow names a toolchain; let it install the one in rust-toolchain.toml." >&2
+            exit 1
+          fi
+          echo "Rust toolchain pin is consistent: $channel"
 
   licenses:
     runs-on: ubuntu-latest
@@ -58,8 +82,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
+      - run: rustup toolchain install --no-self-update
       - name: Run live Windows tasks
         run: |
           cargo test --locked --test windows_tasks --test windows_desktop -- --ignored --test-threads=1 --nocapture 2>&1 |
@@ -132,8 +155,7 @@ jobs:
       HOWL_EVAL_DOWNLOAD: "1"
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
+      - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
         with:
           cache-bin: "false"
@@ -174,8 +196,7 @@ jobs:
       capture: ${{ steps.report.outputs.capture }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
+      - run: rustup toolchain install --no-self-update
       - name: Allow microphone access on the throwaway runner
         run: ./scripts/voice-harness/ci-allow-microphone.ps1
       - name: Probe audio loopback into Howl's microphone
@@ -212,8 +233,7 @@ jobs:
         shell: powershell
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
+      - run: rustup toolchain install --no-self-update
       - name: Install the standalone VB-CABLE driver
         run: ./scripts/voice-harness/install-cable.ps1
       - name: Ensure FFmpeg is available
@@ -278,8 +298,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
+      - run: rustup toolchain install --no-self-update
       - name: Build unsigned installer
         id: installer
         shell: pwsh
