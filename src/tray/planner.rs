@@ -829,8 +829,25 @@ struct Naming<'a> {
     words: &'a str,
     seen_windows: &'a [String],
     noted: &'a [String],
+    /// The text the task planned to type, sent or not, once it has ended.
+    planned: &'a [String],
     switched: Option<&'a String>,
     opens_window: Option<&'a (String, Option<String>)>,
+}
+
+/// `name`, from the screen or the model, without the text in `typed` and the words of
+/// `noted`. Both are looked for before either is hidden: where they overlap, hiding one
+/// would leave a part of the other, so a name that holds both is hidden whole. So is one
+/// that holds a value of `planned` anywhere, as [`Typed::hide`] leaves a short value
+/// inside a longer word.
+fn hide_name(name: &str, typed: &Typed, noted: &[String], planned: &[String]) -> String {
+    let hidden = typed.hide(name);
+    if planned.iter().any(|value| name.contains(value.as_str()))
+        || hidden != name && activity_log::mask_noted(name, noted) != name
+    {
+        return activity_log::HIDDEN_TEXT.to_owned();
+    }
+    activity_log::mask_noted(&hidden, noted)
 }
 
 impl Naming<'_> {
@@ -1002,8 +1019,7 @@ impl Naming<'_> {
     /// A name as an ending keeps it, masked before it is cut: a cut inside a private word
     /// would leave a part no masker knows.
     fn kept_name(&self, name: &str) -> String {
-        let masked = activity_log::mask_noted(&self.typed.hide(name), self.noted);
-        safety::quote(&masked, 60)
+        safety::quote(&hide_name(name, self.typed, self.noted, self.planned), 60)
     }
 
     /// `text`, which the model wrote, with any word of the notes or recent tasks its
@@ -1049,6 +1065,7 @@ impl State<'_, '_> {
             words: &self.words,
             seen_windows: &self.seen_windows,
             noted: &self.noted,
+            planned: &[],
             switched: self.switched.as_ref(),
             opens_window: self.opens_window.as_ref(),
         }
@@ -2165,6 +2182,7 @@ impl<'a, 'p> TaskOperator<'a, 'p> {
             words: self.words,
             seen_windows: self.seen_windows,
             noted: self.noted,
+            planned: &[],
             switched: None,
             opens_window: None,
         }
@@ -3624,7 +3642,7 @@ pub fn run(
         state: &state,
         inner: inbox,
     };
-    let outcome = task.run(&mut Boundaries {
+    let mut outcome = task.run(&mut Boundaries {
         model: &mut Gate {
             model,
             state: &state,
@@ -3636,6 +3654,27 @@ pub fn run(
         clock,
     });
     let mut state = state.into_inner();
+    // What the steps meant to type is as private in a name as what they typed.
+    let meant = planned_text(task);
+    let mut private = state.typed.clone();
+    for text in &meant {
+        private.keep(text);
+    }
+    if let Some(Halt::Blocked { name, .. }) = &mut state.halt {
+        *name = hide_name(name, &private, &state.noted, &meant);
+    }
+    // The loop cut the names in its description and knows no notes to mask first.
+    if let Outcome::Stuck(Stuck::Repeated { act, description }) = &mut outcome
+        && let Some(act) = task.queue().act(*act)
+        && let Some(read) = &state.last
+    {
+        let naming = Naming {
+            typed: &private,
+            planned: &meant,
+            ..state.naming()
+        };
+        *description = naming.kept_description(&act.action.op, &read.table);
+    }
     let stopped = (state.people.stopped)();
     let program = state.program();
     planned.ids = state.ids;
@@ -3656,9 +3695,6 @@ pub fn run(
             .find(|element| element.reference == *reference)
             .map(|element| log_target(element, op, &words, typed, seen, &planned.noted))
     };
-    // What the steps meant to type, whether or not they were sent: a value
-    // refused or never reached is not in the typed values the maskers know.
-    let meant = planned_text(&planned.task);
     // The maskers the pill and the log use, applied before anything is cut.
     let mask = |text: &str| {
         let mut text = activity_log::mask_noted(&typed.hide(text), &planned.noted);
@@ -13931,6 +13967,270 @@ mod tests {
                     }
                     if title == plain && *button == "Close" && !stops {
                         assert!(kept.contains("in \"Recipes - Editor\""), "{case}: {kept}");
+                    }
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn an_ending_for_an_action_that_changes_nothing_keeps_no_part_of_a_note_word() {
+        const PRIVATE: &str = "Wisteriacrescent";
+        // A name is cut after 60 characters, here inside the private word.
+        let long = |start: &str| format!("{start:-<54} {PRIVATE} - Editor");
+        let cut = long("Plan ");
+        let short = format!("{PRIVATE} - Editor");
+        let plain = "Recipes - Editor";
+        let named: &'static str = long("Refresh ").leak();
+        let option = format!(
+            r#""do":"select","control":1,"option":"{}""#,
+            long("Weekly ")
+        );
+        let cases = [
+            (
+                "press",
+                r#""do":"press","keys":"down""#.to_owned(),
+                "Refresh",
+            ),
+            ("click", r#""do":"click","control":1"#.to_owned(), "Refresh"),
+            ("control", r#""do":"click","control":1"#.to_owned(), named),
+            ("option", option, "Kind"),
+        ];
+        let mut leaks = Vec::new();
+        for title in [cut.as_str(), &short, plain] {
+            for (what, act, button) in &cases {
+                let mut rig = Rig::new();
+                rig.desk.windows = vec![Window::new(title, &[(Role::Button, button)], &rig.log)];
+                rig.desk.windows[0].silent = true;
+                let mut context = Context::default();
+                context.notes.set_about(&format!("My case is {PRIVATE}"));
+                let mut planned = task("tidy up");
+                planned.set_context(context);
+                let mut model = Insists {
+                    acts: vec![act.clone(); 6],
+                    next: 0,
+                };
+                let ended =
+                    rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+                let case = format!("{what}, {title}");
+                assert!(
+                    ended
+                        .ending
+                        .contains("The same action keeps changing nothing: "),
+                    "{case}: {}",
+                    ended.ending
+                );
+                let mut kept = rig.log_lines();
+                kept.extend([ended.ending.clone(), ended.result.message.clone()]);
+                kept.extend(ended.note.clone().into_iter().chain(ended.pill.clone()));
+                kept.retain(|line| line.contains("Wist"));
+                leaks.extend(kept.into_iter().map(|line| format!("{case}: {line}")));
+                if title == plain && *what == "click" {
+                    assert_eq!(
+                        ended.ending,
+                        "Stopped: The same action keeps changing nothing: Click \"Refresh\" (button) in \"Recipes - Editor\". 0 steps done."
+                    );
+                } else if title == plain {
+                    assert!(
+                        ended.ending.contains("in \"Recipes - Editor\""),
+                        "{case}: {}",
+                        ended.ending
+                    );
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn an_administrator_ending_keeps_no_part_of_a_note_word_cut_from_a_name() {
+        let ending = |name: &'static str| {
+            let mut rig = Rig::new();
+            rig.desk.windows = vec![Window::new("Form", &[(Role::Button, name)], &rig.log)];
+            let mut context = Context::default();
+            context.notes.set_about("My case is Wisteriacrescent");
+            let mut planned = task("tidy up");
+            planned.set_context(context);
+            let mut model = Insists {
+                acts: vec![r#""do":"click","control":1"#.to_owned()],
+                next: 0,
+            };
+            let ended = rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+            assert_eq!(ended.result.outcome, StepOutcome::Blocked, "{name}");
+            assert!(rig.actions().is_empty(), "{name}");
+            ended.ending
+        };
+        for name in [
+            // Cut after 31 characters, inside the private word.
+            "Run as administrator ---- Wisteriacrescent",
+            "Run as administrator Wisteriacrescent",
+        ] {
+            let ending = ending(name);
+            assert!(!ending.contains("Wist"), "{name}: {ending}");
+        }
+        assert_eq!(
+            ending("Run as administrator"),
+            "Stopped: Howl never runs administrator actions (\"Run as administrator\"). 0 steps done."
+        );
+    }
+
+    /// The ending Recent Runs keeps for `ended`, and its result message.
+    fn saved_lines(ended: &Ended) -> [String; 2] {
+        let mut runs = crate::run_view::RunLog::default();
+        let now = std::time::Instant::now();
+        runs.begin(1, None, std::time::SystemTime::now(), now);
+        let ending = crate::run_view::Ending::of(crate::run_view::End::Stopped, &ended.ending);
+        runs.end(1, ending, now);
+        runs.show(1);
+        let kept = runs.shown().unwrap().ending.clone();
+        [kept, ended.result.message.clone()]
+    }
+
+    #[test]
+    fn typed_text_that_overlaps_a_note_word_leaves_no_part_of_it_in_an_ending() {
+        // Typed text that ends with the word's start, then text that starts with its end.
+        let overlaps = [
+            (
+                "CedarbridgeQuarterlyForecast Wist",
+                "CedarbridgeQuarterlyForecast Wisteriacrescent",
+                "eria",
+            ),
+            (
+                "crescent CedarbridgeQuarterlyForecast",
+                "Wisteriacrescent CedarbridgeQuarterlyForecast",
+                "Wist",
+            ),
+        ];
+        let mut leaks = Vec::new();
+        for (typed, joined, rest) in overlaps {
+            let refresh = format!("Refresh {joined}");
+            let admin = format!("{joined} - Run as administrator");
+            let cases = [
+                ("repeat, control", "Form", refresh.as_str()),
+                ("repeat, title", joined, "Refresh"),
+                ("administrator", "Form", admin.as_str()),
+            ];
+            for (what, title, button) in cases {
+                let mut rig = Rig::new();
+                let button: &'static str = button.to_owned().leak();
+                rig.desk.windows = vec![Window::new(
+                    title,
+                    &[(Role::Edit, "Search"), (Role::Button, button)],
+                    &rig.log,
+                )];
+                rig.desk.windows[0].silent_clicks = true;
+                let mut context = Context::default();
+                context.notes.set_about("My case is Wisteriacrescent");
+                let mut planned = task("tidy up");
+                planned.set_context(context);
+                let mut acts = vec![format!(r#""do":"type","control":1,"text":"{typed}""#)];
+                acts.extend(vec![r#""do":"click","control":2"#.to_owned(); 6]);
+                let mut model = Insists { acts, next: 0 };
+                let ended =
+                    rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+                if what == "administrator" {
+                    assert_eq!(ended.result.outcome, StepOutcome::Blocked, "{typed}");
+                    assert_eq!(rig.actions().len(), 1, "only the typing: {typed}");
+                    let asked = &rig.questions.last().expect("a question").description;
+                    assert!(asked.contains(joined), "{asked}");
+                } else {
+                    assert!(
+                        ended.result.message.contains("keeps changing nothing"),
+                        "{what}: {}",
+                        ended.result.message
+                    );
+                }
+                let mut lines = saved_lines(&ended).to_vec();
+                lines.retain(|line| line.contains(rest));
+                leaks.extend(lines.into_iter().map(|line| format!("{what}: {line}")));
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn text_planned_but_never_typed_is_not_cut_into_a_repeated_actions_ending() {
+        let mut leaks = Vec::new();
+        for (word, hyphens) in [("Lilac", 35), ("Wisteriacrescentbuilding", 34)] {
+            let name = format!("{word} {} Quillfeather", "-".repeat(hyphens));
+            let mut rig = Rig::new();
+            rig.desk.windows = vec![Window::new(
+                "Form",
+                &[(Role::Button, name.leak())],
+                &rig.log,
+            )];
+            rig.desk.windows[0].silent = true;
+            let mut context = Context::default();
+            context.notes.set_about(&format!("My case is {word}"));
+            let mut planned = task("tidy up");
+            planned.set_context(context);
+            let mut acts = vec![r#""do":"type","name":"Nope","text":"Quillfeather""#.to_owned()];
+            acts.extend(vec![r#""do":"focus","control":1"#.to_owned(); 6]);
+            let mut model = Insists { acts, next: 0 };
+            let ended = rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+            assert!(
+                rig.actions()
+                    .iter()
+                    .all(|action| action.starts_with("focus ")),
+                "nothing is typed: {:?}",
+                rig.actions()
+            );
+            assert!(
+                ended.result.message.contains("keeps changing nothing"),
+                "{}",
+                ended.result.message
+            );
+            let mut lines = saved_lines(&ended).to_vec();
+            lines.retain(|line| line.contains("Quill"));
+            leaks.extend(lines.into_iter().map(|line| format!("{word}: {line}")));
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn a_short_value_inside_other_letters_is_not_cut_into_an_ending() {
+        let mut leaks = Vec::new();
+        for (value, held, part) in [("李梅", "客户李梅", "李"), ("Q7", "IDQ7", "IDQ")] {
+            // The third box is missing, so that value is planned and never typed.
+            for (what, target) in [("typed", r#""control":2"#), ("planned", r#""name":"Nope""#)] {
+                for administrator in [false, true] {
+                    let button = match administrator {
+                        false => format!("Lilac {} {held}", "-".repeat(38)),
+                        true => format!("Lilac {} {held} Run as administrator", "-".repeat(9)),
+                    };
+                    let mut rig = Rig::new();
+                    rig.desk.windows = vec![Window::new(
+                        "Form",
+                        &[(Role::Button, button.leak()), (Role::Edit, "Search")],
+                        &rig.log,
+                    )];
+                    rig.desk.windows[0].silent_clicks = true;
+                    let mut context = Context::default();
+                    context.notes.set_about("My case is Lilac");
+                    let mut planned = task("tidy up");
+                    planned.set_context(context);
+                    let mut acts = vec![format!(r#""do":"type",{target},"text":"{value}""#)];
+                    acts.extend(vec![r#""do":"click","control":1"#.to_owned(); 6]);
+                    let mut model = Insists { acts, next: 0 };
+                    let ended =
+                        rig.run_answering(&mut planned, &mut model, Answer::Approved, usize::MAX);
+                    let case = format!("{what} {value}, administrator {administrator}");
+                    let sent = rig.actions();
+                    let typed = sent.iter().filter(|act| act.starts_with("type")).count();
+                    assert_eq!(typed, usize::from(what == "typed"), "{case}");
+                    let [kept, _] = saved_lines(&ended);
+                    if administrator {
+                        assert_eq!(ended.result.outcome, StepOutcome::Blocked, "{case}");
+                        assert_eq!(sent.len(), typed, "{case}: {sent:?}");
+                        let asked = &rig.questions.last().expect("a question").description;
+                        assert!(asked.contains(held), "{case}: {asked}");
+                        assert!(kept.contains("never runs administrator"), "{case}: {kept}");
+                    } else {
+                        assert!(kept.contains("keeps changing nothing"), "{case}: {kept}");
+                    }
+                    if kept.contains(part) {
+                        leaks.push(format!("{case}: {kept}"));
                     }
                 }
             }
