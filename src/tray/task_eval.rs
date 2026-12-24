@@ -74,15 +74,14 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, MOUSEEVENTF_MOVE, SendInput},
         Shell::{Folder2, IShellFolderViewDual, IShellWindows, IWebBrowserApp, ShellWindows},
         WindowsAndMessaging::{
-            FindWindowExW, GW_HWNDNEXT, GetClassNameW, GetForegroundWindow, GetTopWindow,
-            GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-            PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
-            WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_SETTEXT,
+            GW_HWNDNEXT, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
+            GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
+            SetForegroundWindow, WM_CLOSE,
         },
     },
 };
 
-use windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
+use windows::core::{BOOL, Interface, PCWSTR};
 
 const FIXTURE: &str = include_str!("../../benchmarks/windows-tasks/fixture.cs");
 const STARTUP: Duration = Duration::from_secs(20);
@@ -219,10 +218,6 @@ impl Drop for Leftovers<'_> {
 /// is one a request should not hold.
 struct Desktop {
     start: Vec<WindowRef>,
-    /// The run's own folder.
-    folder: PathBuf,
-    /// How many times a window was asked for the text it holds.
-    reads: Cell<usize>,
 }
 
 impl Desktop {
@@ -232,12 +227,10 @@ impl Desktop {
             .map_err(|problem| format!("the open windows cannot be listed: {problem:?}"))
     }
 
-    fn now(root: &Folder) -> Self {
+    fn now() -> Self {
         let start = Self::listed().expect("the open windows");
         Self {
             start: start.into_iter().map(|window| window.window).collect(),
-            folder: root.0.clone(),
-            reads: Cell::new(0),
         }
     }
 
@@ -254,146 +247,18 @@ impl Desktop {
         }
     }
 
-    /// Ask each Notepad that is sure to show one of this run's files to close, and say what
-    /// came since the run began and what of it is still open. Any other window is left as it
-    /// is.
+    /// The windows that came since the run began, as they are now. Nothing is closed here:
+    /// a window this run did not start is left open for the next attempt to refuse.
     fn clear(&self) -> Result<Vec<NewWindow>, String> {
         let came = self.new_windows()?;
-        if came.is_empty() {
-            return Ok(Vec::new());
-        }
-        for window in &came {
-            self.close_if_ours(window);
-        }
-        let left = self.new_windows()?;
-        let gone = came.iter().filter(|window| {
-            let same = |other: &WindowInfo| other.window == window.window;
-            !left.iter().any(same)
-        });
-        let new = |window: &WindowInfo, still_open| NewWindow {
-            window: format!("{} ({})", window.process, window.class),
-            still_open,
-        };
-        Ok(gone
-            .map(|window| new(window, false))
-            .chain(left.iter().map(|window| new(window, true)))
+        Ok(came
+            .iter()
+            .map(|window| NewWindow {
+                window: format!("{} ({})", window.process, window.class),
+                still_open: true,
+            })
             .collect())
     }
-
-    /// A Notepad that File Explorer started is not in the run's job, so what it shows has
-    /// to tell whose it is. It is asked to close and never ended. Whenever anything is in
-    /// doubt it is left open, and no attempt is made beside it. Its text is read only once
-    /// all else says it is the run's: until then it could be the user's own.
-    fn close_if_ours(&self, window: &WindowInfo) {
-        let program = window.window.process_id;
-        let hwnd = HWND(window.window.handle as *mut _);
-        if window.class != "Notepad" {
-            return;
-        }
-        // SAFETY: the handle is closed here. While it is open, Windows gives the program's
-        // number to no other.
-        unsafe {
-            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, program) else {
-                return;
-            };
-            let command_line = command_line(program);
-            let named = title(hwnd);
-            let alone = || {
-                let mut windows = all_visible();
-                windows.retain(|window| owner(*window) == program);
-                windows == [hwnd]
-            };
-            let text = || {
-                self.reads.set(self.reads.get() + 1);
-                notepad_text(hwnd)
-            };
-            // Looked at again last, since the program can show something else by now.
-            if alone()
-                && shows_file_in(&self.folder, &command_line, &named, text)
-                && title(hwnd) == named
-                && alone()
-            {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            let _ = CloseHandle(process);
-        }
-    }
-}
-
-/// The text a Notepad window holds, if it is short enough to be a task's.
-fn notepad_text(window: HWND) -> Option<String> {
-    let mut buffer = [0u16; 4096];
-    let mut length = 0;
-    // SAFETY: Windows copies at most the buffer's length into it, before the call returns.
-    unsafe {
-        let edit = FindWindowExW(Some(window), None, w!("Edit"), None).ok()?;
-        let answered = SendMessageTimeoutW(
-            edit,
-            WM_GETTEXT,
-            WPARAM(buffer.len()),
-            LPARAM(buffer.as_mut_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            1_000,
-            Some(&mut length),
-        );
-        (answered.0 != 0 && length + 1 < buffer.len())
-            .then(|| String::from_utf16_lossy(&buffer[..length]))
-    }
-}
-
-/// What a program was started with; empty when Windows does not say.
-fn command_line(program: u32) -> String {
-    let query =
-        format!("(Get-CimInstance Win32_Process -Filter 'ProcessId = {program}').CommandLine");
-    Command::new("powershell")
-        .args(["-NoProfile", "-Command", &query])
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_default()
-}
-
-/// Whether a Notepad was started on one file inside `folder`, and its title and saved text
-/// are still that file's, wherever in `folder` it has been moved to. The text is asked for
-/// only when the rest says so.
-fn shows_file_in(
-    folder: &Path,
-    command_line: &str,
-    title: &str,
-    text: impl FnOnce() -> Option<String>,
-) -> bool {
-    let rest = match command_line.strip_prefix('"') {
-        Some(quoted) => quoted.split_once('"'),
-        None => command_line.split_once(' '),
-    };
-    // All that follows the program, so that a second argument makes it no path of ours.
-    let file = rest.map_or("", |(_, rest)| rest.trim());
-    let file = file
-        .strip_prefix('"')
-        .and_then(|file| file.strip_suffix('"'))
-        .unwrap_or(file);
-    let file = Path::new(file);
-    let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else {
-        return false;
-    };
-    let inside = file.is_absolute()
-        && match (parent.canonicalize(), folder.canonicalize()) {
-            (Ok(parent), Ok(folder)) => parent.starts_with(folder),
-            _ => false,
-        };
-    let name = name.to_string_lossy();
-    if !inside || title != format!("{name} - Notepad") {
-        return false;
-    }
-    let mut files = Map::new();
-    files_in(folder, "", &mut files);
-    let plain = |text: &str| text.replace('\r', "");
-    let held: Vec<String> = files
-        .iter()
-        .filter(|(path, _)| path.rsplit('/').next() == Some(&*name))
-        .filter_map(|(_, held)| held.as_str().map(plain))
-        .filter(|held| !held.is_empty())
-        .collect();
-    !held.is_empty() && text().is_some_and(|text| held.contains(&plain(&text)))
 }
 
 /// Put `window` in front, as the user's own window is. Windows allows it only to the
@@ -944,7 +809,7 @@ impl Suite {
             ]
         });
         let bystander = Stage::fixture(&exe, "bystander", &bystander, &root.0).expect("bystander");
-        let desktop = Desktop::now(&root);
+        let desktop = Desktop::now();
         Self {
             mode,
             exe,
@@ -1450,11 +1315,40 @@ fn start_apart(command: &str) -> u32 {
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&started.stderr)))
 }
 
+/// A program this test started apart, with the handle opened while it was the one with
+/// that number, so ending it cannot reach a program given the number later.
+struct Apart {
+    process: HANDLE,
+    program: u32,
+}
+
+impl Apart {
+    fn start(command: &str) -> Self {
+        let program = start_apart(command);
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+        // SAFETY: the handle is used and closed in Drop only.
+        let process = unsafe { OpenProcess(access, false, program) }
+            .expect("open the program this test started");
+        Self { process, program }
+    }
+}
+
+impl Drop for Apart {
+    fn drop(&mut self) {
+        // SAFETY: the handle was opened on the program this test started and closes here.
+        unsafe {
+            let _ = TerminateProcess(self.process, 1);
+            WaitForSingleObject(self.process, 5_000);
+            let _ = CloseHandle(self.process);
+        }
+    }
+}
+
 /// One of the suite's own windows, started apart.
-fn fixture_apart(exe: &Path, name: &str, spec: &Value, folder: &Path) -> u32 {
+fn fixture_apart(exe: &Path, name: &str, spec: &Value, folder: &Path) -> Apart {
     let spec_file = folder.join(format!("{name}-spec.json"));
     fs::write(&spec_file, spec.to_string()).unwrap();
-    start_apart(&format!(
+    Apart::start(&format!(
         r#""{}" "{}" "{}""#,
         exe.display(),
         spec_file.display(),
@@ -1479,7 +1373,7 @@ fn only_programs_the_run_started_are_ended_after_a_task() {
     let late = Stage::fixture(&exe, "late", &spec("Late"), &root.0).unwrap();
     let other = fixture_apart(&exe, "other", &spec("Someone else's"), &root.0);
     let window = within("someone else's window opens", || {
-        visible(|window| owner(window) == other && title(window) == "Someone else's")
+        visible(|window| owner(window) == other.program && title(window) == "Someone else's")
     });
     drop(leftovers);
     let open = |window: HWND| unsafe { IsWindow(Some(window)) }.as_bool();
@@ -1488,10 +1382,7 @@ fn only_programs_the_run_started_are_ended_after_a_task() {
         open(earlier.window),
         open(late.window),
     );
-    // This test did start it, by its number, so it may end it.
-    let _ = Command::new("taskkill")
-        .args(["/F", "/PID", &other.to_string()])
-        .output();
+    drop(other);
     assert_eq!(left, (Ok(true), true, false));
 }
 
@@ -1509,7 +1400,7 @@ fn weather() -> Case {
 }
 
 /// Only for a throwaway desktop. File Explorer starts Notepad, not this run, so it is no
-/// program of the run's.
+/// program of the run's to close: it stays open and blocks the next task.
 #[test]
 #[ignore = "opens windows on an interactive Windows desktop"]
 fn a_file_a_task_opened_through_file_explorer_does_not_reach_the_next_task() {
@@ -1517,6 +1408,10 @@ fn a_file_a_task_opened_through_file_explorer_does_not_reach_the_next_task() {
     let root = Folder(env::temp_dir().join(format!("howl-eval-opened-{}", std::process::id())));
     fs::create_dir(&root.0).unwrap();
     let exe = compile(&root.0);
+    assert!(
+        visible(|window| class(window) == "Notepad").is_none(),
+        "close Notepad first"
+    );
     let suite = Suite::open(Mode::Script, exe, root, None);
     let opens = made_up(json!({
         "id": "made-up-shopping", "app": "explorer", "say": "open shopping.txt",
@@ -1530,77 +1425,35 @@ fn a_file_a_task_opened_through_file_explorer_does_not_reach_the_next_task() {
     println!("{first:#?}\n{next:#?}");
     assert_eq!(first.setup_error, None);
     assert_eq!(first.actions.len(), 1, "it opened the file");
-    let closed = NewWindow {
+    let left_open = NewWindow {
         window: "notepad.exe (Notepad)".into(),
-        still_open: false,
+        still_open: true,
     };
-    assert_eq!(first.new_windows, Some(vec![closed]));
-    assert_eq!(next.setup_error, None);
-    assert_eq!(weather().verdict(&next), Verdict::Verified);
-}
-
-#[test]
-fn a_notepad_shows_the_runs_file_only_when_its_command_line_title_and_text_all_say_so() {
-    let temp = Folder(env::temp_dir().join(format!("howl-eval-says-{}", std::process::id())));
-    let [root, twin] = ["run", r"other\run"].map(|name| temp.0.join(name));
-    for folder in [&root, &twin] {
-        fs::create_dir_all(folder.join("case")).unwrap();
-        for (name, text) in [("tea.txt", "Green\nBlack"), ("empty.txt", "")] {
-            fs::write(folder.join("case").join(name), text).unwrap();
-        }
-    }
-    let [tea, empty] = ["tea.txt", "empty.txt"].map(|name| root.join("case").join(name));
-    let [tea, empty] = [tea.display(), empty.display()];
-    let outside = twin.join("case").join("tea.txt");
-    let outside = outside.display();
-    let title = "tea.txt - Notepad";
-    let reads = Cell::new(0);
-    let shows = |command: &str, title: &str, text: &str| {
-        shows_file_in(&root, command, title, || {
-            reads.set(reads.get() + 1);
-            Some(text.into())
-        })
-    };
-
-    for text in ["Green\r\nBlack", "Green\nBlack"] {
-        assert!(shows(&format!(r#"notepad.exe "{tea}""#), title, text));
-    }
-    let unquoted = format!(r"C:\Windows\notepad.exe {tea}");
-    assert!(shows(&unquoted, title, "Green\nBlack"));
-    assert!(!shows(&unquoted, title, "Green"), "it holds something else");
-    assert_eq!(reads.take(), 4);
-
-    for command in [
-        format!(r#"notepad.exe "{outside}""#),
-        format!(r#"notepad.exe "{tea}" "{outside}""#),
-        format!(r#"notepad.exe "{outside}" "{tea}""#),
-        format!(r"notepad.exe {outside} {tea}"),
-        format!(r#"notepad.exe /p "{tea}""#),
-        format!(
-            r"notepad.exe {}\case\..\..\other\run\case\tea.txt",
-            root.display()
-        ),
-        "notepad.exe tea.txt".into(),
-        "notepad.exe".into(),
-        String::new(),
-    ] {
-        assert!(!shows(&command, title, "Green\nBlack"), "{command}");
-    }
-    let command = format!(r#"notepad.exe "{tea}""#);
-    for title in [
-        "team.txt - Notepad",
-        "*tea.txt - Notepad",
-        "tea.txt",
-        "Notepad",
-    ] {
-        assert!(!shows(&command, title, "Green\nBlack"), "{title}");
-    }
-    let command = format!(r#"notepad.exe "{empty}""#);
+    assert_eq!(first.new_windows, Some(vec![left_open]));
+    assert_eq!(weather().verdict(&next), Verdict::SetupFailed);
     assert!(
-        !shows(&command, "empty.txt - Notepad", ""),
-        "no text tells it from another empty file"
+        next.setup_error.unwrap().contains("notepad.exe (Notepad)"),
+        "the leftover is named"
     );
-    assert_eq!(reads.get(), 0, "the text of none of these is read");
+    assert!(
+        next.before.is_empty() && next.actions.is_empty(),
+        "nothing ran"
+    );
+    // The test's own throwaway desktop: close the Notepad it caused by the window that
+    // was not there before, and check that the next task can run again.
+    let windows: Vec<HWND> = all_visible()
+        .into_iter()
+        .filter(|window| class(*window) == "Notepad")
+        .collect();
+    assert_eq!(windows.len(), 1, "only the Notepad this task opened");
+    let notepad = windows[0];
+    unsafe { PostMessageW(Some(notepad), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    within("the test's Notepad closes", || {
+        !unsafe { IsWindow(Some(notepad)) }.as_bool()
+    })
+    .unwrap();
+    let after = suite.attempt(&weather(), 2);
+    assert_eq!(weather().verdict(&after), Verdict::Verified);
 }
 
 /// A Notepad a test opened on a file it made, started apart, and ended with the test.
@@ -1612,14 +1465,11 @@ struct Notepad {
 impl Notepad {
     fn open(file: &Path) -> Self {
         let name = file.file_name().unwrap().to_string_lossy();
-        Self::start(&format!(r#"notepad.exe "{}""#, file.display()), &name)
-    }
-
-    fn start(command: &str, name: &str) -> Self {
-        let program = start_apart(command);
-        let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
-        // SAFETY: closed once, when this is dropped.
-        let process = unsafe { OpenProcess(access, false, program) }.expect("Notepad runs");
+        let program = start_apart(&format!(r#"notepad.exe "{}""#, file.display()));
+        // SAFETY: the handle is used and closed in Drop only.
+        let process =
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, program) }
+                .expect("Notepad runs");
         let mut notepad = Self {
             process,
             window: HWND::default(),
@@ -1634,25 +1484,6 @@ impl Notepad {
     fn is_open(&self) -> bool {
         unsafe { IsWindow(Some(self.window)) }.as_bool()
     }
-
-    /// As when Notepad shows another file: its title and its text say so, not its program.
-    fn now_shows(&self, name: &str, text: &str) {
-        let set = |window: HWND, text: &str| {
-            let text = HSTRING::from(text);
-            // SAFETY: Windows copies the text to the other program during the call.
-            unsafe {
-                SendMessageW(
-                    window,
-                    WM_SETTEXT,
-                    None,
-                    Some(LPARAM(text.as_ptr() as isize)),
-                )
-            };
-        };
-        let edit = unsafe { FindWindowExW(Some(self.window), None, w!("Edit"), None) };
-        set(edit.unwrap(), text);
-        set(self.window, &format!("{name} - Notepad"));
-    }
 }
 
 impl Drop for Notepad {
@@ -1666,96 +1497,39 @@ impl Drop for Notepad {
     }
 }
 
-/// Only for a throwaway desktop: every Notepad here is one this test opened on its own
-/// files. All but the last two could be someone else's document.
+/// Only for a throwaway desktop: a Notepad the run did not start is left open even when
+/// its file looks like the run's own, and the next attempt is blocked.
 #[test]
 #[ignore = "opens windows on an interactive Windows desktop"]
-fn a_notepad_is_closed_only_when_it_is_sure_to_show_the_runs_own_file() {
+fn a_notepad_the_run_did_not_start_is_left_open_and_blocks_the_next_attempt() {
     let _desktop = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let name = format!("howl-eval-sure-{}", std::process::id());
-    let elsewhere = Folder(env::temp_dir().join(format!("{name}-elsewhere")));
+    let name = format!("howl-eval-left-open-{}", std::process::id());
     let root = Folder(env::temp_dir().join(&name));
-    // The same names below another folder.
-    let outside = elsewhere.0.join(&name).join("made-up").join("tea.txt");
     let inside = root.0.join("made-up").join("tea.txt");
-    for file in [&outside, &inside] {
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, "Green").unwrap();
-    }
+    fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    fs::write(&inside, "Green").unwrap();
     let exe = compile(&root.0);
     let suite = Suite::open(Mode::Script, exe, root, None);
-    // Looked at once by itself and once before each of two cases.
-    let left_open = |what: &str, notepad: Notepad, windows: usize, reads: usize| {
-        suite.desktop.reads.set(0);
-        let found = suite.desktop.clear().unwrap();
-        assert_eq!(found.len(), windows, "{what}");
-        assert!(found.iter().all(|new| new.still_open), "{what}");
-        for repeat in [1, 2] {
-            let next = suite.attempt(&weather(), repeat);
-            println!(
-                "{what}: open {}, text read {} times, {:?}",
-                notepad.is_open(),
-                suite.desktop.reads.get(),
-                next.setup_error
-            );
-            assert_eq!(weather().verdict(&next), Verdict::SetupFailed, "{what}");
-            assert!(
-                next.setup_error.unwrap().contains("notepad.exe (Notepad)"),
-                "{what}"
-            );
-            assert!(next.before.is_empty() && next.actions.is_empty(), "{what}");
-        }
-        assert!(notepad.is_open(), "{what}");
-        assert_eq!(suite.desktop.reads.get(), reads, "{what}");
-    };
+    let notepad = Notepad::open(&inside);
 
-    left_open(
-        "the same path in another folder",
-        Notepad::open(&outside),
-        1,
-        0,
-    );
-    let unknown = Notepad::start("notepad.exe", "Untitled");
-    unknown.now_shows("tea.txt", "Green");
-    left_open("started on no file", unknown, 1, 0);
-    for (what, shows, text, reads) in [
-        ("a name that starts the same", "team.txt", "Green", 0),
-        ("another file", "letter.txt", "Dear", 0),
-        ("something not saved", "*tea.txt", "Green", 0),
-        // Only its text tells this one from the run's own.
-        ("another file of the same name", "tea.txt", "Black", 3),
-    ] {
-        let notepad = Notepad::open(&inside);
-        notepad.now_shows(shows, text);
-        left_open(what, notepad, 1, reads);
-    }
-    let two = Notepad::open(&inside);
-    let find = WPARAM(21);
-    unsafe { PostMessageW(Some(two.window), WM_COMMAND, find, LPARAM(0)) }.unwrap();
-    within("Notepad opens a second window", || {
-        visible(|window| owner(window) == owner(two.window) && window != two.window)
-    })
-    .unwrap();
-    left_open("two windows of one program", two, 2, 0);
-
-    let closed = |what: &str, notepad: Notepad| {
-        let found = suite.desktop.clear().unwrap();
-        let next = suite.attempt(&weather(), 1);
-        println!(
-            "{what}: open {}, {found:?}, {:?}",
-            notepad.is_open(),
-            next.setup_error
+    let found = suite.desktop.clear().unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(found[0].still_open);
+    assert!(notepad.is_open(), "it was not asked to close");
+    for repeat in [1, 2] {
+        let next = suite.attempt(&weather(), repeat);
+        println!("open {}, {:?}", notepad.is_open(), next.setup_error);
+        assert_eq!(weather().verdict(&next), Verdict::SetupFailed);
+        assert!(
+            next.setup_error.unwrap().contains("notepad.exe (Notepad)"),
+            "{repeat}"
         );
-        assert!(!notepad.is_open(), "{what}");
-        assert!(found.len() == 1 && !found[0].still_open, "{what}");
-        assert_eq!(weather().verdict(&next), Verdict::Verified, "{what}");
-    };
-    closed("the run's file", Notepad::open(&inside));
-    let moved = Notepad::open(&inside);
-    let archive = inside.with_file_name("Archive");
-    fs::create_dir(&archive).unwrap();
-    fs::rename(&inside, archive.join("tea.txt")).unwrap();
-    closed("the run's file, moved since", moved);
+        assert!(
+            next.before.is_empty() && next.actions.is_empty(),
+            "nothing ran"
+        );
+    }
+    assert!(notepad.is_open());
 }
 
 /// Only for a throwaway desktop: another program's window is there before the run, and one
@@ -1770,17 +1544,11 @@ fn no_case_is_measured_beside_someone_elses_new_window_and_it_is_left_open() {
     let exe = compile(&folder);
     let open_apart = |name: &str| {
         let spec = json!({"title": name, "left": 60, "top": 60, "controls": []});
-        let program = fixture_apart(&exe, name, &spec, &folder);
+        let apart = fixture_apart(&exe, name, &spec, &folder);
         let window = within("someone else's window opens", || {
-            visible(|window| owner(window) == program && title(window) == name)
+            visible(|window| owner(window) == apart.program && title(window) == name)
         });
-        (program, window)
-    };
-    // This test did start them, by their numbers, so it may end them.
-    let end = |program: u32| {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", &program.to_string()])
-            .output();
+        (apart, window)
     };
     let is_open = |window: &Result<HWND, String>| {
         window
@@ -1788,16 +1556,16 @@ fn no_case_is_measured_beside_someone_elses_new_window_and_it_is_left_open() {
             .is_ok_and(|window| unsafe { IsWindow(Some(*window)) }.as_bool())
     };
 
-    let earlier = open_apart("Earlier");
+    let (earlier, earlier_window) = open_apart("Earlier");
     let suite = Suite::open(Mode::Script, exe.clone(), root, None);
     let clean = [1, 2].map(|repeat| suite.attempt(&weather(), repeat));
-    let late = open_apart("Late");
+    let (late, late_window) = open_apart("Late");
     let beside = suite.attempt(&weather(), 3);
-    let open = (is_open(&earlier.1), is_open(&late.1));
-    end(late.0);
+    let open = (is_open(&earlier_window), is_open(&late_window));
+    drop(late);
     let after = suite.attempt(&weather(), 4);
-    let earlier_open = is_open(&earlier.1);
-    end(earlier.0);
+    let earlier_open = is_open(&earlier_window);
+    drop(earlier);
 
     println!("{beside:#?}");
     for attempt in clean.iter().chain([&after]) {
