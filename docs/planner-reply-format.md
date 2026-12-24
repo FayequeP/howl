@@ -232,6 +232,9 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   The model is told how to save only when "save" itself is the order for the path, as in
   "save this note to C:\...", with nothing after the path that could put it in the note.
   Any other request that names a place asks at once instead.
+  A path in a later instruction replaces the place only when the words around it do nothing
+  but correct it, as in "no, to C:\..." or "put it in C:\... instead". One that is only
+  mentioned, as in "in my notes: C:\...", leaves the place as it is or asks.
 - **Response is not result.** Typing, a toggle, a selection, a scroll, a focus, an
   opened or switched window and a drag between controls are seen by their own
   result. A click, a double-click, a key press and a click or drag at a point are

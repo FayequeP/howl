@@ -309,6 +309,11 @@ fn a_path_given_instead_is_saved_and_the_first_one_is_not() {
         r"would you mind saving it to C:\w\july.txt instead?",
         r"I want this note saved to C:\w\july.txt",
         r"put my notes in C:\w\july.txt",
+        r"to C:\w\july.txt",
+        r"no, save it as C:\w\july.txt instead",
+        r"is that right? no, C:\w\july.txt",
+        r"C:\w\july.txt instead of C:\w\june.txt",
+        r"save it to C:\w\july.txt because the other one is taken",
     ] {
         let ran = run(SAVE_JUNE, &[(1, said)], &[Type(NAME, JULY), Save]);
         assert_eq!((ran.left(), ran.asked()), (left("", JULY, 1), 0), "{said}");
@@ -433,6 +438,58 @@ fn a_request_that_only_mentions_a_saved_path_does_not_replace_the_place_to_save(
             left("", JUNE, 0)
         };
         assert_eq!((ran.left(), ran.asked()), (kept, questions), "{said}");
+    }
+}
+
+#[test]
+fn a_path_only_mentioned_later_never_becomes_the_place_to_save() {
+    let mut mentions = vec![
+        r"actually leave a note about the file at C:\w\july.txt".to_owned(),
+        r"leave another note about the file at C:\w\july.txt".to_owned(),
+        r"leave a note, C:\w\july.txt".to_owned(),
+        r"put the file at C:\w\july.txt on the list".to_owned(),
+        r"use the file name C:\w\july.txt as the heading".to_owned(),
+        r"save a note about the file at C:\w\july.txt".to_owned(),
+        r"add this line to the footer, Save location: C:\w\july.txt".to_owned(),
+        r"no, C:\w\july.txt is just for my notes".to_owned(),
+        r"it is from C:\w\july.txt".to_owned(),
+    ];
+    for into in ["in", "into", "on", "under", "at"] {
+        for place in ["my notes", "the list", "the last line", "the footer"] {
+            for tells in [":", " mention", " note the file at"] {
+                mentions.push(format!(r"{into} {place}{tells} C:\w\july.txt"));
+            }
+        }
+    }
+    let corrected = r"no, save it as C:\w\june.txt instead";
+    for said in &mentions {
+        for (request, earlier) in [
+            (SAVE_JUNE, vec![]),
+            (r"save this note to C:\w\may.txt", vec![(1, corrected)]),
+        ] {
+            let mut later = earlier;
+            later.push((2, said.as_str()));
+            let ran = run(request, &later, &[Save, Type(NAME, JULY), Save]);
+            assert_eq!(ran.left(), left("", "", 0), "{said}");
+            assert_eq!(ran.asked(), 1, "{said}");
+            assert!(
+                !ran.prompts
+                    .iter()
+                    .any(|prompt| prompt.contains("was not sent")),
+                "{said}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_label_that_begins_with_save_is_not_sent_to_save_as() {
+    for request in [
+        r"Add this line to the footer, Save location: C:\w\june.txt",
+        r"For the title line, use the following label, Save destination: C:\w\june.txt",
+        r"Write down the following field, Save folder: C:\w\june.txt",
+    ] {
+        assert!(!explains_saving(request), "{request}");
     }
 }
 
