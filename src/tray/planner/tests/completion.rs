@@ -731,6 +731,13 @@ fn a_correction_counts_only_once_its_own_file_is_saved() {
             unsaved.clone(),
             false,
         ),
+        (
+            "saved, then the same asked again",
+            request,
+            5,
+            unsaved.clone(),
+            false,
+        ),
         ("saved, then a question", "did it save?", 5, unsaved, false),
         (
             "both asked, both saved",
