@@ -368,6 +368,10 @@ fn only_a_clear_save_is_sent_to_save_as() {
         (r"write The backup copy went to C:\w\june.txt", false),
         (r"write Invoices were archived in C:\w\june.txt", false),
         (r"leave Sam a reminder to save it to C:\w\june.txt", false),
+        (r"write down the file name C:\w\june.txt in the note", false),
+        (r"record the file name C:\w\june.txt in the note", false),
+        (r"make a note of the file name C:\w\june.txt", false),
+        (r"make a note of the saved file at C:\w\june.txt", false),
     ] {
         let ran = run(request, &[], &wrong);
         let back = ran

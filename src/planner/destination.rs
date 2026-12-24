@@ -90,8 +90,8 @@ const WORKS_APP: &[&str] = &["click", "press", "use", "choose", "select", "open"
 const FILED: &[&str] = &[
     "note", "notes", "document", "text", "file", "page", "copy", "backup", "export", "report",
     "letter", "list", "sheet", "table", "image", "picture", "draft", "contents", "content", "work",
-    "changes", "name", "of", "in", "on", "from", "whole", "entire", "current", "open", "full",
-    "same", "new", "saved", "down", "out", "up", "back", "over",
+    "changes", "of", "in", "on", "from", "whole", "entire", "current", "open", "full", "same",
+    "new", "saved", "down", "out", "up", "back", "over",
 ];
 /// Words that ask for a thing to be so, as in "make sure this is saved to C:\a.txt".
 const WISHES: &[&str] = &[
@@ -348,7 +348,7 @@ fn follow(
         }
         // A clause that names no save itself goes on with the one before.
         let orders = match purpose(&said[..said.len().min(last + 1)]) == Some(Use::Save) && !swaps {
-            true => clear_save(&said[..last]) || found.is_empty() && carried_clear,
+            true => clear_save(&said[..last], &said[last..]) || found.is_empty() && carried_clear,
             false => carried_clear,
         };
         if changes && here == Some(Use::Save)
@@ -508,16 +508,7 @@ fn written(said: &[Said], end: usize) -> Option<Use> {
     let text = &said[(verb + 1 + down).min(end)..end];
     let says = |list: &[&str]| text.iter().any(|part| part.is(list));
     let first = text.first()?;
-    // "In the note", but not "in the text format".
-    let after = &said[end..];
-    let into_the_text = (2..after.len()).any(|at| {
-        after[at - 2].is(&["in", "into"])
-            && after[at - 1].is(&["the", "my", "this", "a", "your"])
-            && after[at].is(TEXT_PLACES)
-            && !after.get(at + 1).is_some_and(|next| {
-                matches!(next, Said::Word(_)) && !next.is(TEXT_PLACES) && !next.is(GOES_ON)
-            })
-    });
+    let into_the_text = in_the_text(&said[end..]);
     let write = said[verb].is(&["write"]);
     // "That it is saved", "a note that it is saved", "in the note that it is saved"; but
     // "the note that is saved" is a thing.
@@ -557,9 +548,22 @@ fn written(said: &[Said], end: usize) -> Option<Use> {
     }
 }
 
+/// Whether `after`, the words from a path on, put it "in the note", but not "in the text
+/// format".
+fn in_the_text(after: &[Said]) -> bool {
+    (2..after.len()).any(|at| {
+        after[at - 2].is(&["in", "into"])
+            && after[at - 1].is(&["the", "my", "this", "a", "your"])
+            && after[at].is(TEXT_PLACES)
+            && !after.get(at + 1).is_some_and(|next| {
+                matches!(next, Said::Word(_)) && !next.is(TEXT_PLACES) && !next.is(GOES_ON)
+            })
+    })
+}
+
 /// Whether `said`, the words up to a path, is an order to save there and nothing else. It
 /// goes by words it knows: any other may belong to a text that only mentions the path.
-fn clear_save(said: &[Said]) -> bool {
+fn clear_save(said: &[Said], after: &[Said]) -> bool {
     let leads = |part: &Said| {
         [LEADS, FILLERS, MODALS, TAKES_BACK]
             .iter()
@@ -572,8 +576,14 @@ fn clear_save(said: &[Said]) -> bool {
     let Some((verb, rest)) = at.and_then(|at| said[at..].split_first()) else {
         return false;
     };
+    if orders_save(verb) || verb.is(&["saving"]) {
+        return true;
+    }
+    if in_the_text(after) {
+        return false;
+    }
     let wishes = said.iter().any(|part| part.is(WISHES))
-        && said.iter().any(|part| part.is(TELLS))
+        && matches!(said, [.., tells, into] if tells.is(TELLS) && into.is(INTO))
         && !(verb.is(FILED)
             || verb.is(PUTS) && !rest.first().is_some_and(|next| next.is(&["sure"])));
     if wishes
@@ -583,19 +593,28 @@ fn clear_save(said: &[Said]) -> bool {
     {
         return true;
     }
-    if orders_save(verb) || verb.is(&["saving"]) {
+    // "Set the file name to C:\a.txt"; any other verb may write a name down.
+    let named = match rest {
+        [of @ .., name, into] if into.is(INTO) && name.is(&["name"]) => Some(of),
+        [of @ .., name] if name.is(&["name"]) => Some(of),
+        _ => None,
+    };
+    if verb.is(&["use", "set", "change"]) && named.is_some_and(|of| of.iter().all(known)) {
         return true;
     }
     if verb.is(WORKS_APP) {
-        let save = rest
+        return rest
             .windows(2)
             .any(|two| two[0].is(&["to"]) && orders_save(&two[1]));
-        return save || rest.iter().all(known);
     }
+    // "Write down the file" and "a note of the file" tell of it.
+    let tells_of = rest.first().is_some_and(|part| part.is(&["down"]))
+        || matches!(rest, [a, thing, _, _, ..] if a.is(&["a"]) && thing.is(&["note", "list"]));
     // "The note that is open", "what is in the note".
     let describes =
         |at: usize| rest[at].is(STATES) && at > 0 && rest[at - 1].is(&["that", "what", "which"]);
     (verb.is(PUTS) || verb.is(&["back", "set", "change"]))
+        && !tells_of
         && (0..rest.len()).all(|at| known(&rest[at]) || describes(at))
 }
 
