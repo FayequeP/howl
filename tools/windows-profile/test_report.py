@@ -202,6 +202,43 @@ class Restarts(unittest.TestCase):
         self.assertEqual(self.problems(trial(6000, 8000, state="after_idle"), measured=measured), [])
 
 
+class IdleRelease(unittest.TestCase):
+    """A restart after a long pause is after_idle only if the old process stayed until idle released it."""
+
+    def stopped(self, stop_after_use, hole=None):
+        stop = 3000 + stop_after_use
+        measured = session(seconds=340, model_from=500)
+        for sample in measured["samples"]:
+            at = sample["at_ms"]
+            if stop <= at < 330_500:
+                sample["roles"]["model"] = role(0, at, processes=0)
+        if hole:
+            measured["samples"] = [s for s in measured["samples"] if not hole[0] <= s["at_ms"] < hole[1]]
+        return measured
+
+    def problems(self, stop_after_use, **changes):
+        rows = [trial(0, 3000, state="cold"), trial(330_000, 332_000, state="after_idle", model_expected=True)]
+        return summarize([self.stopped(stop_after_use, **changes)], rows)["problems"]
+
+    def test_a_process_that_ended_soon_after_its_last_use_contradicts_after_idle(self):
+        self.assertEqual(
+            self.problems(30_000),
+            ["trial 2: marked after_idle, but the model stopped less than four minutes after its last use"],
+        )
+        self.assertEqual(self.problems(239_900), self.problems(30_000))
+
+    def test_a_process_that_ended_after_the_idle_floor_is_fine(self):
+        self.assertEqual(self.problems(240_000), [])
+        self.assertEqual(self.problems(300_000), [])
+
+    def test_a_sample_hole_through_the_release_is_not_evidence_of_an_early_exit(self):
+        self.assertEqual(self.problems(300_000, hole=(4000, 310_000)), [])
+
+    def test_after_idle_written_without_the_model_mark_is_judged_as_before(self):
+        rows = [trial(0, 3000, state="cold"), trial(330_000, 332_000, state="after_idle")]
+        self.assertEqual(summarize([self.stopped(30_000)], rows)["problems"], [])
+
+
 class RealLoads(unittest.TestCase):
     """The samples show when a model process ran, whatever the trial says."""
 

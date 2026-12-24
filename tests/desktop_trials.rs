@@ -1,0 +1,174 @@
+use howlpc::bench::desktop_tasks::{Attempt, Plan, Run, trials::trials};
+use serde_json::{Value, json};
+
+const SECOND: u64 = 1000;
+const START: u64 = 1_766_480_000_000;
+
+fn run(mode: &str) -> Run {
+    Run {
+        mode: mode.into(),
+        arm: "off".into(),
+        commit: "abc".into(),
+        cases: "cases".into(),
+        host: "test".into(),
+        model: None,
+        notes: None,
+        plan: None,
+    }
+}
+
+fn attempt(at: u64, cold: bool, loaded: Option<bool>, calls: Option<usize>) -> Attempt {
+    serde_json::from_value(json!({
+        "id": "contact-save", "split": "practice", "repeat": 1,
+        "before": {}, "after": {}, "used": null, "claim": "failed",
+        "message": "", "questions": [], "actions": [], "model_calls": calls,
+        "run_ms": SECOND, "ended_unix_ms": START + at * SECOND,
+        "cold": cold, "loaded": loaded, "howl_bytes": null, "model_bytes": null,
+        "leaks": [], "typed_checked": 0, "bystander_changed": false,
+        "front_kept": true, "new_windows": [], "setup_error": null
+    }))
+    .unwrap()
+}
+
+fn rows(run: &Run, attempts: &[Attempt], label: &str, controls: bool) -> Vec<Value> {
+    trials(run, attempts, label, controls)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn states(attempts: &[Attempt]) -> Vec<String> {
+    rows(&run("local"), attempts, "base-local", false)
+        .into_iter()
+        .map(|row| row["state"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_missing_request_count_is_unknown_and_does_not_use_up_the_cold_slot() {
+    let mut missing = attempt(10, true, Some(false), None);
+    missing.setup_error = Some("fixture read".into());
+    let next = attempt(20, true, Some(true), Some(1));
+    let got = rows(&run("local"), &[missing, next], "base-local", false);
+    assert_eq!(
+        got.iter()
+            .map(|row| row["state"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["unknown", "cold"]
+    );
+    assert_eq!(got[0]["ended_unix_ms"], Value::Null);
+    assert_eq!(
+        states(&[
+            attempt(10, true, Some(false), Some(0)),
+            attempt(20, true, Some(true), Some(1)),
+        ]),
+        ["no_model", "cold"]
+    );
+}
+
+#[test]
+fn a_missing_request_count_does_not_count_as_a_model_use() {
+    let got = states(&[
+        attempt(10, true, Some(true), Some(1)),
+        attempt(30, true, Some(false), None),
+        attempt(270, true, Some(true), Some(1)),
+    ]);
+    assert_eq!(got, ["cold", "unknown", "after_idle"]);
+}
+
+#[test]
+fn a_label_with_more_than_one_mode_is_refused() {
+    for (mode, label) in [
+        ("script", "script-rules"),
+        ("rules", "script-rules"),
+        ("script", "local-script-rules"),
+        ("rules", "local-script-rules"),
+        ("local", "local-script-rules"),
+    ] {
+        let got = trials(
+            &run(mode),
+            &[attempt(10, false, Some(true), Some(1))],
+            label,
+            false,
+        );
+        assert!(got.is_err(), "{mode} accepted {label}");
+    }
+    for (mode, label) in [
+        ("script", "base-script"),
+        ("rules", "base-rules"),
+        ("local", "base-local"),
+        ("local", "local-off"),
+    ] {
+        assert!(
+            trials(
+                &run(mode),
+                &[attempt(10, false, Some(true), Some(1))],
+                label,
+                false
+            )
+            .is_ok(),
+            "{mode} refused {label}"
+        );
+    }
+}
+
+#[test]
+fn an_answer_that_ended_unloaded_does_not_make_the_next_load_after_idle() {
+    let crashed = [
+        attempt(10, true, Some(true), Some(1)),
+        attempt(30, false, Some(false), Some(1)),
+        attempt(400, true, Some(true), Some(1)),
+    ];
+    assert_eq!(states(&crashed), ["cold", "warm", "unknown"]);
+    let kept = [
+        attempt(10, true, Some(true), Some(1)),
+        attempt(30, false, Some(true), Some(1)),
+        attempt(400, true, Some(true), Some(1)),
+    ];
+    assert_eq!(states(&kept), ["cold", "warm", "after_idle"]);
+}
+
+#[test]
+fn a_warm_model_request_moves_the_last_use_time() {
+    let got = states(&[
+        attempt(20, true, Some(true), Some(1)),
+        attempt(300, false, Some(true), Some(1)),
+        attempt(400, true, Some(true), Some(1)),
+    ]);
+    assert_eq!(got, ["cold", "warm", "unknown"]);
+}
+
+#[test]
+fn a_rules_only_attempt_while_loaded_does_not_move_the_last_use_time() {
+    let got = states(&[
+        attempt(20, true, Some(true), Some(1)),
+        attempt(200, false, Some(true), Some(0)),
+        attempt(400, true, Some(true), Some(1)),
+    ]);
+    assert_eq!(got, ["cold", "warm", "after_idle"]);
+}
+
+#[test]
+fn missing_controls_stay_out_of_the_tasks_export_and_tasks_out_of_controls() {
+    let mut planned = run("script");
+    planned.plan = Some(Plan {
+        only: "delete".into(),
+        repeats: 1,
+    });
+    let tasks = rows(&planned, &[], "base-script", false);
+    let controls = rows(&planned, &[], "base-script", true);
+    let task_cases: Vec<&str> = tasks
+        .iter()
+        .map(|row| row["case"].as_str().unwrap())
+        .collect();
+    let control_cases: Vec<&str> = controls
+        .iter()
+        .map(|row| row["case"].as_str().unwrap())
+        .collect();
+    assert_eq!(task_cases.len(), 2);
+    assert!(task_cases.contains(&"practice.contact-delete"));
+    assert!(task_cases.contains(&"held-out.contact-delete"));
+    assert!(task_cases.iter().all(|case| !case.starts_with("control.")));
+    assert_eq!(control_cases, ["control.delete-declined"]);
+}

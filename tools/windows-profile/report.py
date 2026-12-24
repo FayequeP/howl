@@ -11,6 +11,7 @@ FORMAT = 1
 STATES = ("cold", "warm", "after_idle", "no_model", "unknown", "idle")
 HOWL_ROLES = ("howl", "model")
 MEMORY = ("working_set", "private_working_set", "commit")
+IDLE_FLOOR_MS = 240_000
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
@@ -69,7 +70,24 @@ def runs(sample, *roles):
     return any(sample["roles"].get(role, {}).get("processes", 0) > 0 for role in roles)
 
 
-def measure(trial, sessions):
+def last_model_use(trial, session, trials, start):
+    """The end of the last model attempt before this trial, in session time."""
+    origin = session["started_unix_ms"]
+    session_end = session["samples"][-1]["at_ms"]
+    ends = []
+    for other in trials:
+        if other is trial or other["label"] != trial["label"]:
+            continue
+        if other.get("state") in ("idle", "no_model") or other.get("ended_unix_ms") is None:
+            continue
+        other_start = other.get("started_unix_ms", origin) - origin
+        other_end = other["ended_unix_ms"] - origin
+        if 0 <= other_start < other_end <= min(start, session_end):
+            ends.append(other_end)
+    return max(ends, default=None)
+
+
+def measure(trial, sessions, trials=()):
     """What the trial used, or None when that is unknown, and the problem with it."""
     if trial["ended_unix_ms"] is None:
         return None, "it has no time window"
@@ -80,10 +98,11 @@ def measure(trial, sessions):
         start = trial.get("started_unix_ms", origin) - origin
         end = trial["ended_unix_ms"] - origin
         if session["label"] == trial["label"] and 0 <= start < end <= samples[-1]["at_ms"]:
-            fitting.append((samples, start, end))
+            fitting.append((session, start, end))
     if len(fitting) > 1:
         return None, "more than one session with its label covers its window"
-    samples, start, end = fitting[0] if fitting else ([], 0, 0)
+    session, start, end = fitting[0] if fitting else (None, 0, 0)
+    samples = session["samples"] if session else []
     inside = [s for s in samples if start <= s["at_ms"] <= end]
     if not inside or samples[0]["at_ms"] > start:
         return None, "no session with its label sampled its whole window"
@@ -117,6 +136,22 @@ def measure(trial, sessions):
         problem = "marked no_model, but the model started in its window"
     if trial["state"] == "unknown":
         problem = "its model state is not known"
+    if (
+        problem is None
+        and trial["state"] == "after_idle"
+        and trial.get("model_expected")
+    ):
+        used_at = last_model_use(trial, session, trials, start)
+        if used_at is not None and start - used_at >= IDLE_FLOOR_MS:
+            gone = next(
+                (s["at_ms"] for s in samples if s["at_ms"] >= used_at and not runs(s, "model")),
+                None,
+            )
+            if gone is not None and gone < used_at + IDLE_FLOOR_MS:
+                problem = (
+                    "marked after_idle, but the model stopped less than four minutes "
+                    "after its last use"
+                )
     return measured, problem
 
 
@@ -139,7 +174,7 @@ def summarize(sessions, trials, baseline=None):
                 "so its trials may be matched to the wrong samples"
             )
     for number, trial in enumerate(trials, 1):
-        measured, problem = measure(trial, sessions)
+        measured, problem = measure(trial, sessions, trials)
         if problem:
             problems.append(f"trial {number}: {problem}")
         if trial["state"] == "idle":

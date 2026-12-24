@@ -65,8 +65,12 @@ rules-only and live-model runs different labels. For the 50-task suite,
 
 The report checks these labels only against when a model process ran. A `cold` or
 `after_idle` attempt must have one in its window, and a `no_model` attempt must not
-start one. If one is running when an attempt starts, it cannot tell `warm` from `after_idle`: older
-Howl builds unload the model but keep its process.
+start one. An `after_idle` attempt marked `model_expected` also needs the earlier
+model process to have stayed for at least four minutes after the last model attempt
+ended; a sample showing it gone sooner contradicts an idle release. A gap between
+samples is not evidence of an early exit. If a process is running when an attempt
+starts, the report cannot tell `warm` from `after_idle`: older Howl builds unload the
+model but keep its process.
 
 ## Report
 

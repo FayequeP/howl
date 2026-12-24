@@ -9,33 +9,36 @@ use serde_json::{Value, json};
 /// The model's state when each attempt of one run began, in the order they ran.
 #[derive(Default)]
 struct History {
-    /// When the model last took a request.
-    used: Option<u64>,
+    /// When the model last took a request, and whether it was loaded at that answer.
+    used: Option<(u64, bool)>,
 }
 
 impl History {
     fn state(&mut self, attempt: &Attempt) -> &'static str {
-        let (Some(ended), Some(loaded)) = (attempt.ended_unix_ms, attempt.loaded) else {
+        let (Some(ended), Some(loaded), Some(calls)) =
+            (attempt.ended_unix_ms, attempt.loaded, attempt.model_calls)
+        else {
             return "unknown";
         };
-        let asked = attempt.model_calls != Some(0);
+        let asked = calls > 0;
         if attempt.cold && !loaded && !asked {
             return "no_model";
         }
         let idle = self
             .used
-            .map(|used| ended.saturating_sub(attempt.run_ms).saturating_sub(used));
+            .map(|(used, _)| ended.saturating_sub(attempt.run_ms).saturating_sub(used));
+        let held = self.used.is_some_and(|(_, loaded)| loaded);
         if attempt.cold || asked {
-            self.used = Some(ended);
+            self.used = Some((ended, loaded));
         }
         // An attempt ends a little after its last request, from which the server counts.
         let released = IDLE_UNLOAD.as_millis() as u64 * 4 / 5;
         match idle {
             _ if !attempt.cold => "warm",
             None => "cold",
-            Some(idle) if idle >= released => "after_idle",
+            Some(idle) if idle >= released && held => "after_idle",
             // It stopped for another reason, such as a crash.
-            Some(_) => "unknown",
+            _ => "unknown",
         }
     }
 }
@@ -64,9 +67,13 @@ pub fn trials(
     label: &str,
     controls: bool,
 ) -> Result<String, String> {
-    if !label.split('-').any(|part| part == run.mode) {
+    let named: Vec<&str> = ["script", "rules", "local"]
+        .into_iter()
+        .filter(|mode| label.split('-').any(|part| part == *mode))
+        .collect();
+    if named != [run.mode.as_str()] {
         return Err(format!(
-            "the label must name the mode, such as baseline-{}: modes are never compared",
+            "the label must name exactly one mode, such as baseline-{}: modes are never compared",
             run.mode
         ));
     }
