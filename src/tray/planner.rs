@@ -13499,7 +13499,7 @@ mod tests {
             let missing = root.join("no-such-server");
             LocalModel::with_hooks(
                 LocalModelConfig::new(install.clone(), spec.clone()),
-                Box::new(move |_, _, _| {
+                Box::new(move |_, _| {
                     launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     std::process::Command::new(&missing)
                 }),

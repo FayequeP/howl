@@ -6,9 +6,7 @@ use howlpc::{
         LocalInstall, LocalModel, LocalModelConfig, LocalModelError, LocalSettings,
         LocalSettingsFile, Memory, ModelSpec,
         catalog::{DraftSpec, GIB, LFM3_1_7B_DFLASH2, RUNTIME_FILES},
-        server::{
-            API_KEY_ENV, Endpoint, Launch, MemoryProbe, PortPicker, SharedModel, llama_command,
-        },
+        server::{API_KEY_ENV, Launch, MemoryProbe, SharedModel, llama_command},
     },
     planner::{
         Boundaries, Clock, Limits, Model, ModelError, Outcome, Prompt, Stuck, Task,
@@ -22,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -122,24 +120,15 @@ impl Rig {
     }
 
     fn configured(&self, config: LocalModelConfig, mode: &str, free: u64) -> LocalModel {
-        self.configured_on(config, mode, free, None)
-    }
-
-    fn configured_on(
-        &self,
-        config: LocalModelConfig,
-        mode: &str,
-        free: u64,
-        port: Option<PortPicker>,
-    ) -> LocalModel {
         let mode = mode.to_owned();
         let requests = self.record("requests.jsonl");
         let starts = self.record("starts.txt");
         let slots = self.record("slots.txt");
         let arguments = self.record("arguments.txt");
         let low_memory = self.record("low-memory");
-        let launch: Launch = Box::new(move |installed, config, endpoint: Endpoint| {
-            let real = llama_command(installed, config, endpoint);
+        let decoy = self.record("decoy.txt");
+        let launch: Launch = Box::new(move |installed, config| {
+            let real = llama_command(installed, config);
             let args: Vec<_> = real.get_args().collect();
             let line = args
                 .iter()
@@ -152,6 +141,7 @@ impl Rig {
                 .position(|arg| *arg == "--slot-save-path")
                 .map(|index| args[index + 1].to_owned())
                 .unwrap();
+            let log = config.install.root.join("llama-server.log");
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -160,13 +150,14 @@ impl Rig {
                     "--nocapture",
                     "--test-threads=1",
                 ])
-                .env("FAKE_LLAMA_PORT", endpoint.port.to_string())
                 .env("FAKE_LLAMA_MODE", &mode)
                 .env("FAKE_LLAMA_ARGUMENTS", &line)
                 .env("FAKE_LLAMA_REQUESTS", &requests)
                 .env("FAKE_LLAMA_STARTS", &starts)
                 .env("FAKE_LLAMA_SLOTS", &slots)
-                .env("FAKE_LLAMA_STATE_DIR", state_dir);
+                .env("FAKE_LLAMA_STATE_DIR", state_dir)
+                .env("FAKE_LLAMA_LOG", log)
+                .env("FAKE_LLAMA_DECOY", &decoy);
             command
         });
         let memory: MemoryProbe = Box::new(move || {
@@ -175,10 +166,7 @@ impl Rig {
                 available: if low_memory.is_file() { GIB } else { free },
             })
         });
-        match port {
-            Some(port) => LocalModel::with_port_picker(config, launch, memory, port),
-            None => LocalModel::with_hooks(config, launch, memory),
-        }
+        LocalModel::with_hooks(config, launch, memory)
     }
 
     fn model(&self, mode: &str) -> LocalModel {
@@ -272,11 +260,8 @@ fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
     false
 }
 
-/// Tests in this binary start real local model server processes. The product picks a
-/// free port by binding and releasing it before the child starts, so two tests starting
-/// a server at the same time can receive the same port and one child then fails to bind
-/// (or a health check reaches the other test's server). Keep one server test running
-/// at a time.
+/// Tests in this binary start real local model server processes. Keep one
+/// server test running at a time so a run does not start many servers at once.
 static ONE_SERVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn one_server() -> std::sync::MutexGuard<'static, ()> {
@@ -528,6 +513,40 @@ fn proxy_variables_never_route_the_local_model_through_a_proxy() {
 }
 
 #[test]
+fn inherited_llama_log_settings_are_removed_from_the_server_environment() {
+    let _serial = one_server();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "a_server_starts_without_inherited_llama_log_settings",
+        "--exact",
+        "--test-threads=1",
+    ]);
+    for (name, value) in [
+        ("LLAMA_ARG_LOG_VERBOSITY", "1"),
+        ("llama_arg_log_jsonl", "1"),
+        ("LLAMA_ARG_LOG_FILE", "server-file.log"),
+        ("LLAMA_ARG_LOG_COLORS", "on"),
+        ("LLAMA_ARG_LOG_PREFIX", "1"),
+        ("LLAMA_ARG_LOG_TIMESTAMPS", "0"),
+    ] {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
+#[test]
+fn a_server_starts_without_inherited_llama_log_settings() {
+    let _serial = one_server();
+    let rig = Rig::new("clean-log-env").installed();
+    let mut model = rig.model("ok");
+    assert_eq!(reply(&mut model).unwrap(), REPLY.join("\n"));
+}
+
+#[test]
 fn dropping_the_model_stops_the_server() {
     let _serial = one_server();
     let rig = Rig::new("drop").installed();
@@ -638,232 +657,114 @@ fn a_server_that_exits_while_loading_is_reported_with_its_log() {
 }
 
 #[test]
-fn a_server_that_never_gets_healthy_times_out_and_is_stopped() {
+fn a_server_that_never_prints_the_listening_line_times_out_and_is_stopped() {
     let _serial = one_server();
-    let rig = Rig::new("unhealthy").installed();
-    let mut model = rig.model("never_healthy");
+    let rig = Rig::new("never-listening").installed();
+    let mut model = rig.model("never_listening");
     assert_eq!(
         model.start(),
         Err(LocalModelError::StartTimeout(Duration::from_secs(5)))
     );
+    assert!(!model.is_running());
     let port = rig.ports()[0];
     assert!(wait_until(|| !listening(port)));
 }
 
-/// A different program already listening on a port, answering as a
-/// llama-server would to a launch that does not hold its key: `/health` is
-/// public, everything else gets 401. With `props` it answers `/props` without
-/// checking a key, as a llama-server started without one does. It records
-/// request lines only, never headers or keys.
-struct StolenPort {
-    port: u16,
-    requests: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl StolenPort {
-    fn hold() -> Self {
-        Self::with_props(None)
-    }
-
-    fn answering_props(props: serde_json::Value) -> Self {
-        Self::with_props(Some(props.to_string()))
-    }
-
-    fn with_props(props: Option<String>) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&requests);
-        let done = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !done.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => serve_stolen(stream, &seen, props.as_deref()),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
+#[test]
+fn two_models_starting_at_once_from_one_install_folder_both_reply() {
+    let _serial = one_server();
+    let rig = Rig::new("two-models").installed();
+    let mut first = rig.model("ok");
+    let mut second = rig.model("ok");
+    let barrier = std::sync::Barrier::new(2);
+    let ((mut first, first_reply), (mut second, second_reply)) = thread::scope(|scope| {
+        let barrier = &barrier;
+        let one = scope.spawn(move || {
+            barrier.wait();
+            first.start().unwrap();
+            let reply = reply(&mut first);
+            (first, reply)
         });
-        Self {
-            port,
-            requests,
-            stop,
-            thread: Some(thread),
-        }
+        let two = scope.spawn(move || {
+            barrier.wait();
+            second.start().unwrap();
+            let reply = reply(&mut second);
+            (second, reply)
+        });
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    assert_eq!(first_reply.unwrap(), REPLY.join("\n"));
+    assert_eq!(second_reply.unwrap(), REPLY.join("\n"));
+    assert!(first.is_running() && second.is_running());
+    let mut ports = rig.ports();
+    let count = ports.len();
+    ports.sort_unstable();
+    ports.dedup();
+    assert_eq!(count, 2, "two servers started");
+    assert_eq!(ports.len(), 2, "each server got its own port: {ports:?}");
+    for port in &ports {
+        assert!(listening(*port), "server on {port} is up");
     }
-
-    fn requests(&self) -> Vec<String> {
-        self.requests.lock().unwrap().clone()
-    }
-}
-
-impl Drop for StolenPort {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn serve_stolen(mut stream: TcpStream, seen: &Arc<Mutex<Vec<String>>>, props: Option<&str>) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
-    }
-    let mut length = 0;
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header).unwrap_or(0) == 0 {
-            return;
-        }
-        let header = header.trim_end();
-        if header.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = header.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse().unwrap_or(0);
-        }
-    }
-    let mut body = vec![0; length];
-    if reader.read_exact(&mut body).is_err() {
-        return;
-    }
-    let request_line = request_line.trim_end().to_owned();
-    seen.lock().unwrap().push(request_line.clone());
-    let (status, body) = if request_line.starts_with("GET /health ") {
-        ("200 OK", r#"{"status":"ok"}"#)
-    } else if request_line.starts_with("GET /props ") {
-        match props {
-            Some(props) => ("200 OK", props),
-            None => (
-                "401 Unauthorized",
-                r#"{"error":{"message":"Invalid API Key","type":"authentication_error","code":401}}"#,
-            ),
-        }
-    } else {
-        (
-            "401 Unauthorized",
-            r#"{"error":{"message":"Invalid API Key","type":"authentication_error","code":401}}"#,
-        )
-    };
-    let _ = write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-}
-
-fn model_picking_ports(rig: &Rig, mode: &str, ports: Vec<u16>) -> LocalModel {
-    let config = rig.model(mode).config().clone();
-    let queue = Arc::new(Mutex::new(ports));
-    let pick = move || -> std::io::Result<u16> { Ok(queue.lock().unwrap().remove(0)) };
-    rig.configured_on(config, mode, 6 * GIB, Some(Box::new(pick)))
+    let arguments = rig.arguments();
+    assert_eq!(after(&arguments, "--port"), "0");
+    assert_eq!(after(&arguments, "--log-verbosity"), "3");
 }
 
 #[test]
-fn a_port_that_is_taken_is_retried_without_sending_a_model_request_to_the_other_listener() {
+fn a_port_mentioned_only_in_the_shared_log_is_never_used() {
     let _serial = one_server();
-    let rig = Rig::new("port-taken").installed();
-    let stolen = StolenPort::hold();
-    let occupied = stolen.port;
-    let free = {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let mut model = model_picking_ports(&rig, "ok", vec![occupied, occupied, free]);
-
-    assert_eq!(model.warm(&mut || true), Ok(true));
-
-    let seen = stolen.requests();
-    let sent: Vec<_> = seen
-        .iter()
-        .filter(|line| !line.starts_with("GET /props "))
-        .collect();
-    assert!(
-        sent.is_empty(),
-        "the other listener got requests besides readiness probes: {seen:?}"
-    );
-    assert_eq!(rig.ports(), [occupied, occupied, free]);
-    assert!(model.is_running());
-    let states = rig.states();
-    assert_eq!(states.len(), 1, "{states:?}");
+    let rig = Rig::new("log-port").installed();
+    let mut model = rig.model("log_only");
     assert_eq!(
-        rig.lines("slots.txt"),
-        ["prime".to_owned(), format!("save {}", states[0])]
+        model.start(),
+        Err(LocalModelError::StartTimeout(Duration::from_secs(5)))
     );
-}
-
-#[test]
-fn a_listener_that_does_not_require_a_key_is_not_trusted() {
-    let _serial = one_server();
-    let rig = Rig::new("port-open").installed();
-    let stolen = StolenPort::answering_props(serde_json::json!({
-        "model_path": LocalInstall::new(&rig.root).model_path(&TINY).to_string_lossy(),
-        "build_info": "b13335",
-        "is_sleeping": false,
-    }));
-    let occupied = stolen.port;
-    let free = {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let mut model = model_picking_ports(&rig, "ok", vec![occupied, free]);
-
-    assert_eq!(model.warm(&mut || true), Ok(true));
-
-    let seen = stolen.requests();
-    let sent: Vec<_> = seen
-        .iter()
-        .filter(|line| !line.starts_with("GET /props "))
-        .collect();
-    assert!(
-        sent.is_empty(),
-        "the other listener got requests besides readiness probes: {seen:?}"
-    );
-    assert_eq!(rig.ports(), [occupied, free]);
-}
-
-#[test]
-fn a_port_that_stays_taken_fails_after_three_attempts_without_a_model_request() {
-    let _serial = one_server();
-    let rig = Rig::new("port-given-up").installed();
-    let stolen = StolenPort::hold();
-    let occupied = stolen.port;
-    let mut model = model_picking_ports(&rig, "ok", vec![occupied; 3]);
-
-    let error = model.start().unwrap_err();
-
-    assert!(
-        matches!(&error, LocalModelError::Crashed(detail) if detail.contains("couldn't bind HTTP server socket")),
-        "{error:?}"
-    );
-    assert!(
-        error
-            .to_string()
-            .contains("the local model stopped unexpectedly")
-    );
-    let seen = stolen.requests();
-    let sent: Vec<_> = seen
-        .iter()
-        .filter(|line| !line.starts_with("GET /props "))
-        .collect();
-    assert!(
-        sent.is_empty(),
-        "the other listener got requests besides readiness probes: {seen:?}"
-    );
-    assert_eq!(rig.ports(), [occupied; 3]);
     assert!(!model.is_running());
+    let log = fs::read_to_string(rig.record("llama-server.log")).unwrap_or_default();
+    assert!(
+        log.contains("listening on http://127.0.0.1:"),
+        "the shared log names a listening address: {log:?}"
+    );
+    assert!(
+        rig.lines("decoy.txt").is_empty(),
+        "the log's port was never contacted"
+    );
+    let port = rig.ports()[0];
+    assert!(wait_until(|| !listening(port)), "the server is stopped");
+}
+
+#[test]
+fn a_wrong_address_or_port_zero_in_the_listening_line_is_refused() {
+    let _serial = one_server();
+    for mode in ["wrong_host", "port_zero"] {
+        let rig = Rig::new(&format!("bad-listening-{mode}")).installed();
+        let mut model = rig.model(mode);
+        match model.start() {
+            Err(LocalModelError::StartFailed(detail)) => {
+                assert!(detail.contains("listening on http://"), "{mode}: {detail}");
+            }
+            other => panic!("{mode}: {other:?}"),
+        }
+        assert!(!model.is_running());
+        let port = rig.ports()[0];
+        assert!(
+            wait_until(|| !listening(port)),
+            "{mode}: the server is stopped"
+        );
+    }
+}
+
+#[test]
+fn long_output_does_not_block_the_server() {
+    let _serial = one_server();
+    let rig = Rig::new("long-output").installed();
+    let mut model = rig.model("long_output");
+    model.start().unwrap();
+    assert!(model.is_running());
+    let port = rig.ports()[0];
+    assert!(listening(port));
+    assert_eq!(reply(&mut model).unwrap(), REPLY.join("\n"));
+    model.stop();
 }
 
 #[test]
@@ -1098,9 +999,9 @@ fn a_stop_while_the_files_are_checked_starts_no_server() {
     let (checking, launching) = (stop.clone(), launched.clone());
     let mut model = LocalModel::with_hooks(
         rig.pair("ok").config().clone(),
-        Box::new(move |installed, config, endpoint| {
+        Box::new(move |installed, config| {
             launching.store(true, Ordering::SeqCst);
-            llama_command(installed, config, endpoint)
+            llama_command(installed, config)
         }),
         Box::new(move || {
             checking.store(true, Ordering::SeqCst);
@@ -1211,25 +1112,45 @@ fn run_task(
 }
 
 /// The fake llama-server. Does nothing unless this binary was started by the
-/// tests above with FAKE_LLAMA_PORT set.
+/// tests above with FAKE_LLAMA_MODE set. Like llama-server asked for port 0,
+/// it binds a free port and reports it on stderr.
 #[test]
 fn fake_llama_server() {
-    let Ok(port) = std::env::var("FAKE_LLAMA_PORT") else {
+    let Ok(mode) = std::env::var("FAKE_LLAMA_MODE") else {
         return;
     };
-    let mode = std::env::var("FAKE_LLAMA_MODE").unwrap();
+    for (name, _) in std::env::vars_os() {
+        assert!(
+            !name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("LLAMA_ARG_LOG_"),
+            "inherited log setting {name:?} reached the fake server"
+        );
+    }
     let key = std::env::var(API_KEY_ENV).expect("the API key is passed in the environment");
     let requests = PathBuf::from(std::env::var("FAKE_LLAMA_REQUESTS").unwrap());
     let starts = PathBuf::from(std::env::var("FAKE_LLAMA_STARTS").unwrap());
     let slots = PathBuf::from(std::env::var("FAKE_LLAMA_SLOTS").unwrap());
     let state_dir = PathBuf::from(std::env::var("FAKE_LLAMA_STATE_DIR").unwrap());
+    let log_path = PathBuf::from(std::env::var("FAKE_LLAMA_LOG").unwrap());
+    let decoy_path = PathBuf::from(std::env::var("FAKE_LLAMA_DECOY").unwrap());
+    let arguments: Vec<String> = std::env::var("FAKE_LLAMA_ARGUMENTS")
+        .unwrap()
+        .split('\t')
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(after(&arguments, "--port"), "0");
+    assert_eq!(after(&arguments, "--log-verbosity"), "3");
     assert!(
         state_dir.is_dir(),
         "llama-server refuses a missing --slot-save-path"
     );
-    append(&starts, &port);
     SLEEPING.store(false, Ordering::SeqCst);
     PROPS_SILENT.store(false, Ordering::SeqCst);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    append(&starts, &port.to_string());
     if mode == "crash_on_start" {
         eprintln!("llama_model_load: error loading model\nmain: error: failed to load model");
         std::process::exit(3);
@@ -1238,15 +1159,40 @@ fn fake_llama_server() {
         thread::sleep(Duration::from_secs(60));
         std::process::exit(0);
     });
-    let started = Instant::now();
-    let port = port.parse::<u16>().unwrap();
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(listener) => listener,
-        Err(_) => {
-            eprintln!("couldn't bind HTTP server socket, hostname: 127.0.0.1, port: {port}");
-            std::process::exit(1);
-        }
-    };
+    match mode.as_str() {
+        "loading" => thread::sleep(Duration::from_millis(300)),
+        "slow_load" => thread::sleep(Duration::from_millis(1500)),
+        _ => {}
+    }
+    if mode == "log_only" {
+        let decoy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let decoy_port = decoy.local_addr().unwrap().port();
+        append(
+            &log_path,
+            &format!(
+                "0.00.000.001 I srv  server_on_li: listening on http://127.0.0.1:{decoy_port}"
+            ),
+        );
+        thread::spawn(move || {
+            for stream in decoy.incoming() {
+                let Ok(stream) = stream else { continue };
+                drop(stream);
+                append(&decoy_path, "contacted");
+            }
+        });
+        eprintln!("0.00.000.001 I srv  server_run_i: model loaded");
+    } else if mode == "long_output" {
+        write_long_output();
+        eprintln!("0.00.000.001 I srv  server_on_li: listening on http://127.0.0.1:{port}");
+    } else if mode == "never_listening" {
+        eprintln!("0.00.000.001 I srv  server_run_i: model loaded");
+    } else if mode == "wrong_host" {
+        eprintln!("0.00.000.001 I srv  server_on_li: listening on http://0.0.0.0:{port}");
+    } else if mode == "port_zero" {
+        eprintln!("0.00.000.001 I srv  server_on_li: listening on http://127.0.0.1:0");
+    } else {
+        eprintln!("0.00.000.001 I srv  server_on_li: listening on http://127.0.0.1:{port}");
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let mode = mode.clone();
@@ -1264,9 +1210,28 @@ fn fake_llama_server() {
                     slots: &slots,
                     state_dir: &state_dir,
                 },
-                started,
             )
         });
+    }
+}
+
+fn write_long_output() {
+    let line = "x".repeat(200);
+    {
+        let stderr = std::io::stderr();
+        let mut err = std::io::BufWriter::new(stderr.lock());
+        for _ in 0..1000 {
+            writeln!(err, "{line}").unwrap();
+        }
+        err.flush().unwrap();
+    }
+    {
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        for _ in 0..1000 {
+            writeln!(out, "{line}").unwrap();
+        }
+        out.flush().unwrap();
     }
 }
 
@@ -1276,7 +1241,9 @@ fn append(path: &Path, line: &str) {
         .append(true)
         .open(path)
         .unwrap();
-    writeln!(file, "{line}").unwrap();
+    let mut text = String::from(line);
+    text.push('\n');
+    file.write_all(text.as_bytes()).unwrap();
 }
 
 /// Whether the fake has unloaded its model as llama-server does after an idle
@@ -1292,7 +1259,7 @@ struct Records<'a> {
     state_dir: &'a Path,
 }
 
-fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, started: Instant) {
+fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>) {
     let requests = records.requests;
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
@@ -1323,27 +1290,8 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, sta
             body.len()
         );
     };
-    let loading = mode == "never_healthy"
-        || (mode == "loading" && started.elapsed() < Duration::from_millis(300))
-        || (mode == "slow_load" && started.elapsed() < Duration::from_millis(1500));
     if request_line.starts_with("GET /health ") {
-        if loading {
-            respond(
-                &mut stream,
-                "503 Service Unavailable",
-                r#"{"error":{"message":"Loading model"}}"#,
-            );
-        } else {
-            respond(&mut stream, "200 OK", r#"{"status":"ok"}"#);
-        }
-        return;
-    }
-    if loading {
-        respond(
-            &mut stream,
-            "503 Service Unavailable",
-            r#"{"error":{"message":"Loading model"}}"#,
-        );
+        respond(&mut stream, "200 OK", r#"{"status":"ok"}"#);
         return;
     }
     if authorization != format!("Bearer {key}") {
@@ -1449,6 +1397,9 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, sta
         }
         "slow" => thread::sleep(Duration::from_secs(5)),
         _ => {}
+    }
+    if mode == "long_output" {
+        write_long_output();
     }
     let _ = write!(
         stream,

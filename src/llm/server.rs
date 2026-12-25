@@ -13,9 +13,9 @@ use ring::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File},
-    io::{self, BufRead, BufReader, Read},
-    net::{Ipv4Addr, TcpListener},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::Ipv4Addr,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -30,11 +30,12 @@ pub const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// llama-server reads its API key from this variable, which keeps the key
 /// out of the process list.
 pub const API_KEY_ENV: &str = "LLAMA_API_KEY";
-const HEALTH_POLL: Duration = Duration::from_millis(100);
-/// How many ports a start tries when another process holds the chosen one.
-const START_ATTEMPTS: usize = 3;
-/// What llama-server logs and exits with when its port is already bound.
-const BIND_FAILURE: &str = "couldn't bind HTTP server socket";
+const START_POLL: Duration = Duration::from_millis(10);
+const LISTENING_PREFIX: &str = "listening on http://";
+const LISTENING_ADDRESS: &str = "127.0.0.1:";
+/// llama.cpp reads its log settings from these variables; they must not
+/// change the server's output away from the line Howl reads the port from.
+const LOG_ENV_PREFIX: &str = "LLAMA_ARG_LOG_";
 const LOCK_POLL: Duration = Duration::from_millis(50);
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 const LOG_FILE: &str = "llama-server.log";
@@ -54,7 +55,7 @@ pub struct LocalModelConfig {
     /// Context in tokens. The trial measured memory at 4096.
     pub context: u32,
     pub max_reply_tokens: u32,
-    /// How long the server may take to load the model and report healthy.
+    /// How long the server may take to load the model and report its address.
     pub start_timeout: Duration,
     /// How long one reply may take, prompt reading included. On an old
     /// laptop CPU the first reply of a task can take over a minute.
@@ -86,34 +87,24 @@ impl Default for LocalModelConfig {
     }
 }
 
-/// Where the server must listen. Its API key is passed in [`API_KEY_ENV`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Endpoint {
-    pub port: u16,
-}
-
 /// Builds the server command from an install. Tests swap in a fake server.
-pub type Launch = Box<dyn Fn(&Installed, &LocalModelConfig, Endpoint) -> Command + Send>;
+pub type Launch = Box<dyn Fn(&Installed, &LocalModelConfig) -> Command + Send>;
 pub type MemoryProbe = Box<dyn Fn() -> Option<Memory> + Send>;
-/// Picks the loopback port a new server listens on. Tests force collisions here.
-pub type PortPicker = Box<dyn Fn() -> io::Result<u16> + Send>;
 
 /// The llama-server command line: loopback only, offline, one slot, no web
-/// UI, no thinking, and weights left unrepacked to save memory. It skips
+/// UI, no thinking, and weights left unrepacked to save memory. The server
+/// binds its own free port and reports it on its output. It skips
 /// llama-server's empty warm-up run: Howl's first request, the system prompt's
 /// state or the prompt itself, follows at once. The model unloads after
 /// `idle_unload` without requests and reloads on the next.
-pub fn llama_command(
-    installed: &Installed,
-    config: &LocalModelConfig,
-    endpoint: Endpoint,
-) -> Command {
+pub fn llama_command(installed: &Installed, config: &LocalModelConfig) -> Command {
     let mut command = Command::new(&installed.server);
     command
         .arg("--model")
         .arg(&installed.model)
         .args(["--host", &HOST.to_string()])
-        .args(["--port", &endpoint.port.to_string()])
+        .args(["--port", "0"])
+        .args(["--log-verbosity", "3"])
         .args(["--ctx-size", &config.context.to_string()])
         .args(["--threads", &config.threads.to_string()])
         .args(["--parallel", "1"])
@@ -142,6 +133,12 @@ pub fn llama_command(
     command
 }
 
+#[derive(Default)]
+struct ServerOutput {
+    port: Option<u16>,
+    refused: Option<String>,
+}
+
 struct Server {
     child: Child,
     /// Kills the server when Howl exits in any way, even without unwinding.
@@ -149,6 +146,8 @@ struct Server {
     base: String,
     api_key: String,
     log: PathBuf,
+    output: Arc<Mutex<ServerOutput>>,
+    readers: Vec<JoinHandle<()>>,
     agent: Agent,
     installed: Installed,
     /// The saved state the slot holds, if it holds the system prompt's.
@@ -158,27 +157,6 @@ struct Server {
 }
 
 impl Server {
-    /// Whether `/props` answers this launch's key for the checked model and
-    /// runtime, and refuses a request that has no key. Another process on the
-    /// port neither holds the key nor is required to check one.
-    fn ready(&self) -> bool {
-        let model = self.installed.model.to_string_lossy();
-        let Some(props) = self.get("/props") else {
-            return false;
-        };
-        props["model_path"].as_str() == Some(model.as_ref())
-            && props["build_info"]
-                .as_str()
-                .is_some_and(|info| !info.is_empty())
-            && self.get_with_key("/props", None).is_none()
-    }
-
-    /// Whether the server exited because another process holds its port.
-    fn port_taken(&self, error: &LocalModelError) -> bool {
-        matches!(error, LocalModelError::Crashed(_))
-            && fs::read_to_string(&self.log).is_ok_and(|log| log.contains(BIND_FAILURE))
-    }
-
     /// Whether the server unloaded the model after its idle time, if it says.
     /// The question itself does not wake it.
     fn sleeping(&self) -> Option<bool> {
@@ -199,15 +177,9 @@ impl Server {
 
     /// The JSON the server answers a GET of `path` with, if it does.
     fn get(&self, path: &str) -> Option<Value> {
-        self.get_with_key(path, Some(&self.api_key))
-    }
-
-    fn get_with_key(&self, path: &str, key: Option<&str>) -> Option<Value> {
-        let mut request = self.agent.get(format!("{}{path}", self.base));
-        if let Some(key) = key {
-            request = request.header("Authorization", format!("Bearer {key}"));
-        }
-        request
+        self.agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.api_key))
             .config()
             .timeout_global(Some(Duration::from_secs(2)))
             .build()
@@ -267,11 +239,20 @@ impl Server {
         self.prompt_state = Some(file);
     }
 
+    fn finish_output(&mut self) {
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+
     /// Why the process is gone, if it is.
     fn exited(&mut self) -> Option<String> {
         match self.child.try_wait() {
             Ok(None) => None,
-            Ok(Some(status)) => Some(crash_detail(&status.to_string(), &self.log)),
+            Ok(Some(status)) => {
+                self.finish_output();
+                Some(crash_detail(&status.to_string(), &self.log))
+            }
             Err(err) => Some(err.to_string()),
         }
     }
@@ -292,6 +273,7 @@ impl Server {
     fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.finish_output();
     }
 }
 
@@ -360,6 +342,66 @@ fn crash_detail(status: &str, log: &PathBuf) -> String {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Listening {
+    None,
+    Port(u16),
+    Refused,
+}
+
+fn parse_listening(line: &str) -> Listening {
+    let Some((_, address)) = line.trim().split_once(LISTENING_PREFIX) else {
+        return Listening::None;
+    };
+    let Some(port) = address.strip_prefix(LISTENING_ADDRESS) else {
+        return Listening::Refused;
+    };
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Listening::Refused;
+    }
+    match port.parse::<u16>() {
+        Ok(port) if port != 0 => Listening::Port(port),
+        _ => Listening::Refused,
+    }
+}
+
+fn drain_output(pipe: impl Read, output: Arc<Mutex<ServerOutput>>, log: Arc<Mutex<File>>) {
+    let mut reader = BufReader::new(pipe);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        {
+            let mut file = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = file.write_all(&line);
+        }
+        let text = String::from_utf8_lossy(&line);
+        let listening = parse_listening(&text);
+        match listening {
+            Listening::None => {}
+            Listening::Port(port) => {
+                let mut state = output
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.port.is_none() && state.refused.is_none() {
+                    state.port = Some(port);
+                }
+            }
+            Listening::Refused => {
+                let mut state = output
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.refused.is_none() {
+                    state.refused = Some(text.trim().chars().take(300).collect());
+                }
+            }
+        }
+    }
+}
+
 /// A local model run by llama-server. It starts on the first reply (or on
 /// [`LocalModel::start`]), checks the install and free memory first, and
 /// stops when dropped. A crashed server is reported once and started again
@@ -368,7 +410,6 @@ pub struct LocalModel {
     config: LocalModelConfig,
     launch: Launch,
     memory: MemoryProbe,
-    port: PortPicker,
     server: Option<Server>,
 }
 
@@ -378,20 +419,10 @@ impl LocalModel {
     }
 
     pub fn with_hooks(config: LocalModelConfig, launch: Launch, memory: MemoryProbe) -> Self {
-        Self::with_port_picker(config, launch, memory, Box::new(free_port))
-    }
-
-    pub fn with_port_picker(
-        config: LocalModelConfig,
-        launch: Launch,
-        memory: MemoryProbe,
-        port: PortPicker,
-    ) -> Self {
         Self {
             config,
             launch,
             memory,
-            port,
             server: None,
         }
     }
@@ -423,9 +454,9 @@ impl LocalModel {
         self.server.as_ref().map(|server| server.child.id())
     }
 
-    /// Start the server and wait until it reports healthy. Does nothing if it
-    /// already runs, except that a pair whose server may have unloaded it is
-    /// started anew, so every load of a pair is checked.
+    /// Start the server and wait until it reports its listening address. Does
+    /// nothing if it already runs, except that a pair whose server may have
+    /// unloaded it is started anew, so every load of a pair is checked.
     pub fn start(&mut self) -> Result<(), LocalModelError> {
         self.start_if(&mut || true).map(drop)
     }
@@ -454,55 +485,57 @@ impl LocalModel {
         fs::create_dir_all(prompt_state_dir(&self.config))
             .map_err(|err| LocalModelError::Disk(err.to_string()))?;
         let log = self.config.install.root.join(LOG_FILE);
-        let mut attempt = 1;
-        loop {
-            let port =
-                (self.port)().map_err(|err| LocalModelError::StartFailed(err.to_string()))?;
-            let api_key = new_api_key()?;
-            let mut server = match self.start_server(&installed, port, api_key, &log, may_start)? {
-                Some(server) => server,
-                None => return Ok(false),
-            };
-            match wait_healthy(&mut server, self.config.start_timeout) {
-                Ok(()) => {
-                    if server.installed.draft.is_some() && !server.drafts() {
-                        return Err(LocalModelError::StartFailed(format!(
-                            "the llama.cpp runtime did not take the drafter of {}",
-                            self.config.model.name
-                        )));
-                    }
-                    self.server = Some(server);
-                    return Ok(true);
-                }
-                Err(error) if attempt < START_ATTEMPTS && server.port_taken(&error) => {
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
-            }
+        let api_key = new_api_key()?;
+        let mut server = match self.start_server(&installed, api_key, &log, may_start)? {
+            Some(server) => server,
+            None => return Ok(false),
+        };
+        wait_listening(&mut server, self.config.start_timeout)?;
+        if server.installed.draft.is_some() && !server.drafts() {
+            return Err(LocalModelError::StartFailed(format!(
+                "the llama.cpp runtime did not take the drafter of {}",
+                self.config.model.name
+            )));
         }
+        self.server = Some(server);
+        Ok(true)
     }
 
     fn start_server(
         &self,
         installed: &Installed,
-        port: u16,
         api_key: String,
         log: &Path,
         may_start: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Server>, LocalModelError> {
-        let log_file = File::create(log).map_err(|err| LocalModelError::Disk(err.to_string()))?;
-        let log_err = log_file
-            .try_clone()
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(log)
+            .map_err(|err| LocalModelError::Disk(err.to_string()))?;
+        let log_file = OpenOptions::new()
+            .append(true)
+            .open(log)
             .map_err(|err| LocalModelError::Disk(err.to_string()))?;
         if !may_start() {
             return Ok(None);
         }
-        let mut command = (self.launch)(installed, &self.config, Endpoint { port });
+        let mut command = (self.launch)(installed, &self.config);
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with(LOG_ENV_PREFIX)
+            {
+                command.env_remove(&name);
+            }
+        }
         command
             .env(API_KEY_ENV, &api_key)
             .stdin(Stdio::null())
-            .stdout(log_file)
-            .stderr(log_err);
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         hide_console_window(&mut command);
         let mut child = command
             .spawn()
@@ -517,6 +550,21 @@ impl LocalModel {
                 )));
             }
         };
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(LocalModelError::StartFailed(
+                "the server's output was not captured".into(),
+            ));
+        };
+        let output = Arc::new(Mutex::new(ServerOutput::default()));
+        let log_file = Arc::new(Mutex::new(log_file));
+        let stdout_output = Arc::clone(&output);
+        let stdout_log = Arc::clone(&log_file);
+        let stdout_reader = thread::spawn(move || drain_output(stdout, stdout_output, stdout_log));
+        let stderr_output = Arc::clone(&output);
+        let stderr_log = Arc::clone(&log_file);
+        let stderr_reader = thread::spawn(move || drain_output(stderr, stderr_output, stderr_log));
         let agent: Agent = Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
@@ -528,9 +576,11 @@ impl LocalModel {
         Ok(Some(Server {
             child,
             _job: job,
-            base: format!("http://{HOST}:{port}"),
+            base: String::new(),
             api_key,
             log: log.to_path_buf(),
+            output,
+            readers: vec![stdout_reader, stderr_reader],
             agent,
             installed: installed.clone(),
             prompt_state: None,
@@ -958,20 +1008,34 @@ fn is_timeout(error: &ureq::Error) -> bool {
     }
 }
 
-fn wait_healthy(server: &mut Server, limit: Duration) -> Result<(), LocalModelError> {
+fn wait_listening(server: &mut Server, limit: Duration) -> Result<(), LocalModelError> {
     let started = Instant::now();
     loop {
         if let Some(detail) = server.exited() {
             return Err(LocalModelError::Crashed(detail));
         }
-        if server.ready() {
+        let (port, refused) = {
+            let output = server
+                .output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (output.port, output.refused.clone())
+        };
+        if let Some(line) = refused {
+            server.stop();
+            return Err(LocalModelError::StartFailed(format!(
+                "the server reported an unusable listening address: {line}"
+            )));
+        }
+        if let Some(port) = port {
+            server.base = format!("http://{HOST}:{port}");
             return Ok(());
         }
         if started.elapsed() >= limit {
             server.stop();
             return Err(LocalModelError::StartTimeout(limit));
         }
-        thread::sleep(HEALTH_POLL);
+        thread::sleep(START_POLL);
     }
 }
 
@@ -1047,10 +1111,6 @@ mod job {
     }
 }
 
-fn free_port() -> io::Result<u16> {
-    Ok(TcpListener::bind((HOST, 0))?.local_addr()?.port())
-}
-
 fn new_api_key() -> Result<String, LocalModelError> {
     let mut bytes = [0u8; 16];
     SystemRandom::new()
@@ -1075,7 +1135,7 @@ mod tests {
             model: PathBuf::from("/llm/models/Qwen3.5-4B-Q3_K_M.gguf"),
             draft: None,
         };
-        let command = llama_command(&installed, &config(), Endpoint { port: 4321 });
+        let command = llama_command(&installed, &config());
         let args: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -1085,7 +1145,8 @@ mod tests {
             args[index + 1].clone()
         };
         assert_eq!(after("--host"), "127.0.0.1");
-        assert_eq!(after("--port"), "4321");
+        assert_eq!(after("--port"), "0");
+        assert_eq!(after("--log-verbosity"), "3");
         assert_eq!(after("--ctx-size"), "4096");
         assert_eq!(after("--model"), "/llm/models/Qwen3.5-4B-Q3_K_M.gguf");
         assert_eq!(after("--sleep-idle-seconds"), "300");
@@ -1117,6 +1178,37 @@ mod tests {
         assert_eq!(body["messages"][0]["content"], "sys");
         assert_eq!(body["messages"][1]["content"], "user");
         assert!(LocalModel::new(config()).follows_grammar());
+    }
+
+    #[test]
+    fn reads_the_listening_address_from_the_servers_output() {
+        assert_eq!(
+            parse_listening("listening on http://127.0.0.1:50031"),
+            Listening::Port(50031)
+        );
+        assert_eq!(
+            parse_listening(
+                "0.01.150.340 I srv  server_on_li: listening on http://127.0.0.1:50031\r"
+            ),
+            Listening::Port(50031)
+        );
+        assert_eq!(
+            parse_listening("listening on http://0.0.0.0:50031"),
+            Listening::Refused
+        );
+        assert_eq!(
+            parse_listening("listening on http://localhost:50031"),
+            Listening::Refused
+        );
+        assert_eq!(
+            parse_listening("listening on http://127.0.0.1:0"),
+            Listening::Refused
+        );
+        assert_eq!(
+            parse_listening("listening on http://127.0.0.1:50031 extra"),
+            Listening::Refused
+        );
+        assert_eq!(parse_listening("model loaded"), Listening::None);
     }
 
     #[test]
