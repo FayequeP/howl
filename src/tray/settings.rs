@@ -4,7 +4,8 @@ use crate::jobs::JobLimits;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -57,13 +58,21 @@ fn limit_from_file(value: Option<&Value>, default: u32) -> u32 {
     }
 }
 
-/// Read the file as UTF-8 and a JSON value first (ignoring a byte order mark some
-/// editors write) and then as settings, so a repeated top-level key keeps the other
-/// fields.
+/// Read the file as UTF-8 settings directly first (ignoring a byte order mark some
+/// editors write), then as a JSON value when that fails, so a repeated top-level key
+/// keeps the other fields. Only a JSON object at the top level is settings.
 fn parse_settings(bytes: &[u8]) -> Option<Settings> {
     let text = std::str::from_utf8(bytes).ok()?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.trim_start().starts_with('{')
+        && let Ok(settings) = serde_json::from_str(text)
+    {
+        return Some(settings);
+    }
     let value: Value = serde_json::from_str(text).ok()?;
+    if !value.is_object() {
+        return None;
+    }
     serde_json::from_value(value).ok()
 }
 
@@ -73,6 +82,52 @@ fn damaged_copy_path(path: &Path) -> PathBuf {
     let mut copy = path.as_os_str().to_os_string();
     copy.push(".damaged");
     PathBuf::from(copy)
+}
+
+/// Keep the damaged settings at `copy` only if that name is free, so an older copy
+/// is never replaced and a link of that name is never written through.
+fn keep_damaged_copy(copy: &Path, existing: &[u8]) -> io::Result<()> {
+    let file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(copy)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let name = copy
+                .file_name()
+                .unwrap_or(copy.as_os_str())
+                .to_string_lossy();
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "An older damaged copy named {name} is in the way, so the settings were left unchanged; move it to let Howl save again."
+                ),
+            ));
+        }
+        Err(error) => return Err(copy_error(error)),
+    };
+    write_damaged_copy(file, copy, existing).map_err(copy_error)
+}
+
+fn copy_error(error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "Could not keep a copy of the damaged settings file, so it was left unchanged: {error}"
+        ),
+    )
+}
+
+/// Write a copy this call created, removing it on failure so a partial copy does not
+/// block later saves.
+fn write_damaged_copy(mut writer: impl Write, copy: &Path, existing: &[u8]) -> io::Result<()> {
+    if let Err(error) = writer.write_all(existing) {
+        drop(writer);
+        let _ = fs::remove_file(copy);
+        return Err(error);
+    }
+    Ok(())
 }
 
 impl Settings {
@@ -102,15 +157,7 @@ impl Settings {
         match fs::read(path) {
             Ok(existing) => {
                 if parse_settings(&existing).is_none() {
-                    let copy = damaged_copy_path(path);
-                    fs::write(&copy, existing).map_err(|error| {
-                        io::Error::new(
-                            error.kind(),
-                            format!(
-                                "Could not keep a copy of the damaged settings file, so it was left unchanged: {error}"
-                            ),
-                        )
-                    })?;
+                    keep_damaged_copy(&damaged_copy_path(path), &existing)?;
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -467,6 +514,181 @@ mod tests {
             assert!(!folder.join("settings.json.damaged").exists());
             fs::remove_dir_all(&folder).unwrap();
         }
+    }
+
+    #[test]
+    fn an_unused_value_keeps_the_job_limits_howl_reads() {
+        let input = r#"{"job_limits":{"steps":2,"minutes":3},"extra":1e400}"#;
+        for (label, text) in [
+            ("plain", input.to_string()),
+            ("byte order mark", format!("\u{feff}{input}")),
+        ] {
+            let path = scratch();
+            fs::write(&path, text).unwrap();
+            let loaded = Settings::load_at(&path);
+            assert_eq!(
+                loaded.job_limits,
+                JobLimits {
+                    steps: 2,
+                    minutes: 3,
+                },
+                "{label}: the limits Howl reads are kept"
+            );
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_non_object_top_level_is_damaged() {
+        for (label, input) in [
+            ("array", "[true]".to_string()),
+            ("array with byte order mark", "\u{feff}[true]".to_string()),
+            (
+                "array of settings",
+                r#"[true,{"steps":2,"minutes":3}]"#.to_string(),
+            ),
+        ] {
+            let folder = settings_folder();
+            let path = folder.join("settings.json");
+            let copy = folder.join("settings.json.damaged");
+            fs::write(&path, &input).unwrap();
+            assert_eq!(
+                Settings::load_at(&path),
+                Settings::default(),
+                "{label}: only an object is settings"
+            );
+            let mut settings = Settings::load_at(&path);
+            settings.hands_free = true;
+            settings.save_at(&path).unwrap();
+            assert_eq!(
+                fs::read_to_string(&copy).unwrap(),
+                input,
+                "{label}: the damaged file is kept"
+            );
+            assert_eq!(
+                Settings::load_at(&path),
+                Settings {
+                    hands_free: true,
+                    ..Settings::default()
+                },
+                "{label}: the save is as usual"
+            );
+            fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_older_damaged_copy_is_left_in_the_way() {
+        let folder = settings_folder();
+        let path = folder.join("settings.json");
+        let copy = folder.join("settings.json.damaged");
+        fs::write(&path, "not json").unwrap();
+        fs::write(&copy, "older copy").unwrap();
+        let mut settings = Settings::load_at(&path);
+        settings.hands_free = true;
+        let error = settings.save_at(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert_eq!(
+            error.to_string(),
+            "An older damaged copy named settings.json.damaged is in the way, so the settings were left unchanged; move it to let Howl save again."
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "not json",
+            "the original stays"
+        );
+        assert_eq!(
+            fs::read_to_string(&copy).unwrap(),
+            "older copy",
+            "the older copy stays"
+        );
+        // Moving the older copy lets the next save keep the damaged settings.
+        fs::remove_file(&copy).unwrap();
+        settings.save_at(&path).unwrap();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "not json");
+        assert_eq!(Settings::load_at(&path), settings);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_link_at_the_damaged_copy_name_is_not_written_through() {
+        let folder = settings_folder();
+        let path = folder.join("settings.json");
+        let copy = folder.join("settings.json.damaged");
+        let target = folder.join("elsewhere.txt");
+        fs::write(&path, "not json").unwrap();
+        fs::write(&target, "keep me").unwrap();
+        fs::hard_link(&target, &copy).unwrap();
+        let mut settings = Settings::load_at(&path);
+        settings.hands_free = true;
+        let error = settings.save_at(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "keep me",
+            "the link target is not written"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "keep me");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_at_the_damaged_copy_name_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let folder = settings_folder();
+        let path = folder.join("settings.json");
+        let copy = folder.join("settings.json.damaged");
+        let target = folder.join("elsewhere.txt");
+        fs::write(&path, "not json").unwrap();
+        symlink(&target, &copy).unwrap();
+        let mut settings = Settings::load_at(&path);
+        settings.hands_free = true;
+        let error = settings.save_at(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert!(!target.exists(), "the link target is not created");
+        assert!(
+            fs::symlink_metadata(&copy)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link stays"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_failed_copy_write_removes_the_partial_copy() {
+        struct StopHalfway(fs::File);
+        impl io::Write for StopHalfway {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.write_all(&buf[..buf.len().min(4)])?;
+                Err(io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        let folder = settings_folder();
+        let path = folder.join("settings.json");
+        let copy = folder.join("settings.json.damaged");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&copy)
+            .unwrap();
+        let error = write_damaged_copy(StopHalfway(file), &copy, b"not json").unwrap_err();
+        assert_eq!(error.to_string(), "disk full");
+        assert!(!copy.exists(), "the partial copy is removed");
+        // The removed partial copy does not block the next save from keeping one.
+        fs::write(&path, "not json").unwrap();
+        let mut settings = Settings::load_at(&path);
+        settings.hands_free = true;
+        settings.save_at(&path).unwrap();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "not json");
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
