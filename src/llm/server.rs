@@ -38,6 +38,8 @@ const LISTENING_ADDRESS: &str = "127.0.0.1:";
 const LOG_ENV_PREFIX: &str = "LLAMA_ARG_LOG_";
 const LOCK_POLL: Duration = Duration::from_millis(50);
 const EXIT_GRACE: Duration = Duration::from_secs(1);
+/// How long stopping or a crash waits for the server's output readers.
+const OUTPUT_GRACE: Duration = Duration::from_millis(500);
 const LOG_FILE: &str = "llama-server.log";
 /// How long the model, and the tray's voice recogniser, stay loaded after
 /// their last use.
@@ -133,10 +135,12 @@ pub fn llama_command(installed: &Installed, config: &LocalModelConfig) -> Comman
     command
 }
 
-#[derive(Default)]
 struct ServerOutput {
     port: Option<u16>,
     refused: Option<String>,
+    /// Closed once the readers are left behind, so they cannot write into the
+    /// log of a later start.
+    log: Option<File>,
 }
 
 struct Server {
@@ -240,8 +244,26 @@ impl Server {
     }
 
     fn finish_output(&mut self) {
+        let deadline = Instant::now() + OUTPUT_GRACE;
+        loop {
+            if self.readers.iter().all(JoinHandle::is_finished) {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let mut output = self
+                    .output
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                output.log = None;
+                break;
+            }
+            thread::sleep((deadline - now).min(Duration::from_millis(5)));
+        }
         for reader in self.readers.drain(..) {
-            let _ = reader.join();
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
         }
     }
 
@@ -365,7 +387,7 @@ fn parse_listening(line: &str) -> Listening {
     }
 }
 
-fn drain_output(pipe: impl Read, output: Arc<Mutex<ServerOutput>>, log: Arc<Mutex<File>>) {
+fn drain_output(pipe: impl Read, output: Arc<Mutex<ServerOutput>>) {
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();
     loop {
@@ -374,26 +396,23 @@ fn drain_output(pipe: impl Read, output: Arc<Mutex<ServerOutput>>, log: Arc<Mute
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        {
-            let mut file = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = file.write_all(&line);
-        }
         let text = String::from_utf8_lossy(&line);
         let listening = parse_listening(&text);
+        let mut state = output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(log) = &mut state.log else {
+            continue;
+        };
+        let _ = log.write_all(&line);
         match listening {
             Listening::None => {}
             Listening::Port(port) => {
-                let mut state = output
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if state.port.is_none() && state.refused.is_none() {
                     state.port = Some(port);
                 }
             }
             Listening::Refused => {
-                let mut state = output
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if state.refused.is_none() {
                     state.refused = Some(text.trim().chars().take(300).collect());
                 }
@@ -557,14 +576,15 @@ impl LocalModel {
                 "the server's output was not captured".into(),
             ));
         };
-        let output = Arc::new(Mutex::new(ServerOutput::default()));
-        let log_file = Arc::new(Mutex::new(log_file));
+        let output = Arc::new(Mutex::new(ServerOutput {
+            port: None,
+            refused: None,
+            log: Some(log_file),
+        }));
         let stdout_output = Arc::clone(&output);
-        let stdout_log = Arc::clone(&log_file);
-        let stdout_reader = thread::spawn(move || drain_output(stdout, stdout_output, stdout_log));
+        let stdout_reader = thread::spawn(move || drain_output(stdout, stdout_output));
         let stderr_output = Arc::clone(&output);
-        let stderr_log = Arc::clone(&log_file);
-        let stderr_reader = thread::spawn(move || drain_output(stderr, stderr_output, stderr_log));
+        let stderr_reader = thread::spawn(move || drain_output(stderr, stderr_output));
         let agent: Agent = Agent::config_builder()
             .proxy(None)
             .max_redirects(0)

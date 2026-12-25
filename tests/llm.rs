@@ -18,7 +18,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -59,6 +59,10 @@ const REPLY: [&str; 3] = [
 /// How soon the server may unload the model in mode "late_sleep", where
 /// `/props` still says it is awake: it slept just after it was asked.
 const LATE_SLEEP: Duration = Duration::from_secs(5);
+/// A line a holder child writes after the server it belonged to is gone.
+const LATE_OUTPUT: &str = "late output from the stopped server";
+/// How long the fake server's holder child keeps the output pipes open.
+const HOLD_OUTPUT: Duration = Duration::from_secs(5);
 
 struct Rig {
     root: PathBuf,
@@ -127,6 +131,10 @@ impl Rig {
         let arguments = self.record("arguments.txt");
         let low_memory = self.record("low-memory");
         let decoy = self.record("decoy.txt");
+        let holder_ready = self.record("holder-ready");
+        let holder_trigger = self.record("holder-trigger");
+        let holder_done = self.record("holder-done");
+        let crash_trigger = self.record("crash-trigger");
         let launch: Launch = Box::new(move |installed, config| {
             let real = llama_command(installed, config);
             let args: Vec<_> = real.get_args().collect();
@@ -157,7 +165,11 @@ impl Rig {
                 .env("FAKE_LLAMA_SLOTS", &slots)
                 .env("FAKE_LLAMA_STATE_DIR", state_dir)
                 .env("FAKE_LLAMA_LOG", log)
-                .env("FAKE_LLAMA_DECOY", &decoy);
+                .env("FAKE_LLAMA_DECOY", &decoy)
+                .env("FAKE_LLAMA_HOLDER_READY", &holder_ready)
+                .env("FAKE_LLAMA_HOLDER_TRIGGER", &holder_trigger)
+                .env("FAKE_LLAMA_HOLDER_DONE", &holder_done)
+                .env("FAKE_LLAMA_CRASH_TRIGGER", &crash_trigger);
             command
         });
         let memory: MemoryProbe = Box::new(move || {
@@ -648,12 +660,100 @@ fn a_server_that_exits_while_loading_is_reported_with_its_log() {
     let mut model = rig.model("crash_on_start");
     match model.start() {
         Err(LocalModelError::Crashed(detail)) => {
-            assert!(detail.contains("failed to load model"), "{detail}")
+            assert!(
+                detail.contains("llama_model_load: error loading model"),
+                "{detail}"
+            );
+            assert!(detail.contains("failed to load model"), "{detail}");
         }
         other => panic!("{other:?}"),
     }
     assert!(!model.is_running());
     assert_eq!(rig.ports().len(), 1, "the crash is not retried");
+}
+
+#[test]
+fn held_output_does_not_hold_up_stop_drop_or_a_crash() {
+    let _serial = one_server();
+    let limit = Duration::from_secs(3);
+    for action in ["stop", "drop"] {
+        let rig = Rig::new(&format!("held-{action}")).installed();
+        let mut model = rig.model("held_output");
+        model.start().unwrap();
+        let started = Instant::now();
+        if action == "stop" {
+            model.stop();
+            assert!(!model.is_running());
+        } else {
+            drop(model);
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < limit, "{action} waited {elapsed:?}");
+    }
+
+    let rig = Rig::new("held-crash").installed();
+    let mut model = rig.model("held_output_crash");
+    let started = Instant::now();
+    match model.start() {
+        Err(LocalModelError::Crashed(detail)) => {
+            assert!(
+                detail.contains("llama_model_load: error loading model"),
+                "{detail}"
+            );
+            assert!(detail.contains("failed to load model"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed < limit, "the crash waited {elapsed:?}");
+    assert!(!model.is_running());
+    assert_eq!(rig.ports().len(), 1);
+}
+
+#[test]
+fn a_crash_message_waits_for_the_servers_last_line() {
+    let _serial = one_server();
+    let rig = Rig::new("crash-partial").installed();
+    let mut model = rig.model("crash_on_start_held");
+    let started = Instant::now();
+    match model.start() {
+        Err(LocalModelError::Crashed(detail)) => {
+            assert!(
+                detail.contains("llama_model_load: error loading model"),
+                "{detail}"
+            );
+            assert!(detail.contains("failed to load model"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the crash waited {elapsed:?}"
+    );
+    assert!(!model.is_running());
+}
+
+#[test]
+fn a_reader_left_behind_does_not_write_into_a_later_start_log() {
+    let _serial = one_server();
+    let rig = Rig::new("late-output").installed();
+    let mut first = rig.model("held_output_crash_on_trigger");
+    first.start().unwrap();
+    fs::write(rig.record("crash-trigger"), b"crash").unwrap();
+    assert!(wait_until(|| !first.is_running()), "the first server died");
+
+    let mut second = rig.model("ok");
+    second.start().unwrap();
+    fs::write(rig.record("holder-trigger"), b"write").unwrap();
+    assert!(
+        wait_until(|| rig.record("holder-done").exists()),
+        "the holder wrote its late output"
+    );
+    let log = fs::read_to_string(rig.record("llama-server.log")).unwrap_or_default();
+    assert!(!log.contains(LATE_OUTPUT), "{log:?}");
+    second.stop();
+    drop(first);
 }
 
 #[test]
@@ -1151,6 +1251,23 @@ fn fake_llama_server() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     append(&starts, &port.to_string());
+    match mode.as_str() {
+        "held_output" => spawn_output_holder(&mode, HOLD_OUTPUT),
+        "held_output_crash" => {
+            spawn_output_holder(&mode, HOLD_OUTPUT);
+            eprintln!("llama_model_load: error loading model");
+            eprintln!("main: error: failed to load model");
+            std::process::exit(3);
+        }
+        "crash_on_start_held" => {
+            spawn_output_holder(&mode, Duration::from_millis(150));
+            eprint!("llama_model_load: error loading model\nmain: error: failed to load model");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+            std::process::exit(3);
+        }
+        "held_output_crash_on_trigger" => spawn_output_holder(&mode, HOLD_OUTPUT),
+        _ => {}
+    }
     if mode == "crash_on_start" {
         eprintln!("llama_model_load: error loading model\nmain: error: failed to load model");
         std::process::exit(3);
@@ -1193,6 +1310,14 @@ fn fake_llama_server() {
     } else {
         eprintln!("0.00.000.001 I srv  server_on_li: listening on http://127.0.0.1:{port}");
     }
+    if mode == "held_output_crash_on_trigger" {
+        let trigger = PathBuf::from(std::env::var("FAKE_LLAMA_CRASH_TRIGGER").unwrap());
+        let started = Instant::now();
+        while !trigger.exists() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        std::process::exit(3);
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let mode = mode.clone();
@@ -1213,6 +1338,72 @@ fn fake_llama_server() {
             )
         });
     }
+}
+
+/// Start a child that inherits this server's output pipes and keeps them
+/// open for `hold`, as another process holding the server's output would.
+fn spawn_output_holder(mode: &str, hold: Duration) {
+    let ready = PathBuf::from(std::env::var("FAKE_LLAMA_HOLDER_READY").unwrap());
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "holds_output_open",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FAKE_LLAMA_HOLD_READY", &ready)
+        .env("FAKE_LLAMA_HOLD_MS", hold.as_millis().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if mode == "held_output_crash_on_trigger" {
+        command
+            .env(
+                "FAKE_LLAMA_HOLD_TRIGGER",
+                std::env::var("FAKE_LLAMA_HOLDER_TRIGGER").unwrap(),
+            )
+            .env(
+                "FAKE_LLAMA_HOLD_DONE",
+                std::env::var("FAKE_LLAMA_HOLDER_DONE").unwrap(),
+            );
+    }
+    let holder = command.spawn().expect("the output holder starts");
+    assert!(wait_until(|| ready.exists()), "the holder is ready");
+    // The server exits while the holder still keeps its output open.
+    std::mem::forget(holder);
+}
+
+/// A child of the fake server that keeps its stdout and stderr open.
+#[test]
+fn holds_output_open() {
+    let Some(ready) = std::env::var_os("FAKE_LLAMA_HOLD_READY") else {
+        return;
+    };
+    fs::write(&ready, b"ready").unwrap();
+    if let Some(trigger) = std::env::var_os("FAKE_LLAMA_HOLD_TRIGGER") {
+        let started = Instant::now();
+        while !Path::new(&trigger).exists() && started.elapsed() < Duration::from_secs(8) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if Path::new(&trigger).exists() {
+            println!("{LATE_OUTPUT}");
+            eprintln!("{LATE_OUTPUT}");
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            thread::sleep(Duration::from_millis(200));
+            if let Some(done) = std::env::var_os("FAKE_LLAMA_HOLD_DONE") {
+                fs::write(done, b"done").unwrap();
+            }
+        }
+        std::process::exit(0);
+    }
+    let millis: u64 = std::env::var("FAKE_LLAMA_HOLD_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(5000);
+    thread::sleep(Duration::from_millis(millis));
+    std::process::exit(0);
 }
 
 fn write_long_output() {
