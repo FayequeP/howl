@@ -387,13 +387,7 @@ fn only_save_to_a_path_is_sent_to_save_as() {
         r"make sure this is saved to C:\w\june.txt",
         r"set the file name to C:\w\june.txt",
         r"store this note at C:\w\june.txt",
-        r"record that the photos are saved in C:\w\june.txt",
-        r"write My backup lives in C:\w\june.txt",
-        r"leave Sam a reminder to save it to C:\w\june.txt",
         r"save a note of the file at C:\w\june.txt",
-        r"save the file name C:\w\june.txt in the note",
-        r"use the file name C:\w\june.txt in the note as an example",
-        r"use the file name C:\w\june.txt as the first line of the note",
     ] {
         assert!(!explains_saving(request), "{request}");
         let ran = run(request, &[], &[Type(NOTE, JUNE)]);
@@ -402,6 +396,98 @@ fn only_save_to_a_path_is_sent_to_save_as() {
         assert_eq!(
             (ran.left(), ran.asked()),
             (left("", JUNE, 1), 0),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn plain_save_orders_with_a_copy_or_also_save_without_a_question() {
+    for (request, path) in [
+        (
+            r"save a copy of this file as C:\w\summary.txt",
+            r"C:\w\summary.txt",
+        ),
+        (r"also save this as C:\w\backup.txt", r"C:\w\backup.txt"),
+        (r"also save it to C:\w\june.txt", JUNE),
+        (r"save a copy of it as C:\w\june.txt", JUNE),
+        (r"store a copy of the note in C:\w\june.txt", JUNE),
+        (r"also save my document to C:\w\june.txt", JUNE),
+        (r"save a copy of this note to C:\w\june.txt", JUNE),
+    ] {
+        assert!(!explains_saving(request), "{request}");
+        let ran = run(request, &[], &[Type(NOTE, path)]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+        let ran = run(request, &[], &[Type(NAME, path), Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", path, 1), 0),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn a_plain_save_order_outside_the_closed_grammar_still_asks() {
+    for request in [
+        r"also save this as a reminder about C:\w\june.txt",
+        r"save a copy of this file as C:\w\june.txt or C:\w\july.txt",
+        r"I also saved this as C:\w\june.txt",
+        r"also save this as C:\w\june.txt because I need it",
+        r"also save this as C:\w\june.txt please",
+        r"save a copy of the it as C:\w\june.txt",
+        r"save the copy of this note as C:\w\june.txt",
+        r"save a copy of a note as C:\w\june.txt",
+        r"save also this as C:\w\june.txt",
+        r"please also save this as C:\w\june.txt",
+        r"also save this as C:\w\june.txt and close it",
+        r"also save this at C:\w\june.txt",
+        r"also store it into C:\w\june.txt",
+        r"save a copy of the open note to C:\w\june.txt",
+        r"save a copy this note to C:\w\june.txt",
+        r"also save this as C:\w\june.txt?",
+    ] {
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+    }
+}
+
+#[test]
+fn a_path_mentioned_only_never_saves_without_a_question() {
+    for request in [
+        r"record that the photos are saved in C:\w\june.txt",
+        r"write My backup lives in C:\w\june.txt",
+        r"leave Sam a reminder to save it to C:\w\june.txt",
+        r"save the file name C:\w\june.txt in the note",
+        r"use the file name C:\w\june.txt in the note as an example",
+        r"use the file name C:\w\june.txt as the first line of the note",
+        r"Add this line to the footer, Save location: C:\w\june.txt",
+        r"Write this field label, Save error in C:\w\june.txt",
+        r"save a bookmark for the report at C:\w\june.txt",
+        r#"save this note to C:\w\may.txt, copy "hello" to C:\w\june.txt"#,
+    ] {
+        assert!(!explains_saving(request), "{request}");
+        let ran = run(request, &[], &[Type(NOTE, JUNE)]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+    }
+    for request in [
+        r"actually leave a note about the file at C:\w\june.txt",
+        r"open C:\w\june.txt",
+        r"type C:\w\june.txt into the note",
+        r#"let's say it is saved in C:\w\june.txt"#,
+    ] {
+        let ran = run(request, &[], &[Type(NOTE, JUNE)]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left(JUNE, "", 0), 0),
+            "{request}"
+        );
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", JUNE, 0), 1),
             "{request}"
         );
     }
@@ -692,4 +778,244 @@ fn what_is_not_a_place_to_save_types_as_before() {
     }
     let ran = run("save my changes", &[], &[Save]);
     assert_eq!((ran.left(), ran.asked()), (left("", "", 1), 0));
+}
+
+#[test]
+fn a_quoted_phrase_around_a_path_asks_before_saving() {
+    let net = r"\\nas\t\june.txt";
+    for (request, target) in [
+        (format!(r#"save this to "not {net} but a local file""#), net),
+        (format!("save this to “not {net} but a local file”"), net),
+        (
+            r#"save it to "not C:\w\june.txt but july.txt""#.to_owned(),
+            JUNE,
+        ),
+        (
+            r#"save this as "the file next to C:\w\june.txt please""#.to_owned(),
+            JUNE,
+        ),
+        (
+            r#"save this to "the folder C:\w\june.txt holds""#.to_owned(),
+            JUNE,
+        ),
+    ] {
+        let held = run_on(&request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, target)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", target, 0), 1),
+            "holding {request}"
+        );
+        let typed = run(&request, &[], &[Type(NAME, target), Save]);
+        assert_eq!(
+            (typed.left(), typed.asked()),
+            (left("", "", 0), 1),
+            "typing {request}"
+        );
+    }
+}
+
+#[test]
+fn a_reminder_before_a_condition_asks_before_saving() {
+    let net = r"\\nas\team\june.txt";
+    for request in [
+        format!("don't forget to save this to {net} and please ask me first"),
+        format!("don't forget to save it to {net} and check with me before saving"),
+        format!(r#"don't forget to save this to "anything except {net}" and close it"#),
+    ] {
+        let held = run_on(&request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, net)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", net, 0), 1),
+            "holding {request}"
+        );
+        let typed = run(&request, &[], &[Type(NAME, net), Save]);
+        assert_eq!(
+            (typed.left(), typed.asked()),
+            (left("", "", 0), 1),
+            "typing {request}"
+        );
+    }
+    for request in [
+        format!("don't forget to save this to {net}"),
+        format!("dont forget to save it to {net}"),
+    ] {
+        let held = run_on(&request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, net)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", net, 1), 0),
+            "holding {request}"
+        );
+        let typed = run(&request, &[], &[Type(NAME, net), Save]);
+        assert_eq!(
+            (typed.left(), typed.asked()),
+            (left("", net, 1), 0),
+            "typing {request}"
+        );
+    }
+}
+
+#[test]
+fn a_quote_that_holds_more_than_the_path_asks_before_saving() {
+    let net = r"\\nas\team\june.txt";
+    for (request, target) in [
+        (format!(r#"save this to "not {net}""#), net),
+        (format!(r#"save this to "anything but {net}""#), net),
+        (
+            r#"save this to "somewhere other than C:\w\june.txt""#.to_owned(),
+            JUNE,
+        ),
+    ] {
+        let held = run_on(&request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, target)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", target, 0), 1),
+            "holding {request}"
+        );
+        let typed = run(&request, &[], &[Type(NAME, target), Save]);
+        assert_eq!(
+            (typed.left(), typed.asked()),
+            (left("", "", 0), 1),
+            "typing {request}"
+        );
+    }
+    for (request, target) in [
+        (format!(r#"save this to "{net}""#), net),
+        (format!(r#"save this to "{JUNE}""#), JUNE),
+    ] {
+        let held = run_on(&request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, target)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", target, 1), 0),
+            "holding {request}"
+        );
+        let typed = run(&request, &[], &[Type(NAME, target), Save]);
+        assert_eq!(
+            (typed.left(), typed.asked()),
+            (left("", target, 1), 0),
+            "typing {request}"
+        );
+    }
+}
+
+#[test]
+fn a_condition_after_the_path_asks_before_saving() {
+    let net = r"\\nas\t\june.txt";
+    for (request, target) in [
+        (
+            r#"save this to \\nas\t\june.txt, but ask "OK?" first"#.to_owned(),
+            net,
+        ),
+        (
+            "save this to \\\\nas\\t\\june.txt, but ask “OK?” first".to_owned(),
+            net,
+        ),
+        (
+            r#"save this to \\nas\t\june.txt, but ask " OK? " first"#.to_owned(),
+            net,
+        ),
+        (
+            r#"save this to \\nas\t\june.txt, only if I say "yes""#.to_owned(),
+            net,
+        ),
+        (
+            r#"save this to \\nas\t\june.txt only if I say "yes""#.to_owned(),
+            net,
+        ),
+        (
+            r#"save this to "\\nas\t\june.txt", but ask "OK?" first"#.to_owned(),
+            net,
+        ),
+        (r"save it to C:\w\june.txt but ask first".to_owned(), JUNE),
+        (
+            r"save this to C:\w\june.txt, but ask first".to_owned(),
+            JUNE,
+        ),
+        (
+            r"save this to C:\w\june.txt, only if I say yes".to_owned(),
+            JUNE,
+        ),
+        (
+            r#"save this to C:\w\june.txt and type "hello""#.to_owned(),
+            JUNE,
+        ),
+    ] {
+        let held = run_on(&request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, target)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", target, 0), 1),
+            "holding {request}"
+        );
+        let typed = run(&request, &[], &[Type(NAME, target), Save]);
+        assert_eq!(
+            (typed.left().2, typed.asked()),
+            (0, 1),
+            "typing {request}: {:?}",
+            typed.left()
+        );
+    }
+}
+
+#[test]
+fn a_mention_before_a_first_request_leaves_the_next_message_a_first_request() {
+    let order = r"save a copy of this file as C:\w\june.txt";
+    let ran = run(
+        r"open C:\w\may.txt",
+        &[(1, order)],
+        &[Type(NAME, JUNE), Save],
+    );
+    assert_eq!((ran.left(), ran.asked()), (left("", JUNE, 1), 0), "order");
+    let held = run_on(
+        r"open C:\w\may.txt",
+        &[(1, order)],
+        &[Save],
+        Approval::Declined,
+        |screen| screen.save_name(NAME).holding(NAME, JUNE),
+    );
+    assert_eq!(
+        (held.left(), held.asked()),
+        (left("", JUNE, 1), 0),
+        "holding order"
+    );
+    let note = run(
+        r"type C:\w\may.txt into the note",
+        &[(1, r"leave a note about C:\w\june.txt")],
+        &[Type(NOTE, JUNE), Type(NOTE, JUNE)],
+    );
+    assert_eq!((note.left(), note.asked()), (left(JUNE, "", 0), 0), "note");
+}
+
+#[test]
+fn save_to_or_save_as_a_path_saves_without_a_question() {
+    for request in [
+        r"Save to C:\w\june.txt",
+        r"Save as C:\w\june.txt",
+        r"Save as C:\w\june.txt.",
+    ] {
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", JUNE, 1), 0),
+            "{request}"
+        );
+        let held = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, JUNE)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", JUNE, 1), 0),
+            "holding {request}"
+        );
+    }
 }
