@@ -57,6 +57,24 @@ fn limit_from_file(value: Option<&Value>, default: u32) -> u32 {
     }
 }
 
+/// Read the file as UTF-8 and a JSON value first (ignoring a byte order mark some
+/// editors write) and then as settings, so a repeated top-level key keeps the other
+/// fields.
+fn parse_settings(bytes: &[u8]) -> Option<Settings> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let value: Value = serde_json::from_str(text).ok()?;
+    serde_json::from_value(value).ok()
+}
+
+/// The one fixed name beside the settings file where a damaged one is kept before
+/// its first save over.
+fn damaged_copy_path(path: &Path) -> PathBuf {
+    let mut copy = path.as_os_str().to_os_string();
+    copy.push(".damaged");
+    PathBuf::from(copy)
+}
+
 impl Settings {
     /// The saved settings, or the defaults on a fresh install or an unreadable file.
     pub fn load() -> Self {
@@ -64,25 +82,47 @@ impl Settings {
     }
 
     pub fn load_at(path: &Path) -> Self {
-        fs::read_to_string(path)
+        fs::read(path)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|bytes| parse_settings(&bytes))
             .unwrap_or_default()
     }
 
-    /// Saves the settings. A failure keeps the previous file and leaves the setting in
-    /// force for this run, which is not worth interrupting the user over.
-    pub fn save(&self) {
-        if let Some(path) = Self::path() {
-            let _ = self.save_at(&path);
-        }
+    /// Saves the settings, returning a plain error for the caller to show when the
+    /// previous file could not be read or its damaged copy could not be kept.
+    pub fn save(&self) -> io::Result<()> {
+        Self::path().map_or(Ok(()), |path| self.save_at(&path))
     }
 
     pub fn save_at(&self, path: &Path) -> io::Result<()> {
+        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        match fs::read(path) {
+            Ok(existing) => {
+                if parse_settings(&existing).is_none() {
+                    let copy = damaged_copy_path(path);
+                    fs::write(&copy, existing).map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!(
+                                "Could not keep a copy of the damaged settings file, so it was left unchanged: {error}"
+                            ),
+                        )
+                    })?;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Could not read the settings file before saving, so it was left unchanged: {error}"
+                    ),
+                ));
+            }
+        }
         fs::write(path, text)
     }
 
@@ -109,6 +149,19 @@ mod tests {
             "howl-settings-{}-{unique}.json",
             std::process::id()
         ))
+    }
+
+    /// A folder under the temp folder holding a real `settings.json`, so a kept copy
+    /// has the same name beside it as the tray's own file.
+    fn settings_folder() -> PathBuf {
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let folder = env::temp_dir().join(format!(
+            "howl-settings-folder-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
     }
 
     #[test]
@@ -330,5 +383,204 @@ mod tests {
         fs::write(&path, "not json").unwrap();
         assert_eq!(Settings::load_at(&path), Settings::default());
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_valid_file_with_a_byte_order_mark_loads_normally() {
+        let folder = settings_folder();
+        let path = folder.join("settings.json");
+        fs::write(
+            &path,
+            format!(
+                "\u{feff}{}",
+                r#"{"hands_free":true,"job_limits":{"steps":17,"minutes":19}}"#
+            ),
+        )
+        .unwrap();
+        let mut settings = Settings::load_at(&path);
+        assert_eq!(
+            settings,
+            Settings {
+                hands_free: true,
+                job_limits: JobLimits {
+                    steps: 17,
+                    minutes: 19,
+                },
+            }
+        );
+        // A toggle save keeps the limits and does not treat a valid file as damaged.
+        settings.hands_free = false;
+        settings.save_at(&path).unwrap();
+        let reloaded = Settings::load_at(&path);
+        assert!(!reloaded.hands_free);
+        assert_eq!(
+            reloaded.job_limits,
+            JobLimits {
+                steps: 17,
+                minutes: 19,
+            }
+        );
+        assert!(!folder.join("settings.json.damaged").exists());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_repeated_key_keeps_the_other_settings() {
+        for (input, hands_free) in [
+            (
+                r#"{"hands_free":true,"hands_free":false,"job_limits":{"steps":17,"minutes":19}}"#,
+                false,
+            ),
+            (
+                r#"{"hands_free":false,"hands_free":true,"job_limits":{"steps":17,"minutes":19}}"#,
+                true,
+            ),
+        ] {
+            let folder = settings_folder();
+            let path = folder.join("settings.json");
+            fs::write(&path, input).unwrap();
+            let mut settings = Settings::load_at(&path);
+            assert_eq!(
+                settings.hands_free, hands_free,
+                "{input}: the last value is kept"
+            );
+            assert_eq!(
+                settings.job_limits,
+                JobLimits {
+                    steps: 17,
+                    minutes: 19,
+                },
+                "{input}: the other settings are kept"
+            );
+            settings.hands_free = !hands_free;
+            settings.save_at(&path).unwrap();
+            let reloaded = Settings::load_at(&path);
+            assert_eq!(reloaded.hands_free, !hands_free, "{input}: toggle saved");
+            assert_eq!(
+                reloaded.job_limits,
+                JobLimits {
+                    steps: 17,
+                    minutes: 19,
+                },
+                "{input}: limits survive the save"
+            );
+            assert!(!folder.join("settings.json.damaged").exists());
+            fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_copied_once_before_its_first_save() {
+        let cases: &[&[u8]] = &[
+            br#"{"hands_free":1e400,"job_limits":{"steps":2,"minutes":3}}"#,
+            br#"{"hands_free":true,"job_limits":{"steps":2,"minutes":3}"#,
+            b"not json",
+            b"\xff\xfe{\x00",
+        ];
+        for input in cases {
+            let label = String::from_utf8_lossy(input);
+            let folder = settings_folder();
+            let path = folder.join("settings.json");
+            let copy = folder.join("settings.json.damaged");
+            fs::write(&path, input).unwrap();
+            let mut settings = Settings::load_at(&path);
+            assert_eq!(settings, Settings::default(), "{label}: runs on defaults");
+            // The tray loads, toggles hands-free, and saves what it holds.
+            settings.hands_free = true;
+            settings.save_at(&path).unwrap();
+            assert_eq!(
+                fs::read(&copy).unwrap(),
+                *input,
+                "{label}: the damaged file is kept beside it"
+            );
+            assert_eq!(
+                Settings::load_at(&path),
+                Settings {
+                    hands_free: true,
+                    ..Settings::default()
+                },
+                "{label}: the save is as usual"
+            );
+            // A later save is of a good file, so the kept copy stays as it was.
+            settings.hands_free = false;
+            settings.save_at(&path).unwrap();
+            assert_eq!(fs::read(&copy).unwrap(), *input);
+            assert!(!Settings::load_at(&path).hands_free);
+            fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_fails_the_save_with_a_plain_message() {
+        let folder = settings_folder();
+        let path = folder.join("settings.json");
+        // A directory at the settings path cannot be read or written as a file.
+        fs::create_dir_all(&path).unwrap();
+        let settings = Settings {
+            hands_free: true,
+            ..Settings::default()
+        };
+        let error = settings.save_at(&path).unwrap_err();
+        assert_ne!(
+            error.kind(),
+            std::io::ErrorKind::Other,
+            "the read error kind is kept: {error}"
+        );
+        assert!(
+            error.to_string().contains("left unchanged"),
+            "plain message, got: {error}"
+        );
+        assert!(path.is_dir(), "the original stays");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_file_never_turns_on_an_opt_in_setting() {
+        for input in [
+            r#"{"hands_free":true,"job_limits":{"steps":2,"minutes":3}"#,
+            r#"{"hands_free":true} trailing"#,
+            r#"{"hands_free":true,"job_limits":{"steps":1e400}}"#,
+        ] {
+            let folder = settings_folder();
+            let path = folder.join("settings.json");
+            fs::write(&path, input).unwrap();
+            let loaded = Settings::load_at(&path);
+            assert!(!loaded.hands_free, "{input}: hands-free stays off");
+            assert_eq!(
+                loaded.job_limits,
+                JobLimits::default(),
+                "{input}: the default limits are used"
+            );
+            fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_damaged_copy_fails_the_save_and_keeps_the_original() {
+        let folder = settings_folder();
+        let path = folder.join("settings.json");
+        let copy = folder.join("settings.json.damaged");
+        fs::write(&path, "not json").unwrap();
+        // A directory at the copy's fixed name cannot be written as a file.
+        fs::create_dir_all(&copy).unwrap();
+        let mut settings = Settings::load_at(&path);
+        settings.hands_free = true;
+        let error = settings.save_at(&path).unwrap_err();
+        assert_ne!(
+            error.kind(),
+            std::io::ErrorKind::Other,
+            "the copy error kind is kept: {error}"
+        );
+        assert!(
+            error.to_string().contains("left unchanged"),
+            "plain message, got: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "not json",
+            "the original stays"
+        );
+        assert_eq!(Settings::load_at(&path), Settings::default());
+        fs::remove_dir_all(&folder).unwrap();
     }
 }
