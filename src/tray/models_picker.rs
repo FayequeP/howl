@@ -5,7 +5,7 @@
 //! wins, then the local model, then Off.
 
 use howlpc::{
-    brain::models::ModelSettings,
+    brain::models::{ModelSettings, accepted_server, is_local_server_url},
     llm::{
         LocalSettings, ModelSpec,
         catalog::{CATALOG, KNOWN, RUNTIME_BYTES},
@@ -435,31 +435,22 @@ impl View {
 
     /// Where the picked entry sends what Howl asks it.
     pub fn where_line(&self) -> String {
-        let host = |address: &str| {
-            address
-                .split("://")
-                .nth(1)
-                .unwrap_or(address)
-                .split('/')
-                .next()
-                .unwrap_or(address)
-                .to_owned()
-        };
         match self.picked {
             Item::Local(_) => "Runs on this PC · nothing leaves the PC".to_owned(),
-            Item::LocalServer => format!(
-                "Sent to {} on this PC · nothing leaves the PC",
-                host(&self.address)
-            ),
-            Item::ChatGpt => "Sent to OpenAI · counts toward your ChatGPT plan".to_owned(),
-            Item::OpenAi => {
-                let host = host(&self.address);
-                if is_loopback(&self.address) {
-                    format!("Sent to {host} on this PC · nothing leaves the PC")
-                } else {
-                    format!("Sent to {host} with your key · its charges apply")
+            Item::LocalServer => match accepted_server(&self.address) {
+                Some(server) if is_local_server_url(&self.address) => {
+                    format!("Sent to {server} on this PC · nothing leaves the PC")
                 }
-            }
+                _ => "Howl only connects to a model server on this PC.".to_owned(),
+            },
+            Item::ChatGpt => "Sent to OpenAI · counts toward your ChatGPT plan".to_owned(),
+            Item::OpenAi => match accepted_server(&self.address) {
+                Some(server) if is_local_server_url(&self.address) => {
+                    format!("Sent to {server} on this PC · nothing leaves the PC")
+                }
+                Some(server) => format!("Sent to {server} with your key · its charges apply"),
+                None => "Enter an address Howl can use.".to_owned(),
+            },
             Item::Anthropic => "Sent to Anthropic with your key · its charges apply".to_owned(),
             Item::OpenCode => "Sent to OpenCode with your key · its charges apply".to_owned(),
             Item::Off => {
@@ -592,25 +583,7 @@ impl View {
     }
 }
 
-/// Whether `address` names this PC, as the models code reads it.
-fn is_loopback(address: &str) -> bool {
-    let host = address
-        .split("://")
-        .nth(1)
-        .unwrap_or(address)
-        .split('/')
-        .next()
-        .unwrap_or(address)
-        .split(':')
-        .next()
-        .unwrap_or(address);
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
+const LINK_ID: usize = 2120;
 
 /// The small text actions beside the primary button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -618,6 +591,23 @@ pub enum Secondary {
     ForgetKey,
     SignOut,
     WhatIsSent,
+}
+
+impl Secondary {
+    const ALL: [Self; 3] = [Self::ForgetKey, Self::SignOut, Self::WhatIsSent];
+
+    fn link_id(self) -> usize {
+        LINK_ID
+            + match self {
+                Self::ForgetKey => 0,
+                Self::SignOut => 1,
+                Self::WhatIsSent => 2,
+            }
+    }
+
+    fn from_link_id(id: usize) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.link_id() == id)
+    }
 }
 
 /// A text action as the window shows it.
@@ -649,6 +639,15 @@ impl View {
         });
         links
     }
+}
+
+/// The action a link button sends, if that action is still shown.
+fn link_click(view: &View, id: usize) -> Option<Secondary> {
+    let action = Secondary::from_link_id(id)?;
+    view.links()
+        .iter()
+        .any(|link| link.secondary == action)
+        .then_some(action)
 }
 
 /// A rectangle in physical pixels, in the picker's client area.
@@ -1296,6 +1295,143 @@ mod tests {
     }
 
     #[test]
+    fn every_link_sends_the_action_its_label_names() {
+        type LinkExpectation = (&'static str, Secondary);
+        let cases: [(&str, View, &[LinkExpectation]); 5] = [
+            (
+                "local model picked",
+                View {
+                    picked: Item::Local(CATALOG[0]),
+                    ..View::default()
+                },
+                &[("What is sent?", Secondary::WhatIsSent)],
+            ),
+            (
+                "OpenAI-compatible with a saved key",
+                View {
+                    picked: Item::OpenAi,
+                    saved_key: true,
+                    ..View::default()
+                },
+                &[
+                    ("Forget key", Secondary::ForgetKey),
+                    ("What is sent?", Secondary::WhatIsSent),
+                ],
+            ),
+            (
+                "Anthropic with a saved key",
+                View {
+                    picked: Item::Anthropic,
+                    saved_key: true,
+                    ..View::default()
+                },
+                &[
+                    ("Forget key", Secondary::ForgetKey),
+                    ("What is sent?", Secondary::WhatIsSent),
+                ],
+            ),
+            (
+                "OpenCode signed in",
+                View {
+                    picked: Item::OpenCode,
+                    opencode_signed_in: true,
+                    ..View::default()
+                },
+                &[
+                    ("Sign out", Secondary::SignOut),
+                    ("What is sent?", Secondary::WhatIsSent),
+                ],
+            ),
+            (
+                "provider without a saved key",
+                View {
+                    picked: Item::OpenAi,
+                    saved_key: false,
+                    ..View::default()
+                },
+                &[("What is sent?", Secondary::WhatIsSent)],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, view, expected) in cases {
+            let links = view.links();
+            let drawn: Vec<&str> = links.iter().map(|link| link.label.as_str()).collect();
+            let labels: Vec<&str> = expected.iter().map(|(label, _)| *label).collect();
+            assert_eq!(drawn, labels, "{name}: links drawn");
+            for (label, action) in expected {
+                let Some(link) = links.iter().find(|link| link.label == *label) else {
+                    wrong.push(format!("{name}: missing link {label:?}"));
+                    continue;
+                };
+                if link.secondary != *action {
+                    wrong.push(format!(
+                        "{name}: label {label:?} is bound to {:?}, expected {action:?}",
+                        link.secondary
+                    ));
+                    continue;
+                }
+                let sent = link_click(&view, link.secondary.link_id());
+                if sent != Some(*action) {
+                    wrong.push(format!(
+                        "{name}: clicking {label:?} (id {}) sends {sent:?}, expected {action:?}",
+                        link.secondary.link_id()
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "wrong link actions:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_link_action_no_longer_shown_ignores_clicks() {
+        let no_key = View {
+            picked: Item::OpenAi,
+            saved_key: false,
+            ..View::default()
+        };
+        assert_eq!(link_click(&no_key, Secondary::ForgetKey.link_id()), None);
+        assert_eq!(
+            link_click(&no_key, Secondary::WhatIsSent.link_id()),
+            Some(Secondary::WhatIsSent)
+        );
+        assert_eq!(link_click(&no_key, usize::MAX), None);
+
+        let signed_out = View {
+            picked: Item::OpenCode,
+            opencode_signed_in: false,
+            ..View::default()
+        };
+        assert_eq!(link_click(&signed_out, Secondary::SignOut.link_id()), None);
+    }
+
+    #[test]
+    fn held_what_is_sent_keeps_its_action_after_opencode_sign_in_completes() {
+        let before = View {
+            picked: Item::OpenCode,
+            opencode_signed_in: false,
+            ..View::default()
+        };
+        let held = before
+            .links()
+            .into_iter()
+            .find(|link| link.secondary == Secondary::WhatIsSent)
+            .expect("What is sent? is shown before signing in");
+        let after = View {
+            picked: Item::OpenCode,
+            opencode_signed_in: true,
+            ..before
+        };
+        assert_eq!(
+            link_click(&after, held.secondary.link_id()),
+            Some(Secondary::WhatIsSent)
+        );
+    }
+
+    #[test]
     fn no_button_is_shown_disabled() {
         let providers = [
             ModelSettings::Off,
@@ -1755,6 +1891,136 @@ mod tests {
     }
 
     #[test]
+    fn your_model_server_row_only_claims_this_pc_for_an_accepted_local_address() {
+        let cases = [
+            (
+                "http://remote.example/v1",
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "https://remote.example?key=abc",
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "https://bob:pa/ss@h.example",
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "https://localhost:1@remote.example/v1",
+                "Howl only connects to a model server on this PC.",
+            ),
+            ("", "Howl only connects to a model server on this PC."),
+            (
+                "127.0.0.1:11434/v1",
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "https://api.openai.com/v1",
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "http://127.0.0.1:11434/v1",
+                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "https://192.0.2.40/v1",
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "http://localhost:11434/v1",
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
+            ),
+        ];
+        for (address, expected) in cases {
+            let view = View {
+                picked: Item::LocalServer,
+                address: address.to_owned(),
+                ..View::default()
+            };
+            let line = view.where_line();
+            assert_eq!(line, expected, "address {address:?}");
+            assert!(!line.contains('@'), "{address:?}: {line}");
+            for secret in [
+                "localhost:1@",
+                "remote.example",
+                "bob:pa",
+                "ss@h.example",
+                "192.0.2.40",
+                "key=abc",
+                "?key",
+                "api.openai.com",
+            ] {
+                assert!(!line.contains(secret), "{secret:?} in {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn openai_row_only_claims_this_pc_for_an_accepted_local_address() {
+        let cases = [
+            ("http://remote.example/v1", "Enter an address Howl can use."),
+            (
+                "https://remote.example?key=abc",
+                "Enter an address Howl can use.",
+            ),
+            (
+                "https://bob:pa/ss@h.example",
+                "Sent to bob with your key · its charges apply",
+            ),
+            (
+                "https://localhost:1@remote.example/v1",
+                "Enter an address Howl can use.",
+            ),
+            ("", "Enter an address Howl can use."),
+            ("127.0.0.1:11434/v1", "Enter an address Howl can use."),
+            (
+                "https://api.openai.com/v1",
+                "Sent to api.openai.com with your key · its charges apply",
+            ),
+            (
+                "http://127.0.0.1:11434/v1",
+                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "https://192.0.2.40/v1",
+                "Sent to 192.0.2.40 with your key · its charges apply",
+            ),
+            (
+                "http://localhost:11434/v1",
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
+            ),
+        ];
+        for (address, expected) in cases {
+            let view = View {
+                picked: Item::OpenAi,
+                address: address.to_owned(),
+                ..View::default()
+            };
+            let line = view.where_line();
+            assert_eq!(line, expected, "address {address:?}");
+            assert!(!line.contains('@'), "{address:?}: {line}");
+            for secret in [
+                "localhost:1@",
+                "remote.example",
+                "bob:pa",
+                "ss@h.example",
+                "key=abc",
+                "?key",
+            ] {
+                assert!(!line.contains(secret), "{secret:?} in {line}");
+            }
+        }
+    }
+
+    #[test]
     fn a_pair_named_in_the_settings_file_is_in_use_but_never_offered() {
         let pair = KNOWN[CATALOG.len()];
         let mut view = View {
@@ -1992,7 +2258,6 @@ mod ui {
     const CLASS: PCWSTR = w!("HowlModelsPicker");
     const FIELD_ID: usize = 2101;
     const PRIMARY_ID: usize = 2110;
-    const LINK_ID: usize = 2120;
 
     // The brand palette (assets/brand/README.md), with the preview's neutrals.
     const INK: COLORREF = COLORREF(0x0022_1E1F);
@@ -2475,21 +2740,16 @@ mod ui {
                         picker.edits = edits;
                         picker.primary =
                             create_button(hwnd, instance, PRIMARY_ID, picker.fonts.button);
-                        let mut links = Vec::new();
-                        for (index, secondary) in [
-                            Secondary::ForgetKey,
-                            Secondary::SignOut,
-                            Secondary::WhatIsSent,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            links.push((
-                                secondary,
-                                create_button(hwnd, instance, LINK_ID + index, picker.fonts.button),
-                            ));
-                        }
-                        picker.links = links;
+                        let font = picker.fonts.button;
+                        picker.links = Secondary::ALL
+                            .into_iter()
+                            .map(|secondary| {
+                                (
+                                    secondary,
+                                    create_button(hwnd, instance, secondary.link_id(), font),
+                                )
+                            })
+                            .collect();
                     }
                 }
                 WM_SIZE => {
@@ -2639,11 +2899,8 @@ mod ui {
                                     .view
                                     .primary()
                                     .map(|primary| Event::Press(primary.press))
-                            } else if (LINK_ID..LINK_ID + 3).contains(&id) && code == BN_CLICKED {
-                                picker
-                                    .links
-                                    .get(id - LINK_ID)
-                                    .map(|(secondary, _)| Event::Secondary(*secondary))
+                            } else if code == BN_CLICKED {
+                                link_click(&picker.view, id).map(Event::Secondary)
                             } else {
                                 None
                             }
@@ -2880,8 +3137,13 @@ mod ui {
                         let _ = ShowWindow(self.primary, SW_HIDE);
                     }
                 }
-                for (index, link) in self.view.links().iter().enumerate() {
-                    if let Some((_, button)) = self.links.get(index) {
+                let links = self.view.links();
+                for link in &links {
+                    if let Some((_, button)) = self
+                        .links
+                        .iter()
+                        .find(|(action, _)| *action == link.secondary)
+                    {
                         let width =
                             measure(hdc, self.fonts.button, &link.label) + scale(self.dpi, 8);
                         MoveWindow(*button, left, link_top, width, link_height, true).ok();
@@ -2891,9 +3153,9 @@ mod ui {
                         left += width + scale(self.dpi, spacing.link_gap);
                     }
                 }
-                for (index, _) in self.links.iter().enumerate() {
-                    if index >= self.view.links().len() {
-                        let _ = ShowWindow(self.links[index].1, SW_HIDE);
+                for (action, button) in &self.links {
+                    if !links.iter().any(|link| link.secondary == *action) {
+                        let _ = ShowWindow(*button, SW_HIDE);
                     }
                 }
             }
