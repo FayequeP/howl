@@ -1,0 +1,43 @@
+name: Windows port 0 proof
+
+on:
+  push:
+    branches: [capy/windows-port0-proof]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download pinned b13335 runtime and Qwen3.5-2B model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path proof | Out-Null
+          curl.exe -fsSL -o proof/llama.zip "https://github.com/ggml-org/llama.cpp/releases/download/b13335/llama-b13335-bin-win-cpu-x64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "runtime download failed" }
+          $runtimeHash = (Get-FileHash proof/llama.zip -Algorithm SHA256).Hash.ToLower()
+          Write-Host "runtime sha256: $runtimeHash"
+          if ($runtimeHash -ne "aca0b3e0b4869932c8ff912c44b581c607361711c81a82dac134d93301b63c49") { throw "runtime checksum mismatch" }
+          Expand-Archive proof/llama.zip -DestinationPath proof/runtime -Force
+          curl.exe -fsSL -o proof/model.gguf "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
+          if ($LASTEXITCODE -ne 0) { throw "model download failed" }
+          $modelHash = (Get-FileHash proof/model.gguf -Algorithm SHA256).Hash.ToLower()
+          Write-Host "model sha256: $modelHash"
+          if ($modelHash -ne "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223") { throw "model checksum mismatch" }
+          $server = (Get-ChildItem proof/runtime -Recurse -Filter llama-server.exe | Select-Object -First 1).FullName
+          if (-not $server) { throw "llama-server.exe missing" }
+          Write-Host "server: $server"
+          python scripts/windows-port0-proof.py "$server" (Resolve-Path proof/model.gguf).Path proof/logs
+      - name: Upload proof logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-port0-proof-logs
+          path: proof/logs/*
+          if-no-files-found: warn
