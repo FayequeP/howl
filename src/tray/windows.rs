@@ -2566,10 +2566,15 @@ impl App {
             self.settings = Settings::load();
         }
         self.settings.hands_free = enabled;
-        if keep {
-            self.settings.save();
-        }
+        let save_error = if keep {
+            self.settings.save().err()
+        } else {
+            None
+        };
         self.mic_changed();
+        if let Some(error) = save_error {
+            self.tray_notice(&error.to_string());
+        }
     }
 
     /// The tray tip: Live's while it is on and listening, the microphone's otherwise.
