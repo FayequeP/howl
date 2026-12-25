@@ -774,6 +774,9 @@ fn clause_orders(said: &[Said], at: usize) -> bool {
     if numbers(&said[at]).len() != 1 {
         return false;
     }
+    if matches!(&said[at], Said::Quoted(words) if words.len() != 1) {
+        return false;
+    }
     let mut start = 0;
     while start < at && leads_first(&said[start]) {
         start += 1;
@@ -868,7 +871,17 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
     if plain_order(line, &paths[0]) {
         return true;
     }
-    let marked = marked(line, paths);
+    let mut marked = marked(line, paths);
+    for wish in [
+        "i want you to ",
+        "i need you to ",
+        "i'd like you to ",
+        "i would like you to ",
+        "don't forget to ",
+        "dont forget to ",
+    ] {
+        marked = marked.replace(wish, "");
+    }
     let mut ordered = false;
     let mut companion = false;
     for clause in clauses(&marked) {
@@ -979,12 +992,6 @@ fn marked(line: &str, paths: &[Found]) -> String {
         "i need to ",
         "i'd like to ",
         "i would like to ",
-        "i want you to ",
-        "i need you to ",
-        "i'd like you to ",
-        "i would like you to ",
-        "don't forget to ",
-        "dont forget to ",
     ] {
         marked = marked.replace(wish, "");
     }

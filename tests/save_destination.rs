@@ -817,6 +817,97 @@ fn a_quoted_phrase_around_a_path_asks_before_saving() {
 }
 
 #[test]
+fn a_reminder_before_a_condition_asks_before_saving() {
+    let net = r"\\nas\team\june.txt";
+    for request in [
+        format!("don't forget to save this to {net} and please ask me first"),
+        format!("don't forget to save it to {net} and check with me before saving"),
+        format!(r#"don't forget to save this to "anything except {net}" and close it"#),
+    ] {
+        let held = run_on(&request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, net)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", net, 0), 1),
+            "holding {request}"
+        );
+        let typed = run(&request, &[], &[Type(NAME, net), Save]);
+        assert_eq!(
+            (typed.left(), typed.asked()),
+            (left("", "", 0), 1),
+            "typing {request}"
+        );
+    }
+    for request in [
+        format!("don't forget to save this to {net}"),
+        format!("dont forget to save it to {net}"),
+    ] {
+        let held = run_on(&request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, net)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", net, 1), 0),
+            "holding {request}"
+        );
+        let typed = run(&request, &[], &[Type(NAME, net), Save]);
+        assert_eq!(
+            (typed.left(), typed.asked()),
+            (left("", net, 1), 0),
+            "typing {request}"
+        );
+    }
+}
+
+#[test]
+fn a_quote_that_holds_more_than_the_path_asks_before_saving() {
+    let net = r"\\nas\team\june.txt";
+    for (request, target) in [
+        (format!(r#"save this to "not {net}""#), net),
+        (format!(r#"save this to "anything but {net}""#), net),
+        (
+            r#"save this to "somewhere other than C:\w\june.txt""#.to_owned(),
+            JUNE,
+        ),
+    ] {
+        let held = run_on(&request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, target)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", target, 0), 1),
+            "holding {request}"
+        );
+        let typed = run(&request, &[], &[Type(NAME, target), Save]);
+        assert_eq!(
+            (typed.left(), typed.asked()),
+            (left("", "", 0), 1),
+            "typing {request}"
+        );
+    }
+    for (request, target) in [
+        (format!(r#"save this to "{net}""#), net),
+        (format!(r#"save this to "{JUNE}""#), JUNE),
+    ] {
+        let held = run_on(&request, &[], &[Save], Approval::Declined, |screen| {
+            screen.save_name(NAME).holding(NAME, target)
+        });
+        assert_eq!(
+            (held.left(), held.asked()),
+            (left("", target, 1), 0),
+            "holding {request}"
+        );
+        let typed = run(&request, &[], &[Type(NAME, target), Save]);
+        assert_eq!(
+            (typed.left(), typed.asked()),
+            (left("", target, 1), 0),
+            "typing {request}"
+        );
+    }
+}
+
+#[test]
 fn a_condition_after_the_path_asks_before_saving() {
     let net = r"\\nas\t\june.txt";
     for (request, target) in [
