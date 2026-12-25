@@ -262,7 +262,6 @@ fn password_fields_are_never_read_or_typed_into() {
 const DOCUMENT_FIXTURE: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $form = New-Object Windows.Forms.Form
-$form.Text = 'Howl document fixture'
 $empty = New-Object Windows.Forms.RichTextBox
 $empty.AccessibleName = 'Howl empty document'
 $empty.Dock = 'Top'
@@ -272,6 +271,7 @@ $filled.Text = 'Notes to keep'
 $filled.Dock = 'Bottom'
 $form.Controls.Add($empty)
 $form.Controls.Add($filled)
+$form.Add_Shown({ $form.Text = 'Howl document fixture' })
 [Windows.Forms.Application]::Run($form)
 "#;
 
