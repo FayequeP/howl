@@ -55,8 +55,7 @@ impl ModelSettings {
             }
             Self::Anthropic { model } | Self::OpenCode { model, .. } => model,
             Self::Local { url, model } => {
-                normalize_base(url)?;
-                if !is_loopback_url(url) {
+                if !is_local_server_url(url) {
                     return Err(ModelFailure::InvalidSettings);
                 }
                 model
@@ -235,4 +234,22 @@ pub(super) fn is_loopback_url(url: &str) -> bool {
         .trim_end_matches(']')
         .parse::<IpAddr>()
         .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The server and its port, if any, from an address `normalize_base`
+/// accepts, such as `127.0.0.1:11434`; `None` when Howl refuses the address.
+pub fn accepted_server(url: &str) -> Option<String> {
+    let base = normalize_base(url).ok()?;
+    let uri: Uri = base.parse().ok()?;
+    let host = uri.host()?;
+    Some(match uri.port_u16() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
+}
+
+/// Whether Howl accepts `url` as a model server on this PC: the address
+/// [`ModelSettings::Local`] validates and the picker may call local.
+pub fn is_local_server_url(url: &str) -> bool {
+    normalize_base(url).is_ok() && is_loopback_url(url)
 }

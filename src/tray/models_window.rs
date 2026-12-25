@@ -2,6 +2,7 @@
 //! with a model choice and its download. Nothing is switched on before the user has
 //! seen what leaves the PC, and every failure is shown in plain words.
 
+use crate::models_picker::{Item, View};
 use howlpc::{
     brain::{
         CredentialStore,
@@ -346,6 +347,19 @@ pub fn check(form: &Form, credentials: &CredentialStore) -> Result<Next, String>
         }
     }
     Ok(Next::Notice(models::privacy_notice(&settings)))
+}
+
+/// What "What is sent?" explains for the picked entry.
+pub fn what_is_sent(view: &View, form: &Form) -> String {
+    match view.picked {
+        Item::Off | Item::Local(_) => view.where_line(),
+        picked => form
+            .settings()
+            .ok()
+            .filter(|settings| Item::of(settings) == picked)
+            .map(|settings| models::privacy_notice(&settings))
+            .unwrap_or_else(|| view.where_line()),
+    }
 }
 
 /// Save Off and keep the provider that was on, so its fields come back after a
@@ -1473,11 +1487,8 @@ mod ui {
                     self.message = self.form.sign_out_opencode(&credentials);
                 }
                 Secondary::WhatIsSent => {
-                    let settings = match self.form.settings() {
-                        Ok(settings) => settings,
-                        Err(_) => self.saved.clone(),
-                    };
-                    return Some(Modal::Explain(models::privacy_notice(&settings)));
+                    let view = self.view();
+                    return Some(Modal::Explain(what_is_sent(&view, &self.form)));
                 }
             }
             None
@@ -1994,7 +2005,7 @@ mod ui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use howlpc::llm::catalog::{MINISTRAL_3_3B, QWEN3_5_4B};
+    use howlpc::llm::catalog::{CATALOG, MINISTRAL_3_3B, QWEN3_5_4B};
 
     // The tests that save or forget keys use the in-memory credential store, which
     // exists only off Windows; on Windows the store is the user's Credential Manager.
@@ -2014,6 +2025,310 @@ mod tests {
         form.choose(Provider::OpenAiKey);
         form.model = "gpt-test".into();
         form
+    }
+
+    #[test]
+    fn off_row_explains_turning_off_while_a_cloud_model_is_on() {
+        let saved = ModelSettings::Anthropic {
+            model: "claude-haiku-4-5".into(),
+        };
+        let view = View {
+            settings: saved,
+            picked: Item::Off,
+            ..View::default()
+        };
+        let text = what_is_sent(&view, &Form::default());
+        assert_eq!(text, "Turn models off: nothing will be sent anywhere.");
+        assert!(!text.contains("Nothing is sent anywhere"), "{text}");
+        assert!(!text.contains("No model is on"), "{text}");
+        assert!(!text.contains("Anthropic"), "{text}");
+    }
+
+    #[test]
+    fn local_row_explains_running_on_this_pc_while_a_cloud_model_is_saved() {
+        let saved = ModelSettings::Anthropic {
+            model: "claude-haiku-4-5".into(),
+        };
+        let form = Form::from_settings(&saved);
+        let view = View {
+            settings: saved,
+            picked: Item::Local(CATALOG[0]),
+            ..View::default()
+        };
+        let text = what_is_sent(&view, &form);
+        assert_eq!(text, "Runs on this PC · nothing leaves the PC");
+        assert!(!text.contains("Anthropic"), "{text}");
+        assert!(!text.contains("It goes to"), "{text}");
+    }
+
+    #[test]
+    fn unfinished_provider_explains_its_destination_when_nothing_is_on() {
+        let mut form = Form::default();
+        form.choose(Provider::OpenAiKey);
+        assert!(form.settings().is_err());
+        let view = View {
+            address: form.address.clone(),
+            model: form.model.clone(),
+            picked: Item::OpenAi,
+            ..View::default()
+        };
+        let text = what_is_sent(&view, &form);
+        assert_eq!(
+            text,
+            "Sent to api.openai.com with your key · its charges apply"
+        );
+        assert!(!text.contains("No model is on"), "{text}");
+        assert!(!text.contains("Nothing is sent"), "{text}");
+    }
+
+    #[test]
+    fn unfinished_provider_explains_its_destination_instead_of_the_saved_provider() {
+        let saved = ModelSettings::Anthropic {
+            model: "claude-haiku-4-5".into(),
+        };
+        let mut form = Form::from_settings(&saved);
+        switch(&mut form, &mut Remembered::default(), Provider::OpenAiKey);
+        assert!(form.settings().is_err());
+        let view = View {
+            settings: saved,
+            address: form.address.clone(),
+            model: form.model.clone(),
+            picked: Item::OpenAi,
+            ..View::default()
+        };
+        let text = what_is_sent(&view, &form);
+        assert_eq!(
+            text,
+            "Sent to api.openai.com with your key · its charges apply"
+        );
+        assert!(!text.contains("Anthropic"), "{text}");
+        assert!(
+            !text.contains("Each time the planner needs a reply"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn complete_provider_form_keeps_the_full_privacy_notice() {
+        let mut form = Form::default();
+        form.choose(Provider::OpenAiKey);
+        form.model = "gpt-test".into();
+        let view = View {
+            address: form.address.clone(),
+            model: form.model.clone(),
+            picked: Item::OpenAi,
+            ..View::default()
+        };
+        let settings = form.settings().expect("a complete provider form");
+        let text = what_is_sent(&view, &form);
+        assert_eq!(text, models::privacy_notice(&settings));
+        assert!(text.contains("https://api.openai.com/v1"), "{text}");
+        assert!(text.contains("with your API key"), "{text}");
+        assert!(
+            text.contains("Each time the planner needs a reply"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn what_is_sent_for_your_model_server_tells_the_truth_for_each_address() {
+        let cases = [
+            (
+                "http://remote.example/v1",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "https://remote.example?key=abc",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "https://bob:pa/ss@h.example",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "https://localhost:1@remote.example/v1",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "127.0.0.1:11434/v1",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "https://api.openai.com/v1",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "http://127.0.0.1:11434/v1",
+                true,
+                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                true,
+                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "https://192.0.2.40/v1",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "http://localhost:11434/v1",
+                true,
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
+            ),
+        ];
+        for (address, local, where_line) in cases {
+            for model in ["", "qwen"] {
+                let mut form = Form::default();
+                form.choose(Provider::LocalServer);
+                form.address = address.to_owned();
+                form.model = model.to_owned();
+                let view = View {
+                    picked: Item::LocalServer,
+                    address: address.to_owned(),
+                    model: model.to_owned(),
+                    ..View::default()
+                };
+                let text = what_is_sent(&view, &form);
+                let full = local && !model.is_empty();
+                let expected = if full {
+                    models::privacy_notice(&ModelSettings::Local {
+                        url: address.to_owned(),
+                        model: model.to_owned(),
+                    })
+                } else {
+                    where_line.to_owned()
+                };
+                assert_eq!(text, expected, "address {address:?}, model {model:?}");
+                if !full {
+                    for secret in ["localhost:1@", "remote.example", "key=abc", "bob:pa"] {
+                        assert!(!text.contains(secret), "{secret:?} in {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_sent_for_an_openai_compatible_address_tells_the_truth() {
+        let cases = [
+            (
+                "http://remote.example/v1",
+                false,
+                "Enter an address Howl can use.",
+            ),
+            (
+                "https://remote.example?key=abc",
+                false,
+                "Enter an address Howl can use.",
+            ),
+            (
+                "https://bob:pa/ss@h.example",
+                true,
+                "Sent to bob with your key · its charges apply",
+            ),
+            (
+                "https://localhost:1@remote.example/v1",
+                false,
+                "Enter an address Howl can use.",
+            ),
+            ("", false, "Enter an address Howl can use."),
+            (
+                "127.0.0.1:11434/v1",
+                false,
+                "Enter an address Howl can use.",
+            ),
+            (
+                "https://api.openai.com/v1",
+                true,
+                "Sent to api.openai.com with your key · its charges apply",
+            ),
+            (
+                "http://127.0.0.1:11434/v1",
+                true,
+                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                true,
+                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "https://192.0.2.40/v1",
+                true,
+                "Sent to 192.0.2.40 with your key · its charges apply",
+            ),
+            (
+                "http://localhost:11434/v1",
+                true,
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
+            ),
+        ];
+        for (address, valid, where_line) in cases {
+            for model in ["", "gpt-test"] {
+                let mut form = Form::default();
+                form.choose(Provider::OpenAiKey);
+                form.address = address.to_owned();
+                form.model = model.to_owned();
+                let view = View {
+                    picked: Item::OpenAi,
+                    address: address.to_owned(),
+                    model: model.to_owned(),
+                    ..View::default()
+                };
+                let text = what_is_sent(&view, &form);
+                let full = valid && !model.is_empty();
+                let expected = if full {
+                    models::privacy_notice(&ModelSettings::OpenAiCompatible {
+                        base_url: address.to_owned(),
+                        model: model.to_owned(),
+                    })
+                } else {
+                    where_line.to_owned()
+                };
+                assert_eq!(text, expected, "address {address:?}, model {model:?}");
+                if !full {
+                    for secret in ["localhost:1@", "remote.example", "key=abc", "bob:pa"] {
+                        assert!(!text.contains(secret), "{secret:?} in {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_model_on_explains_running_on_this_pc_not_off() {
+        let view = View {
+            local: LocalSettings {
+                enabled: true,
+                model: CATALOG[0].name.to_owned(),
+            },
+            on_disk: vec![
+                OnDisk {
+                    runtime: true,
+                    model: true,
+                };
+                CATALOG.len()
+            ],
+            picked: Item::Local(CATALOG[0]),
+            ..View::default()
+        };
+        let text = what_is_sent(&view, &Form::default());
+        assert_eq!(text, "Runs on this PC · nothing leaves the PC");
+        assert!(!text.contains("No model is on"), "{text}");
+        assert!(!text.contains("Nothing is sent"), "{text}");
     }
 
     #[test]
