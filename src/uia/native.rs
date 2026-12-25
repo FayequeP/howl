@@ -55,6 +55,19 @@ type EventIndex = Arc<Mutex<HashMap<RuntimeId, ElementRef>>>;
 type InputWatch = Arc<Mutex<Option<InputEvidence>>>;
 const INVOKE_POLL: Duration = Duration::from_millis(50);
 
+fn target_diag() -> bool {
+    std::env::var_os("HOWL_DIAG").is_some() && std::env::var_os("HOWL_DIAG_TARGET").is_some()
+}
+
+fn diag_stage<T: std::fmt::Debug>(stage: &str, started: Instant, value: T) {
+    if target_diag() {
+        eprintln!(
+            "DIAG stage={stage} elapsed_ms={} detail={value:?}",
+            started.elapsed().as_millis()
+        );
+    }
+}
+
 #[derive(Clone)]
 struct InputEvidence {
     expected: UiEvent,
@@ -862,16 +875,22 @@ impl Session {
         event: UiEvent,
         wanted: &str,
     ) -> Option<InvokeEvidence> {
+        let started = Instant::now();
         self.invoke_evidence.borrow_mut().take();
         let owner = self.bound_owner?;
         if window_owner(self.window) != Some(owner)
             || unsafe { element.CurrentProcessId() }.ok()? as u32 != owner.1
             || unsafe { element.CurrentIsPassword() }.map_or(true, |password| password.as_bool())
         {
+            diag_stage("evidence_guards", started, false);
             return None;
         }
+        diag_stage("evidence_guards", started, true);
         let wanted: Arc<[u16]> = wanted.encode_utf16().collect();
-        if current_value(element)?[..] == wanted[..] {
+        let started = Instant::now();
+        let current = current_value(element);
+        diag_stage("evidence_current_value", started, current.is_some());
+        if current?[..] == wanted[..] {
             return None;
         }
         Some(InvokeEvidence {
@@ -1002,6 +1021,11 @@ impl Session {
                     handle,
                 ))
             });
+            if let Err(error) = &result
+                && target_diag()
+            {
+                eprintln!("DIAG read element_failed i={i} error={error:?}");
+            }
             let Ok((runtime_id, control, name, handle)) = result else {
                 quality = TreeQuality::Partial;
                 text = None;
@@ -1540,7 +1564,7 @@ impl Session {
         let started = Instant::now();
         match self.read(version) {
             Ok(snapshot) => {
-                if std::env::var_os("HOWL_DIAG").is_some() {
+                if target_diag() {
                     eprintln!(
                         "DIAG snapshot elapsed_ms={} quality={:?} elements={}",
                         started.elapsed().as_millis(),
@@ -1551,7 +1575,7 @@ impl Session {
                 snapshot
             }
             Err(error) => {
-                if std::env::var_os("HOWL_DIAG").is_some() {
+                if target_diag() {
                     eprintln!(
                         "DIAG snapshot elapsed_ms={} failed error={error:?}",
                         started.elapsed().as_millis()
@@ -1578,35 +1602,46 @@ impl UiReader for NativeUi {
     }
 
     fn bounds(&mut self, element: ElementRef) -> Option<Bounds> {
-        self.shared.bounds(element, false)
+        let started = Instant::now();
+        let result = self.shared.bounds(element, false);
+        diag_stage("bounds", started, result.is_some());
+        result
     }
 
     fn identity(&mut self, element: ElementRef) -> Option<Vec<i32>> {
-        self.runtime_id(element)
+        let started = Instant::now();
+        let result = self.runtime_id(element);
+        diag_stage("identity", started, result.as_ref().map(Vec::len));
+        result
     }
 
     fn value(&mut self, element: ElementRef) -> Option<String> {
-        let handle = self.shared.element(element)?;
-        let is_password = unsafe { handle.CurrentIsPassword() }
-            .ok()
-            .map(|password| password.as_bool());
-        let text = super::shown_value(is_password, || unsafe {
-            match handle.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-                Ok(pattern) => Some(pattern.CurrentValue().ok()?.to_string()),
-                Err(_) => Some(
-                    handle
-                        .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                        .ok()?
-                        .DocumentRange()
-                        .ok()?
-                        .GetText(-1)
-                        .ok()?
-                        .to_string(),
-                ),
-            }
-        })?;
-        // A rich edit document always ends in a paragraph mark, even when empty.
-        Some(text.strip_suffix('\r').unwrap_or(&text).to_owned())
+        let started = Instant::now();
+        let result = (|| {
+            let handle = self.shared.element(element)?;
+            let is_password = unsafe { handle.CurrentIsPassword() }
+                .ok()
+                .map(|password| password.as_bool());
+            let text = super::shown_value(is_password, || unsafe {
+                match handle.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                    Ok(pattern) => Some(pattern.CurrentValue().ok()?.to_string()),
+                    Err(_) => Some(
+                        handle
+                            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                            .ok()?
+                            .DocumentRange()
+                            .ok()?
+                            .GetText(-1)
+                            .ok()?
+                            .to_string(),
+                    ),
+                }
+            })?;
+            // A rich edit document always ends in a paragraph mark, even when empty.
+            Some(text.strip_suffix('\r').unwrap_or(&text).to_owned())
+        })();
+        diag_stage("value", started, result.as_ref().map(String::len));
+        result
     }
 
     #[allow(non_upper_case_globals)]

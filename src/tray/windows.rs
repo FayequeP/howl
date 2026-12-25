@@ -4972,6 +4972,7 @@ $edit.Dock = 'Top'
 $edit.Add_TextChanged({
   $watch = [System.Diagnostics.Stopwatch]::StartNew()
   [System.IO.File]::AppendAllText($env:HOWL_FIXTURE_TIMING, "start=$([DateTime]::UtcNow.ToString('o'))`n")
+  if ($env:HOWL_FIXTURE_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:HOWL_FIXTURE_DELAY_MS) }
   Set-Content -LiteralPath $env:HOWL_FIXTURE_OUT -Value $edit.Text -NoNewline
   $watch.Stop()
   [System.IO.File]::AppendAllText($env:HOWL_FIXTURE_TIMING, "end ms=$([math]::Round($watch.Elapsed.TotalMilliseconds,1)) $([DateTime]::UtcNow.ToString('o'))`n")
@@ -5017,6 +5018,7 @@ $form.Controls.Add($edit)
         use crate::jobs::{EndKind, JobLimits, JobPeople, Progress, run_job};
         use std::process::{Command, Stdio};
 
+        unsafe { env::set_var("HOWL_DIAG_TARGET", "1") };
         let out = env::temp_dir().join(format!("howl-jr-fixture-{}.txt", std::process::id()));
         let timing =
             env::temp_dir().join(format!("howl-jr-fixture-timing-{}.txt", std::process::id()));
@@ -5168,6 +5170,7 @@ $form.Controls.Add($edit)
                 front, other,
                 "the window the user works in kept the focus, but {front_title:?} has it"
             );
+            unsafe { env::remove_var("HOWL_DIAG_TARGET") };
             Ok(())
         }
     }

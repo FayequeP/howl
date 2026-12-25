@@ -54,6 +54,19 @@ const MAX_SCROLL_LINES: u32 = 32;
 const MAX_FALLBACK_TEXT: usize = 2_048;
 const MAX_APPEND_DOCUMENT: i32 = 65_536;
 
+fn target_diag() -> bool {
+    std::env::var_os("HOWL_DIAG").is_some() && std::env::var_os("HOWL_DIAG_TARGET").is_some()
+}
+
+fn diag_stage<T: std::fmt::Debug>(stage: &str, started: Instant, value: T) {
+    if target_diag() {
+        eprintln!(
+            "DIAG stage={stage} elapsed_ms={} detail={value:?}",
+            started.elapsed().as_millis()
+        );
+    }
+}
+
 fn can_space_after(character: char) -> bool {
     is_letter_or_digit(character) || matches!(character, '.' | '!' | '?' | ',' | ';' | ':')
 }
@@ -106,14 +119,17 @@ impl ActionExecutor for NativeExecutor {
         }
         let session = self.session.clone();
         let probe = move |target| {
-            session
+            let started = Instant::now();
+            let result = session
                 .element(target)
-                .and_then(|element| is_password_field(&element))
+                .and_then(|element| is_password_field(&element));
+            diag_stage("probe", started, result);
+            result
         };
         let mut guarded = PasswordGuard::new(Dispatch(self), probe);
         let started = Instant::now();
         let result = guarded.execute(action, route);
-        if std::env::var_os("HOWL_DIAG").is_some() {
+        if target_diag() {
             match &result {
                 Ok(_) => eprintln!(
                     "DIAG execute elapsed_ms={} op={:?} result=ok",
@@ -153,14 +169,14 @@ impl NativeExecutor {
         } else {
             None
         };
-        let element = self
-            .session
-            .element(action.target)
-            .ok_or(ActionError::StaleTarget)?;
-        if !unsafe { element.CurrentIsEnabled() }
-            .map_err(action_error)?
-            .as_bool()
-        {
+        let started = Instant::now();
+        let element = self.session.element(action.target);
+        diag_stage("element", started, element.is_some());
+        let element = element.ok_or(ActionError::StaleTarget)?;
+        let started = Instant::now();
+        let enabled = unsafe { element.CurrentIsEnabled() };
+        diag_stage("enabled", started, &enabled);
+        if !enabled.map_err(action_error)?.as_bool() {
             return Err(ActionError::Refused);
         }
         if let Operation::SetValue(text) | Operation::Append(text) | Operation::AppendSpoken(text) =
@@ -229,20 +245,29 @@ impl NativeExecutor {
         } else if let Operation::SetValue(text) = &action.operation
             && !filename
         {
-            self.session
-                .prepare_value_evidence(&element, receipt.expected, text)
+            let started = Instant::now();
+            let evidence = self
+                .session
+                .prepare_value_evidence(&element, receipt.expected, text);
+            diag_stage("prepare_value_evidence", started, evidence.is_some());
+            evidence
         } else {
             None
         };
         // UI Automation moves the focus to the element before a pattern call unless told
         // not to, which brings its window to the front. A background-only action must
         // leave the user's focus where it is, so it fails rather than risk that.
+        let started = Instant::now();
         let automation = self
             .session
             .automation
             .cast::<IUIAutomation2>()
             .map_err(action_error)?;
-        unsafe { automation.SetAutoSetFocus(route.allows_foreground()) }.map_err(action_error)?;
+        diag_stage("automation_cast", started, true);
+        let started = Instant::now();
+        let auto_focus = unsafe { automation.SetAutoSetFocus(route.allows_foreground()) };
+        diag_stage("auto_set_focus", started, &auto_focus);
+        auto_focus.map_err(action_error)?;
         let typing = matches!(
             action.operation,
             Operation::SetValue(_) | Operation::Append(_) | Operation::AppendSpoken(_)
@@ -250,15 +275,20 @@ impl NativeExecutor {
         if !route.allows_foreground() {
             front_guard::guard_front(self.session.process_id());
         }
+        let started = Instant::now();
         let dispatched = if filename || (route == Route::Drive && typing) {
             Ok(false)
         } else {
             dispatch(&element, &action.operation)
         };
+        diag_stage("dispatch", started, &dispatched);
         let acted = match dispatched {
             Ok(true) => true,
             Ok(false) if !filename && !(route == Route::Drive && typing) => {
-                self.message(&element, &action.operation)?
+                let started = Instant::now();
+                let messaged = self.message(&element, &action.operation);
+                diag_stage("message", started, &messaged);
+                messaged?
             }
             Ok(false) => false,
             Err(error) => return Err(error),
@@ -448,12 +478,20 @@ fn background(element: &IUIAutomationElement, operation: &Operation) -> Result<b
             unsafe { pattern.Invoke() }.map_err(dispatch_failed)?;
         }
         Operation::SetValue(text) => {
-            let Some(pattern) = pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)
-                .map_err(action_error)?
-            else {
+            let started = Instant::now();
+            let lookup = pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId);
+            diag_stage(
+                "pattern_value",
+                started,
+                lookup.as_ref().map(|pattern| pattern.is_some()),
+            );
+            let Some(pattern) = lookup.map_err(action_error)? else {
                 return Ok(false);
             };
-            unsafe { pattern.SetValue(&BSTR::from(text.as_str())) }.map_err(dispatch_failed)?;
+            let started = Instant::now();
+            let result = unsafe { pattern.SetValue(&BSTR::from(text.as_str())) };
+            diag_stage("set_value", started, &result);
+            result.map_err(dispatch_failed)?;
         }
         Operation::Append(text) | Operation::AppendSpoken(text) => {
             let control = unsafe { element.CurrentControlType() }.map_err(action_error)?;
@@ -646,6 +684,7 @@ fn send_bounded(
 ) -> Result<usize, ActionError> {
     let mut result = 0;
     unsafe { SetLastError(ERROR_SUCCESS) };
+    let started = Instant::now();
     let sent = unsafe {
         SendMessageTimeoutW(
             handle,
@@ -657,8 +696,14 @@ fn send_bounded(
             Some(&mut result),
         )
     };
+    let last_error = if sent.0 == 0 {
+        unsafe { GetLastError() }
+    } else {
+        ERROR_SUCCESS
+    };
+    diag_stage("send_message", started, (message, sent.0, last_error));
     if sent.0 == 0 {
-        return if unsafe { GetLastError() } == ERROR_TIMEOUT {
+        return if last_error == ERROR_TIMEOUT {
             Err(ActionError::Interrupted)
         } else {
             Ok(0)
