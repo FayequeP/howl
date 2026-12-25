@@ -421,10 +421,10 @@ mod tests {
             ] {
                 for latest in &cases {
                     checked += 1;
-                    if ordered(latest, closer, program) != main_ordered(latest, closer, program) {
-                        if mismatches.len() < 5 {
-                            mismatches.push((latest.clone(), closer_name, program));
-                        }
+                    if ordered(latest, closer, program) != main_ordered(latest, closer, program)
+                        && mismatches.len() < 5
+                    {
+                        mismatches.push((latest.clone(), closer_name, program));
                     }
                 }
             }

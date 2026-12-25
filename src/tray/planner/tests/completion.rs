@@ -1030,8 +1030,8 @@ fn a_prefilled_name_is_not_told_to_the_model_or_kept_in_the_ending() {
 }
 
 #[test]
-fn a_close_order_with_tabs_or_no_break_spaces_inside_a_quoted_name_asks_at_once() {
-    for gap in ["\t", "\u{a0}"] {
+fn a_close_order_with_ambiguous_spaces_inside_a_quoted_name_asks_at_once() {
+    for gap in ["\t", "\u{a0}", " "] {
         let request = format!("save this to \"C:\\plans\\a{gap}as{gap}b.txt\" and close");
         let ran = play(
             task(&request),
@@ -1056,6 +1056,36 @@ fn close_it_still_closes_without_a_question() {
     assert!(ran.questions.is_empty());
     assert_eq!(ran.editor.at, At::Gone);
     assert!(ran.done(), "{}", ran.message());
+}
+
+#[test]
+fn a_prefilled_matching_name_is_not_a_save_without_typing_in_the_box() {
+    let click = || vec![FILE.into(), SAVE_AS.into(), SAVE.into()];
+    for (request, held, written) in [
+        (
+            "save this as budget.txt",
+            "budget.txt",
+            r"C:\plans\budget.txt",
+        ),
+        (r"save this to C:\plans\budget.txt", BUDGET, BUDGET),
+    ] {
+        let editor = Editor {
+            held: held.into(),
+            ..Editor::default()
+        };
+        let ran = play(task(request), editor, click(), None, true);
+        assert_eq!(ran.editor.written, [written], "{request}");
+        assert!(ran.not_confirmed(), "{request}: {}", ran.message());
+    }
+
+    let editor = Editor {
+        held: "budget.txt".into(),
+        ..Editor::default()
+    };
+    let acts = vec![FILE.into(), SAVE_AS.into(), tags("budget.txt"), SAVE.into()];
+    let ran = play(task("save this as budget.txt"), editor, acts, None, true);
+    assert_eq!(ran.editor.written, [r"C:\plans\budget.txt"]);
+    assert!(ran.not_confirmed(), "{}", ran.message());
 }
 
 #[test]
