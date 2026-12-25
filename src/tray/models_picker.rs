@@ -688,7 +688,7 @@ pub const LIST_WIDTH: i32 = 304;
 /// The narrowest list before it gives room to the detail pane.
 const LIST_MIN: i32 = 140;
 /// The narrowest the detail pane is kept in a tight window.
-const DETAIL_MIN: i32 = 260;
+const DETAIL_MIN: i32 = 240;
 const LIST_PAD: i32 = 8;
 const GROUP_ROW: i32 = 26;
 /// A row, sized so the whole list fits the pane at 100, 125 and 150%.
@@ -758,7 +758,7 @@ const NORMAL: Spacing = Spacing {
 
 const COMPACT: Spacing = Spacing {
     pad: 6,
-    in_use_gap: 12,
+    in_use_gap: 8,
     title_gap: 2,
     where_gap: 1,
     where_extra: 0,
@@ -1532,7 +1532,7 @@ mod tests {
             for (width, height) in [(416, 328), (464, 354)] {
                 for view in [&downloading, &cloud] {
                     let layout = layout(scale(dpi, width), scale(dpi, height), dpi, view, 0);
-                    let inner = layout.detail.width() - scale(dpi, 16);
+                    let inner = layout.detail.width() - scale(dpi, 12);
                     let in_use_row = estimate(dpi, 13, 50, IN_USE)
                         + scale(dpi, 8)
                         + estimate(dpi, 12, 50, view.privacy())
@@ -2718,7 +2718,7 @@ mod ui {
     const V_CENTER: u32 = 0x04;
     const WORD_BREAK: u32 = 0x10;
     const NO_PREFIX: u32 = 0x800;
-    const END_ELLIPSIS: u32 = 0x4000;
+    const END_ELLIPSIS: u32 = 0x8000;
 
     fn draw(hdc: HDC, font: HFONT, color: COLORREF, rect: Rect, text: &str, flags: u32) {
         if text.is_empty() {
@@ -2985,7 +2985,7 @@ mod ui {
                             bottom: rect.bottom - scale(self.dpi, 2),
                         },
                         heading,
-                        SINGLE | 0x8,
+                        SINGLE | 0x8 | END_ELLIPSIS,
                     ),
                     Row::Item(item) => self.paint_item(hdc, *item, *rect),
                 }
