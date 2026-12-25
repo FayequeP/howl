@@ -4969,7 +4969,13 @@ $form.Height = 160
 $edit = New-Object Windows.Forms.TextBox
 $edit.AccessibleName = 'Customer name'
 $edit.Dock = 'Top'
-$edit.Add_TextChanged({ Set-Content -LiteralPath $env:HOWL_FIXTURE_OUT -Value $edit.Text -NoNewline })
+$edit.Add_TextChanged({
+  $watch = [System.Diagnostics.Stopwatch]::StartNew()
+  [System.IO.File]::AppendAllText($env:HOWL_FIXTURE_TIMING, "start=$([DateTime]::UtcNow.ToString('o'))`n")
+  Set-Content -LiteralPath $env:HOWL_FIXTURE_OUT -Value $edit.Text -NoNewline
+  $watch.Stop()
+  [System.IO.File]::AppendAllText($env:HOWL_FIXTURE_TIMING, "end ms=$([math]::Round($watch.Elapsed.TotalMilliseconds,1)) $([DateTime]::UtcNow.ToString('o'))`n")
+})
 $form.Controls.Add($edit)
 [Windows.Forms.Application]::Run($form)
 "#;
@@ -4993,6 +4999,7 @@ $form.Controls.Add($edit)
                 let id = cells.next()?.trim().parse::<u32>().ok()?;
                 (cells.next()? == "edit").then_some(id)
             });
+            eprintln!("DIAG model turn={} edit={edit:?}", self.turn);
             let reply = match edit {
                 Some(id) if self.turn == 1 => format!(
                     "{{\"step\":1,\"goal\":\"Customer name is Asha Rao\"}}\n{{\"act\":1,\"step\":1,\"do\":\"type\",\"control\":{id},\"text\":\"Asha Rao\"}}\n{{\"done\":\"Filled in.\"}}\n"
@@ -5011,7 +5018,12 @@ $form.Controls.Add($edit)
         use std::process::{Command, Stdio};
 
         let out = env::temp_dir().join(format!("howl-jr-fixture-{}.txt", std::process::id()));
+        let timing = env::temp_dir().join(format!(
+            "howl-jr-fixture-timing-{}.txt",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&timing);
         /// Closes the fixture however the test ends.
         struct Fixture(std::process::Child);
         impl Drop for Fixture {
@@ -5030,6 +5042,7 @@ $form.Controls.Add($edit)
                     JOB_FIXTURE,
                 ])
                 .env("HOWL_FIXTURE_OUT", &out)
+                .env("HOWL_FIXTURE_TIMING", &timing)
                 .stdout(Stdio::null())
                 .spawn()
                 .expect("launch the Windows Forms fixture"),
@@ -5121,20 +5134,31 @@ $form.Controls.Add($edit)
             let front = GetForegroundWindow();
             let front_title = window_text(front);
             let typed = std::fs::read_to_string(&out).unwrap_or_default();
+            let handler_timing = std::fs::read_to_string(&timing).unwrap_or_default();
+            eprintln!(
+                "DIAG test typed={typed:?} timing={handler_timing:?} end={:?} message={:?}",
+                end.kind, end.message
+            );
 
             DestroyWindow(other)?;
             UnregisterClassW(class.lpszClassName, Some(instance))?;
             drop(fixture);
             let _ = std::fs::remove_file(&out);
+            let _ = std::fs::remove_file(&timing);
 
             // The log hides typed text, so it can be shown in full when the job fails.
             let log = logged.borrow();
             assert!(
                 questions.is_empty(),
-                "the job asked {} question(s)\n{log:#?}",
+                "the job asked {} question(s)\n{log:#?}\ntyped={typed:?}\ntiming={handler_timing:?}",
                 questions.len()
             );
-            assert_eq!(end.kind, EndKind::Finished, "{}\n{log:#?}", end.message);
+            assert_eq!(
+                end.kind,
+                EndKind::Finished,
+                "{}\n{log:#?}\ntyped={typed:?}\ntiming={handler_timing:?}",
+                end.message
+            );
             assert_eq!(typed, "Asha Rao", "the job set the text in its window");
             assert_eq!(
                 front, other,

@@ -1,0 +1,111 @@
+name: Background typing diagnostics
+
+on:
+  push:
+    branches: [capy/bg-typing-diag]
+
+permissions:
+  contents: read
+
+jobs:
+  ps-latency:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure fresh PowerShell TextChanged handler latency
+        shell: pwsh
+        run: |
+          $setContent = @'
+          Add-Type -AssemblyName System.Windows.Forms
+          $form = New-Object Windows.Forms.Form
+          $form.Text = 'Howl Jr job fixture'
+          $form.Width = 400
+          $form.Height = 160
+          $edit = New-Object Windows.Forms.TextBox
+          $edit.AccessibleName = 'Customer name'
+          $edit.Dock = 'Top'
+          $edit.Add_TextChanged({
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            Set-Content -LiteralPath $env:DIAG_OUT -Value $edit.Text -NoNewline
+            $watch.Stop()
+            [System.IO.File]::AppendAllText($env:DIAG_TIMING, "$([math]::Round($watch.Elapsed.TotalMilliseconds,1))`n")
+          })
+          $form.Controls.Add($edit)
+          $form.Show()
+          [Windows.Forms.Application]::DoEvents()
+          $edit.Text = 'Asha Rao'
+          [Windows.Forms.Application]::DoEvents()
+          $form.Close()
+          '@
+          $writeAll = @'
+          Add-Type -AssemblyName System.Windows.Forms
+          $form = New-Object Windows.Forms.Form
+          $form.Text = 'Howl Jr job fixture'
+          $form.Width = 400
+          $form.Height = 160
+          $edit = New-Object Windows.Forms.TextBox
+          $edit.AccessibleName = 'Customer name'
+          $edit.Dock = 'Top'
+          $edit.Add_TextChanged({
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            [System.IO.File]::WriteAllText($env:DIAG_OUT, $edit.Text)
+            $watch.Stop()
+            [System.IO.File]::AppendAllText($env:DIAG_TIMING, "$([math]::Round($watch.Elapsed.TotalMilliseconds,1))`n")
+          })
+          $form.Controls.Add($edit)
+          $form.Show()
+          [Windows.Forms.Application]::DoEvents()
+          $edit.Text = 'Asha Rao'
+          [Windows.Forms.Application]::DoEvents()
+          $form.Close()
+          '@
+          Set-Content "$env:RUNNER_TEMP\setcontent.ps1" $setContent
+          Set-Content "$env:RUNNER_TEMP\writeall.ps1" $writeAll
+          $env:DIAG_OUT = "$env:RUNNER_TEMP\diag-out.txt"
+          $env:DIAG_TIMING = "$env:RUNNER_TEMP\diag-timing.txt"
+          foreach ($kind in @('setcontent', 'writeall')) {
+            for ($i = 1; $i -le 10; $i++) {
+              Remove-Item $env:DIAG_TIMING -ErrorAction SilentlyContinue
+              Remove-Item $env:DIAG_OUT -ErrorAction SilentlyContinue
+              & powershell.exe -NoProfile -NonInteractive -STA -File "$env:RUNNER_TEMP\$kind.ps1" | Out-Null
+              $ms = if (Test-Path $env:DIAG_TIMING) { (Get-Content $env:DIAG_TIMING -Raw).Trim() } else { 'missing' }
+              Write-Output "shard=${{ matrix.shard }} kind=$kind run=$i handler_ms=$ms"
+            }
+          }
+
+  repro:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b
+        with:
+          cache-bin: "false"
+      - name: Build tray tests
+        run: cargo test --locked --bin howl-tray --no-run
+      - name: Repeat background typing test
+        shell: pwsh
+        run: |
+          $env:HOWL_DIAG = '1'
+          $log = "$env:RUNNER_TEMP\repro.log"
+          for ($i = 1; $i -le 15; $i++) {
+            "=== RUN $i ===" | Tee-Object -FilePath $log -Append
+            cargo test --locked --bin howl-tray windows::tests::a_background_job_sets_text_in_a_window_while_another_window_keeps_the_focus -- --ignored --exact --nocapture 2>&1 | Tee-Object -FilePath $log -Append
+            "=== EXIT $LASTEXITCODE ===" | Tee-Object -FilePath $log -Append
+          }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diag-repro-${{ matrix.shard }}
+          path: ${{ runner.temp }}/repro.log

@@ -1537,11 +1537,33 @@ impl Session {
         let version = GENERATION.fetch_add(1, Ordering::Relaxed);
         *self.elements.borrow_mut() = (version, Vec::new());
         self.index.lock().unwrap().clear();
-        self.read(version).unwrap_or(Snapshot {
-            version,
-            quality: TreeQuality::Unavailable,
-            elements: Vec::new(),
-        })
+        let started = Instant::now();
+        match self.read(version) {
+            Ok(snapshot) => {
+                if std::env::var_os("HOWL_DIAG").is_some() {
+                    eprintln!(
+                        "DIAG snapshot elapsed_ms={} quality={:?} elements={}",
+                        started.elapsed().as_millis(),
+                        snapshot.quality,
+                        snapshot.elements.len()
+                    );
+                }
+                snapshot
+            }
+            Err(error) => {
+                if std::env::var_os("HOWL_DIAG").is_some() {
+                    eprintln!(
+                        "DIAG snapshot elapsed_ms={} failed error={error:?}",
+                        started.elapsed().as_millis()
+                    );
+                }
+                Snapshot {
+                    version,
+                    quality: TreeQuality::Unavailable,
+                    elements: Vec::new(),
+                }
+            }
+        }
     }
 
     /// The identity of a control of the latest snapshot, as UI Automation gives it.

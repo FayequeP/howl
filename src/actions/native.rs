@@ -111,7 +111,23 @@ impl ActionExecutor for NativeExecutor {
                 .and_then(|element| is_password_field(&element))
         };
         let mut guarded = PasswordGuard::new(Dispatch(self), probe);
+        let started = Instant::now();
         let result = guarded.execute(action, route);
+        if std::env::var_os("HOWL_DIAG").is_some() {
+            match &result {
+                Ok(_) => eprintln!(
+                    "DIAG execute elapsed_ms={} op={:?} result=ok",
+                    started.elapsed().as_millis(),
+                    action.operation
+                ),
+                Err(error) => eprintln!(
+                    "DIAG execute elapsed_ms={} op={:?} result={:?}",
+                    started.elapsed().as_millis(),
+                    action.operation,
+                    error
+                ),
+            }
+        }
         let refused = guarded.take_refusal();
         self.refused = refused;
         result
