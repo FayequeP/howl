@@ -651,6 +651,11 @@ impl View {
     }
 }
 
+/// The action the link button in `slot` sends, matching the links drawn.
+fn link_action(view: &View, slot: usize) -> Option<Secondary> {
+    view.links().get(slot).map(|link| link.secondary)
+}
+
 /// A rectangle in physical pixels, in the picker's client area.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -1053,6 +1058,90 @@ mod tests {
             ..view
         };
         assert!(signed_in.fields().is_empty());
+    }
+
+    #[test]
+    fn every_link_sends_the_action_its_label_names() {
+        type LinkExpectation = (&'static str, Secondary);
+        let cases: [(&str, View, &[LinkExpectation]); 5] = [
+            (
+                "local model picked",
+                View {
+                    picked: Item::Local(CATALOG[0]),
+                    ..View::default()
+                },
+                &[("What is sent?", Secondary::WhatIsSent)],
+            ),
+            (
+                "OpenAI-compatible with a saved key",
+                View {
+                    picked: Item::OpenAi,
+                    saved_key: true,
+                    ..View::default()
+                },
+                &[
+                    ("Forget key", Secondary::ForgetKey),
+                    ("What is sent?", Secondary::WhatIsSent),
+                ],
+            ),
+            (
+                "Anthropic with a saved key",
+                View {
+                    picked: Item::Anthropic,
+                    saved_key: true,
+                    ..View::default()
+                },
+                &[
+                    ("Forget key", Secondary::ForgetKey),
+                    ("What is sent?", Secondary::WhatIsSent),
+                ],
+            ),
+            (
+                "OpenCode signed in",
+                View {
+                    picked: Item::OpenCode,
+                    opencode_signed_in: true,
+                    ..View::default()
+                },
+                &[
+                    ("Sign out", Secondary::SignOut),
+                    ("What is sent?", Secondary::WhatIsSent),
+                ],
+            ),
+            (
+                "provider without a saved key",
+                View {
+                    picked: Item::OpenAi,
+                    saved_key: false,
+                    ..View::default()
+                },
+                &[("What is sent?", Secondary::WhatIsSent)],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, view, expected) in cases {
+            let links = view.links();
+            let drawn: Vec<&str> = links.iter().map(|link| link.label.as_str()).collect();
+            let labels: Vec<&str> = expected.iter().map(|(label, _)| *label).collect();
+            assert_eq!(drawn, labels, "{name}: links drawn");
+            for (label, action) in expected {
+                let slot = drawn
+                    .iter()
+                    .position(|drawn| drawn == label)
+                    .expect("the label is drawn");
+                let sent = link_action(&view, slot);
+                if sent != Some(*action) {
+                    wrong.push(format!(
+                        "{name}: clicking {label:?} in slot {slot} sends {sent:?}, expected {action:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "wrong link actions:\n{}",
+            wrong.join("\n")
+        );
     }
 
     #[test]
@@ -1605,7 +1694,7 @@ mod ui {
         leaving: bool,
         edits: Vec<(Field, HWND)>,
         primary: HWND,
-        links: Vec<(Secondary, HWND)>,
+        links: Vec<HWND>,
     }
 
     struct Window {
@@ -1831,7 +1920,7 @@ mod ui {
             if unsafe { IsWindowVisible(self.primary).as_bool() } {
                 order.push(self.primary);
             }
-            for (_, link) in &self.links {
+            for link in &self.links {
                 if unsafe { IsWindowVisible(*link).as_bool() } {
                     order.push(*link);
                 }
@@ -2049,21 +2138,10 @@ mod ui {
                         picker.edits = edits;
                         picker.primary =
                             create_button(hwnd, instance, PRIMARY_ID, picker.fonts.button);
-                        let mut links = Vec::new();
-                        for (index, secondary) in [
-                            Secondary::ForgetKey,
-                            Secondary::SignOut,
-                            Secondary::WhatIsSent,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            links.push((
-                                secondary,
-                                create_button(hwnd, instance, LINK_ID + index, picker.fonts.button),
-                            ));
-                        }
-                        picker.links = links;
+                        let font = picker.fonts.button;
+                        picker.links = (0..3)
+                            .map(|index| create_button(hwnd, instance, LINK_ID + index, font))
+                            .collect();
                     }
                 }
                 WM_SIZE => {
@@ -2214,10 +2292,7 @@ mod ui {
                                     .primary()
                                     .map(|primary| Event::Press(primary.press))
                             } else if (LINK_ID..LINK_ID + 3).contains(&id) && code == BN_CLICKED {
-                                picker
-                                    .links
-                                    .get(id - LINK_ID)
-                                    .map(|(secondary, _)| Event::Secondary(*secondary))
+                                link_action(&picker.view, id - LINK_ID).map(Event::Secondary)
                             } else {
                                 None
                             }
@@ -2444,7 +2519,7 @@ mod ui {
                     }
                 }
                 for (index, link) in self.view.links().iter().enumerate() {
-                    if let Some((_, button)) = self.links.get(index) {
+                    if let Some(button) = self.links.get(index) {
                         let width =
                             measure(hdc, self.fonts.button, &link.label) + scale(self.dpi, 8);
                         MoveWindow(
@@ -2462,9 +2537,9 @@ mod ui {
                         left += width + scale(self.dpi, 12);
                     }
                 }
-                for (index, _) in self.links.iter().enumerate() {
+                for (index, button) in self.links.iter().enumerate() {
                     if index >= self.view.links().len() {
-                        let _ = ShowWindow(self.links[index].1, SW_HIDE);
+                        let _ = ShowWindow(*button, SW_HIDE);
                     }
                 }
             }
