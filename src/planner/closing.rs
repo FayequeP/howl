@@ -70,16 +70,26 @@ pub(super) struct Order {
 }
 
 impl Order {
-    /// What `line` orders, when it is one of the forms known here. `program` is as in
-    /// [`ordered`].
+    /// What `line` orders, when it is one of the forms known here with only single spaces
+    /// and no other whitespace. `program` is as in [`ordered`].
     pub(super) fn exact(line: &str, program: Option<&str>) -> Option<Self> {
         // Folding the spaces of a path would name another file.
         if line.contains("  ") || line.contains(|c: char| c.is_whitespace() && c != ' ') {
             return None;
         }
-        let line = plain(line);
-        let text = CORRECTS.iter().find_map(|word| line.strip_prefix(word));
-        let (text, corrects) = text.map_or((line.as_str(), false), |text| (text, true));
+        Self::read(&plain(line), program)
+    }
+
+    /// What `line` orders, when it is one of the forms known here after folding its spaces.
+    /// `program` is as in [`ordered`].
+    pub(super) fn folded(line: &str, program: Option<&str>) -> Option<Self> {
+        Self::read(&plain(line), program)
+    }
+
+    /// What `line`, as [`plain`] writes it, orders.
+    fn read(line: &str, program: Option<&str>) -> Option<Self> {
+        let corrected = CORRECTS.iter().find_map(|word| line.strip_prefix(word));
+        let (text, corrects) = corrected.map_or((line, false), |text| (text, true));
         let (text, corrects) = text
             .strip_suffix(" instead")
             .map_or((text, corrects), |text| (text, true));

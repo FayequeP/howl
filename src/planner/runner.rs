@@ -1162,15 +1162,23 @@ impl Task {
     /// that sent nothing for a save that names no file.
     pub fn unproven(&self) -> Option<String> {
         let program = self.program.as_deref();
-        let said = self.user_instructions().iter();
-        let orders: Option<Vec<Order>> = said.map(|line| Order::exact(line, program)).collect();
-        let orders = orders.filter(|orders| !orders.is_empty() && !self.resumes());
+        let said = self.user_instructions();
         let Some(last) = self.proven.last() else {
+            let orders: Option<Vec<Order>> = said
+                .iter()
+                .map(|line| Order::folded(line, program))
+                .collect();
+            let orders = orders.filter(|orders| !orders.is_empty() && !self.resumes());
             let checked = |order: &Order| order.close || matches!(order.save, Some(Some(_)));
             let sent = self.queue.sent().next().is_some();
             let unseen = orders.is_some_and(|orders| sent || orders.iter().any(checked));
             return unseen.then(|| "Howl did not see that happen".to_owned());
         };
+        let orders: Option<Vec<Order>> = said
+            .iter()
+            .map(|line| Order::exact(line, program))
+            .collect();
+        let orders = orders.filter(|orders| !orders.is_empty() && !self.resumes());
         if orders.is_some_and(|orders| proof::is_all(&orders, &self.proven, &self.queue)) {
             return None;
         }

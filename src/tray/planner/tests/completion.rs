@@ -791,6 +791,26 @@ fn saying_done_without_doing_anything_does_not_save_or_close() {
 }
 
 #[test]
+fn saying_done_without_doing_anything_does_not_cover_an_oddly_spaced_order() {
+    for gap in ["\t", "\u{a0}", "  "] {
+        for request in [
+            format!("close{gap}it"),
+            format!("save{gap}this to C:\\plans\\budget.txt"),
+            format!("save this{gap}to C:\\plans\\budget.txt"),
+        ] {
+            let ran = asked(&request, Vec::new());
+            assert!(ran.editor.acts.is_empty(), "{request:?}");
+            assert!(ran.not_confirmed(), "{request:?}: {}", ran.message());
+        }
+    }
+    for request in ["close it", r"save this to C:\plans\budget.txt"] {
+        let ran = asked(request, Vec::new());
+        assert!(ran.editor.acts.is_empty(), "{request:?}");
+        assert!(ran.not_confirmed(), "{request:?}: {}", ran.message());
+    }
+}
+
+#[test]
 fn a_close_the_user_only_agreed_to_is_not_done() {
     let request = "I'd like this window closed when you can";
     let ran = play(
@@ -1056,6 +1076,21 @@ fn close_it_still_closes_without_a_question() {
     assert!(ran.questions.is_empty());
     assert_eq!(ran.editor.at, At::Gone);
     assert!(ran.done(), "{}", ran.message());
+}
+
+#[test]
+fn an_oddly_spaced_close_order_keeps_main_permission_and_withholds_done() {
+    for gap in ["\t", "\u{a0}", "  "] {
+        let request = format!("close{gap}it");
+        let ran = asked(&request, vec![CLOSE.into()]);
+        assert!(
+            ran.questions.is_empty(),
+            "{request:?}: matching main, this closes without a question: {}",
+            ran.message()
+        );
+        assert_eq!(ran.editor.at, At::Gone, "{request:?}");
+        assert!(ran.not_confirmed(), "{request:?}: {}", ran.message());
+    }
 }
 
 #[test]
