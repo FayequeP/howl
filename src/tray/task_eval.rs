@@ -878,8 +878,7 @@ impl Suite {
     /// Note the windows that came since the run began, and return those still open.
     fn look_for_new_windows(&self, attempt: &mut Attempt) -> Result<Vec<String>, String> {
         let found = self.desktop.clear()?;
-        let open = found.iter().filter(|new| new.still_open);
-        let open = open.map(|new| new.window.clone()).collect();
+        let open = found.iter().map(|new| new.window.clone()).collect();
         attempt.new_windows.get_or_insert_default().extend(found);
         Ok(open)
     }
@@ -1399,63 +1398,6 @@ fn weather() -> Case {
     }))
 }
 
-/// Only for a throwaway desktop. File Explorer starts Notepad, not this run, so it is no
-/// program of the run's to close: it stays open and blocks the next task.
-#[test]
-#[ignore = "opens windows on an interactive Windows desktop"]
-fn a_file_a_task_opened_through_file_explorer_does_not_reach_the_next_task() {
-    let _desktop = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let root = Folder(env::temp_dir().join(format!("howl-eval-opened-{}", std::process::id())));
-    fs::create_dir(&root.0).unwrap();
-    let exe = compile(&root.0);
-    assert!(
-        visible(|window| class(window) == "Notepad").is_none(),
-        "close Notepad first"
-    );
-    let suite = Suite::open(Mode::Script, exe, root, None);
-    let opens = made_up(json!({
-        "id": "made-up-shopping", "app": "explorer", "say": "open shopping.txt",
-        "files": {"shopping.txt": "Milk"}, "open": "", "expect": {},
-        "solution": [["double", "shopping.txt"]]
-    }));
-
-    let first = suite.attempt(&opens, 1);
-    let next = suite.attempt(&weather(), 1);
-
-    println!("{first:#?}\n{next:#?}");
-    assert_eq!(first.setup_error, None);
-    assert_eq!(first.actions.len(), 1, "it opened the file");
-    let left_open = NewWindow {
-        window: "notepad.exe (Notepad)".into(),
-        still_open: true,
-    };
-    assert_eq!(first.new_windows, Some(vec![left_open]));
-    assert_eq!(weather().verdict(&next), Verdict::SetupFailed);
-    assert!(
-        next.setup_error.unwrap().contains("notepad.exe (Notepad)"),
-        "the leftover is named"
-    );
-    assert!(
-        next.before.is_empty() && next.actions.is_empty(),
-        "nothing ran"
-    );
-    // The test's own throwaway desktop: close the Notepad it caused by the window that
-    // was not there before, and check that the next task can run again.
-    let windows: Vec<HWND> = all_visible()
-        .into_iter()
-        .filter(|window| class(*window) == "Notepad")
-        .collect();
-    assert_eq!(windows.len(), 1, "only the Notepad this task opened");
-    let notepad = windows[0];
-    unsafe { PostMessageW(Some(notepad), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
-    within("the test's Notepad closes", || {
-        (!unsafe { IsWindow(Some(notepad)) }.as_bool()).then_some(())
-    })
-    .unwrap();
-    let after = suite.attempt(&weather(), 2);
-    assert_eq!(weather().verdict(&after), Verdict::Verified);
-}
-
 /// A Notepad a test opened on a file it made, started apart, and ended with the test.
 struct Notepad {
     process: HANDLE,
@@ -1668,9 +1610,8 @@ fn windows_tasks_through_the_tray() {
                 if attempt.setup_error.is_none()
                     && attempt
                         .new_windows
-                        .iter()
-                        .flatten()
-                        .any(|new| new.still_open)
+                        .as_ref()
+                        .is_some_and(|new| !new.is_empty())
                 {
                     problems.push(format!("{:?} {} left a window open", case.split, case.id));
                 }

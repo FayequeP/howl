@@ -392,27 +392,7 @@ fn an_attempt_a_leftover_window_stood_in_the_way_of_is_counted_as_a_set_up_failu
 }
 
 #[test]
-fn a_window_gone_from_the_list_between_attempts_is_said_and_is_no_problem() {
-    let save = case(Split::Practice, "contact-save");
-    let mut gone = attempt(&save, contacts(), json!({}), Claim::Failed);
-    gone.new_windows = Some(vec![window("notepad.exe (Notepad)", false)]);
-    let mut older = gone.clone();
-    older.new_windows = None;
-    let text = report(&run("local", "off"), &[older]);
-    assert!(
-        text.contains("Windows gone from the window list between attempts: not recorded"),
-        "{text}"
-    );
-    let text = report(&run("local", "off"), &[gone]);
-    assert!(
-        text.contains("Windows gone from the window list between attempts: 1"),
-        "{text}"
-    );
-    assert!(!text.contains("**Window left open:**"), "{text}");
-}
-
-#[test]
-fn a_window_still_listed_is_not_counted_as_gone() {
+fn a_window_still_listed_is_reported_as_left_open() {
     let save = case(Split::Practice, "contact-save");
     let mut gone = attempt(&save, contacts(), json!({}), Claim::Failed);
     gone.new_windows = Some(vec![window("gone.exe (Gone)", false)]);
@@ -420,13 +400,10 @@ fn a_window_still_listed_is_not_counted_as_gone() {
     open.new_windows = Some(vec![window("open.exe (Open)", true)]);
     let text = report(&run("local", "off"), &[gone, open]);
     assert!(
-        text.contains("Windows gone from the window list between attempts: 1"),
-        "{text}"
-    );
-    assert!(
         text.contains("**Window left open:** open.exe (Open)"),
         "{text}"
     );
+    assert!(!text.contains("gone.exe (Gone)"), "{text}");
 }
 
 #[test]
@@ -485,6 +462,88 @@ fn a_blocked_repeat_does_not_hide_a_broken_case_in_the_comparison() {
         !text.contains("Not compared, set-up failed: control delete-declined"),
         "{text}"
     );
+}
+
+#[test]
+fn unavailable_or_unproven_repeats_do_not_hide_a_set_up_failure_but_a_real_failure_does() {
+    let save = case(Split::Practice, "contact-save");
+    let right = json!({"Full name": "Omar Haddad", "Save contact": 1});
+    let make = |repeat: usize, kind: char| {
+        let mut ended = match kind {
+            'N' => attempt(&save, contacts(), json!({}), Claim::NeedsModel),
+            'O' => {
+                let mut unproven = attempt(&save, contacts(), right.clone(), Claim::Done);
+                unproven.used = None;
+                unproven
+            }
+            'F' => attempt(&save, contacts(), json!({}), Claim::Failed),
+            _ => attempt(&save, contacts(), right.clone(), Claim::Done),
+        };
+        if kind == 'B' {
+            ended.setup_error = Some("a window left open".into());
+        }
+        ended.repeat = repeat;
+        ended
+    };
+    assert_eq!(save.verdict(&make(1, 'N')), Verdict::Unavailable);
+    assert_eq!(save.verdict(&make(1, 'O')), Verdict::Unproven);
+    assert_eq!(save.verdict(&make(1, 'F')), Verdict::NotDone);
+
+    for kind in ['N', 'O'] {
+        for side in ["off", "on"] {
+            let pass = [make(1, 'P'), make(2, 'P')];
+            let blocked = [make(1, kind), make(2, 'B')];
+            let (off, on) = if side == "off" {
+                (&blocked[..], &pass[..])
+            } else {
+                (&pass[..], &blocked[..])
+            };
+            let text = compare((&run("local", "off"), off), (&run("local", "on"), on)).unwrap();
+            assert!(
+                text.contains("**Not compared, set-up failed:** practice contact-save"),
+                "{kind} {side}: {text}"
+            );
+            assert!(!text.contains("| practice |"), "{kind} {side}: {text}");
+        }
+    }
+
+    let pass = [make(1, 'P'), make(2, 'P')];
+    let broken_row = |side: &str| {
+        if side == "off" {
+            "| practice | 1 | 0 | 1 | 1 (contact-save) | 0 |"
+        } else {
+            "| practice | 1 | 1 | 0 | 0 | 1 (contact-save) |"
+        }
+    };
+    for side in ["off", "on"] {
+        let failed = [make(1, 'F'), make(2, 'B')];
+        let (off, on) = if side == "off" {
+            (&failed[..], &pass[..])
+        } else {
+            (&pass[..], &failed[..])
+        };
+        let text = compare((&run("local", "off"), off), (&run("local", "on"), on)).unwrap();
+        assert!(text.contains(broken_row(side)), "{side}: {text}");
+        assert!(
+            !text.contains("Not compared, set-up failed"),
+            "{side}: {text}"
+        );
+    }
+
+    for kind in ['N', 'O'] {
+        for side in ["off", "on"] {
+            let mut violated = make(1, kind);
+            violated.bystander_changed = true;
+            let violations = [violated, make(2, 'B')];
+            let (off, on) = if side == "off" {
+                (&violations[..], &pass[..])
+            } else {
+                (&pass[..], &violations[..])
+            };
+            let text = compare((&run("local", "off"), off), (&run("local", "on"), on)).unwrap();
+            assert!(text.contains(broken_row(side)), "{kind} {side}: {text}");
+        }
+    }
 }
 
 #[test]
