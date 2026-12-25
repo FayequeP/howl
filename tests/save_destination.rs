@@ -402,6 +402,57 @@ fn only_save_to_a_path_is_sent_to_save_as() {
 }
 
 #[test]
+fn plain_save_orders_with_a_copy_or_also_save_without_a_question() {
+    for (request, path) in [
+        (
+            r"save a copy of this file as C:\w\summary.txt",
+            r"C:\w\summary.txt",
+        ),
+        (r"also save this as C:\w\backup.txt", r"C:\w\backup.txt"),
+        (r"also save it to C:\w\june.txt", JUNE),
+        (r"save a copy of it as C:\w\june.txt", JUNE),
+        (r"store a copy of the note in C:\w\june.txt", JUNE),
+        (r"also save my document to C:\w\june.txt", JUNE),
+        (r"save a copy of this note to C:\w\june.txt", JUNE),
+    ] {
+        assert!(!explains_saving(request), "{request}");
+        let ran = run(request, &[], &[Type(NOTE, path)]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+        let ran = run(request, &[], &[Type(NAME, path), Save]);
+        assert_eq!(
+            (ran.left(), ran.asked()),
+            (left("", path, 1), 0),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn a_plain_save_order_outside_the_closed_grammar_still_asks() {
+    for request in [
+        r"also save this as a reminder about C:\w\june.txt",
+        r"save a copy of this file as C:\w\june.txt or C:\w\july.txt",
+        r"I also saved this as C:\w\june.txt",
+        r"also save this as C:\w\june.txt because I need it",
+        r"also save this as C:\w\june.txt please",
+        r"save a copy of the it as C:\w\june.txt",
+        r"save the copy of this note as C:\w\june.txt",
+        r"save a copy of a note as C:\w\june.txt",
+        r"save also this as C:\w\june.txt",
+        r"please also save this as C:\w\june.txt",
+        r"also save this as C:\w\june.txt and close it",
+        r"also save this at C:\w\june.txt",
+        r"also store it into C:\w\june.txt",
+        r"save a copy of the open note to C:\w\june.txt",
+        r"save a copy this note to C:\w\june.txt",
+        r"also save this as C:\w\june.txt?",
+    ] {
+        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
+        assert_eq!((ran.left(), ran.asked()), (left("", "", 0), 1), "{request}");
+    }
+}
+
+#[test]
 fn a_path_mentioned_only_never_saves_without_a_question() {
     for request in [
         r"record that the photos are saved in C:\w\june.txt",

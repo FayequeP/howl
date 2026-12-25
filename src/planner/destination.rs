@@ -798,6 +798,46 @@ fn clause_orders(said: &[Said], at: usize) -> bool {
     }
 }
 
+/// Whether the whole `line` is a plain first-request order to save to its one `path`: an
+/// optional leading "also", "save" or "store", optionally "a copy of", "it", "this", or
+/// "this"/"the"/"my" with "note", "document" or "file", "to", "as" or "in", and `path`
+/// last.
+fn plain_order(line: &str, path: &Found) -> bool {
+    if !path.exact {
+        return false;
+    }
+    let quote = |c: char| "\"'`“”‘’".contains(c);
+    let after = line[path.at + path.text.len()..]
+        .trim_start_matches(quote)
+        .trim();
+    if !after.trim_end_matches(['.', '!', ',']).is_empty() {
+        return false;
+    }
+    let before = line[..path.at].trim_end_matches(quote).to_lowercase();
+    let words: Vec<&str> = before.split_whitespace().collect();
+    let words = words.strip_prefix(&["also"]).unwrap_or(&words);
+    let Some((verb, rest)) = words.split_first() else {
+        return false;
+    };
+    if !matches!(*verb, "save" | "store") {
+        return false;
+    }
+    let rest = rest.strip_prefix(&["a", "copy", "of"]).unwrap_or(rest);
+    let Some((into, thing)) = rest.split_last() else {
+        return false;
+    };
+    if !matches!(*into, "to" | "as" | "in") {
+        return false;
+    }
+    match thing {
+        [it] => matches!(*it, "it" | "this"),
+        [det, noun] => {
+            matches!(*det, "this" | "the" | "my") && matches!(*noun, "note" | "document" | "file")
+        }
+        _ => false,
+    }
+}
+
 /// Whether the first request `line` orders a save to its one path, and does nothing else
 /// with it. Only the exact whole-message forms a correction may take, or a listed order to
 /// save, count; any other request with a path only mentions it.
@@ -811,6 +851,9 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
     let prefix = &line[..paths[0].at];
     if prefix.contains([',', ';', ':', '—', '–']) {
         return false;
+    }
+    if plain_order(line, &paths[0]) {
+        return true;
     }
     let marked = marked(line, paths);
     let mut ordered = false;
@@ -1448,6 +1491,70 @@ mod tests {
             (r"use C:\w\june.txt as the file name", r"C:\w\june.txt"),
         ] {
             assert_eq!(asked(&[said]), path, "{said}");
+        }
+    }
+
+    #[test]
+    fn plain_save_orders_with_a_copy_or_also_save_to_a_path() {
+        for (said, path) in [
+            (
+                r"save a copy of this file as C:\w\summary.txt",
+                r"C:\w\summary.txt",
+            ),
+            (r"also save this as C:\w\backup.txt", r"C:\w\backup.txt"),
+            (r"also save it to C:\w\june.txt", r"C:\w\june.txt"),
+            (r"save a copy of it as C:\w\june.txt", r"C:\w\june.txt"),
+            (
+                r"store a copy of the note in C:\w\june.txt",
+                r"C:\w\june.txt",
+            ),
+            (r"also save my document to C:\w\june.txt", r"C:\w\june.txt"),
+            (
+                r"save a copy of this note to C:\w\june.txt",
+                r"C:\w\june.txt",
+            ),
+            (r"Also store this file as C:\w\june.txt.", r"C:\w\june.txt"),
+            (
+                r"also save a copy of the file in C:\w\june.txt",
+                r"C:\w\june.txt",
+            ),
+            (r"store my document in C:\w\june.txt", r"C:\w\june.txt"),
+            (r#"also save this as "C:\w\june.txt""#, r"C:\w\june.txt"),
+        ] {
+            assert_eq!(asked(&[said]), path, "{said}");
+            let line = said.to_owned();
+            let destination =
+                Destination::asked(std::slice::from_ref(&line)).expect("a place to save");
+            assert!(!destination.mention, "{said}");
+            assert!(
+                destination
+                    .typed_elsewhere(path, false, std::slice::from_ref(&line))
+                    .is_some(),
+                "{said}"
+            );
+            assert!(destination.saved_as(path).is_none(), "{said}");
+        }
+        for said in [
+            r"also save this as a reminder about C:\w\june.txt",
+            r"save a copy of this file as C:\w\june.txt or C:\w\july.txt",
+            r"I also saved this as C:\w\june.txt",
+            r"also save this as C:\w\june.txt because I need it",
+            r"also save this as C:\w\june.txt please",
+            r"save a copy of the it as C:\w\june.txt",
+            r"save the copy of this note as C:\w\june.txt",
+            r"save a copy of a note as C:\w\june.txt",
+            r"save also this as C:\w\june.txt",
+            r"please also save this as C:\w\june.txt",
+            r"also save this as C:\w\june.txt and close it",
+            r"also save this as C:\w\june.txt now",
+            r"also save this as C:\w\june.txt?",
+            r"also save this at C:\w\june.txt",
+            r"also store it into C:\w\june.txt",
+            r"save a copy this note to C:\w\june.txt",
+            r"save a copy of the open note to C:\w\june.txt",
+            r"save a copy of the this note to C:\w\june.txt",
+        ] {
+            assert!(matches!(asked(&[said]).as_str(), "?" | "-"), "{said}");
         }
     }
 
