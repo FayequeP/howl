@@ -301,6 +301,17 @@ fn start(launch: LaunchOptions) -> Result<()> {
     }
 }
 
+/// The user's saved notes, for the activity log and the runs kept in the app window to
+/// leave out.
+fn saved_notes() -> Vec<String> {
+    let notes = notes_window::file().and_then(|file| file.load().ok());
+    let context = howlpc::planner::notes::Context {
+        notes: notes.unwrap_or_default(),
+        recent: Vec::new(),
+    };
+    context.texts()
+}
+
 fn encode_setup_step(step: Option<WizardStep>) -> isize {
     step.map_or(0, |step| (step as isize) + 1)
 }
@@ -524,8 +535,8 @@ impl App {
                 layout.window(COMMAND_TITLE, 520, 298)?,
                 layout.window(WIZARD_TITLE, 560, 398)?,
             );
-            let runs = Arc::new(Runs::default());
-            let log = ActivityLog::new(ActivityLog::default_path());
+            let runs = Arc::new(Runs::without_words_of(saved_notes));
+            let log = ActivityLog::new(ActivityLog::default_path()).without_words_of(saved_notes);
             log.watch(runs.watch());
             let controls = Arc::new(TaskControls::new(log));
             let speak_setting = SpeakSetting::default_location();
@@ -1144,7 +1155,11 @@ impl App {
     }
 
     /// Start the mute for a reply that is about to be spoken, and its short poll.
+    /// With spoken replies off nothing will be spoken, so nothing is muted.
     fn begin_reply(&mut self) {
+        if !self.speech.enabled() {
+            return;
+        }
         if let Some(after) = open_mic::reply_started(&mut self.reply_mute, Instant::now()) {
             self.arm_mute_timer(after);
         }
@@ -6282,6 +6297,67 @@ $form.Controls.Add($edit)
         );
     }
 
+    /// The menu's saved-task delete prompt starts a reply only when spoken replies
+    /// are on. With them off the box still opens and a Stop still closes it, but no
+    /// reply starts and the hands-free microphone is not muted for one.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_delete_prompt_mutes_only_when_spoken_replies_are_on() {
+        let _stop = stop_test();
+        let mut app = test_app();
+        let hwnd = app.command.0 as isize;
+        let stop_the_box = || {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                unsafe {
+                    let _ =
+                        PostMessageW(Some(HWND(hwnd as *mut _)), STOP_EVENT, WPARAM(0), LPARAM(0));
+                }
+                Instant::now()
+            })
+        };
+
+        app.apply_speak_replies(false, false, false);
+        app.menu_tasks = vec!["morning".into()];
+        let stop = stop_the_box();
+        app.saved_task(saved::MENU_FIRST + 1);
+        let at_stop = stop.join().expect("the stop was posted");
+        let _ = super::safety::take_pending();
+        assert!(
+            !app.reply_mute.muted_at(at_stop),
+            "with replies off the delete prompt must not mute the microphone"
+        );
+        assert!(
+            app.speech.hushed(),
+            "the prompt opened and the Stop closed its box"
+        );
+        assert_eq!(
+            app.voice_hint_detail.as_deref(),
+            Some("Kept \"morning\"."),
+            "the box still answered No for the saved task"
+        );
+
+        app.apply_speak_replies(true, false, false);
+        app.menu_tasks = vec!["evening".into()];
+        let stop = stop_the_box();
+        app.saved_task(saved::MENU_FIRST + 1);
+        let at_stop = stop.join().expect("the stop was posted");
+        let _ = super::safety::take_pending();
+        assert!(
+            app.reply_mute.muted_at(at_stop),
+            "with replies on the spoken delete prompt still mutes the microphone"
+        );
+        assert!(
+            app.speech.hushed(),
+            "the prompt opened and the Stop closed its box"
+        );
+        assert_eq!(
+            app.voice_hint_detail.as_deref(),
+            Some("Kept \"evening\"."),
+            "the box still answered No for the saved task"
+        );
+    }
+
     /// Records what the tray asks the overlay to show, for a test that cannot see
     /// the desktop.
     #[derive(Clone, Default)]
@@ -7391,6 +7467,72 @@ $form.Height = 320
         assert_eq!(ended.id, id);
         assert!(!ended.is_running(), "and keeps the ending after");
         assert!(!ended.ending.is_empty(), "the ending line is kept");
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn a_finished_command_keeps_no_word_of_the_saved_notes() {
+        let _stop = stop_test();
+        let file = notes_window::file().expect("a test's notes file");
+        let mut notes = howlpc::planner::notes::Notes::default();
+        notes.set_about("My case is Wisteriacrescent");
+        file.save(&notes).unwrap();
+        let mut app = test_app();
+        app.open_app_window();
+        app.voice_status = Status::Working;
+        app.active_request = 7;
+        app.last_request = 7;
+        app.controls.active.store(7, Ordering::SeqCst);
+        app.runs.lock().begin(
+            7,
+            Some("Wisteriacrescent - Editor"),
+            SystemTime::now(),
+            Instant::now(),
+        );
+        let detail = "Sent to \"Open the file ---- Wiste…\", but no change was confirmed.";
+        app.finish(Finished {
+            outcome: Some(StepOutcome::Completed(Verification::Unknown)),
+            executed_any: true,
+            confirmation: None,
+            detail: detail.into(),
+            ..approval_finished()
+        });
+        let kept = app.runs.lock().shown().cloned().expect("the run");
+        file.save(&howlpc::planner::notes::Notes::default())
+            .unwrap();
+        assert_eq!(app.voice_hint_detail.as_deref(), Some(detail));
+        assert_eq!(kept.target.as_deref(), Some("[from your notes] - Editor"));
+        assert!(kept.ending.starts_with("Sent to"), "{}", kept.ending);
+        assert!(!kept.ending.contains("Wist"), "{}", kept.ending);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn the_activity_log_file_holds_no_word_of_the_saved_notes() {
+        let _stop = stop_test();
+        let file = notes_window::file().expect("a test's notes file");
+        let mut notes = howlpc::planner::notes::Notes::default();
+        notes.set_about("My case is Wisteriacrescent");
+        file.save(&notes).unwrap();
+        let app = test_app();
+        let log = &app.controls.log;
+        log.record(Entry::window_step(
+            "click Wisteriacrescent".into(),
+            "Wisteriacrescent".into(),
+            "click".into(),
+            StepOutcome::Completed(Verification::Verified),
+            false,
+        ));
+        file.save(&howlpc::planner::notes::Notes::default())
+            .unwrap();
+        let written = std::fs::read_to_string(log.path().expect("the log")).unwrap();
+        let line = written.lines().last().expect("a line");
+        assert!(
+            line.ends_with(
+                " | instruction: click [from your notes] | control: [from your notes] | action: click | result: done | approval: not needed"
+            ),
+            "{line}"
+        );
     }
 
     #[test]

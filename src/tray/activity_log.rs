@@ -143,6 +143,9 @@ pub enum Answer {
     Stopped,
 }
 
+/// How the log starts a line for a step that took the user's screen.
+const SCREEN_NEEDED: &str = "Needed the screen for";
+
 /// How the log records a question that Stop closed or kept from opening.
 pub const STOPPED_ANSWER: &str = "stopped by you, counted as no";
 
@@ -381,7 +384,7 @@ impl Entry {
     ) -> Self {
         let action = operation.map_or_else(|| "-".to_string(), action_text);
         Self::note(&format!(
-            "Needed the screen for {action} in {}",
+            "{SCREEN_NEEDED} {action} in {}",
             window_label(window, typed)
         ))
     }
@@ -467,6 +470,32 @@ impl Entry {
         Self {
             instruction,
             ..Self::note("-")
+        }
+    }
+
+    /// This entry as the file may hold it: none of the words of `noted`, whole or cut, in
+    /// what the user, an app or a saved task named. The words Howl reports a result in stay
+    /// as they are, since the log view reads them, and so does a job's label.
+    fn without_words_of(self, noted: &[String]) -> Self {
+        let kept = |text: &str| mask_noted(text, noted);
+        let label = self
+            .instruction
+            .strip_prefix("Howl Jr job ")
+            .map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()))
+            .map_or(0, |rest| self.instruction.len() - rest.len());
+        let (label, instruction) = self.instruction.split_at(label);
+        let reason = match self.result.split_once(": ") {
+            Some((ended, _)) => ended.len(),
+            None if self.result.starts_with(SCREEN_NEEDED) => SCREEN_NEEDED.len(),
+            None => self.result.len(),
+        };
+        let (ended, reason) = self.result.split_at(reason);
+        Self {
+            instruction: format!("{label}{}", kept(instruction)),
+            control: kept(&self.control),
+            action: kept(&self.action),
+            result: format!("{ended}{}", kept(reason)),
+            ..self
         }
     }
 
@@ -737,6 +766,17 @@ impl Typed {
         self.hide_with(text, None)
     }
 
+    /// [`Typed::hide`], with a short value hidden inside a longer word too.
+    pub fn hide_anywhere(&self, text: &str) -> String {
+        let (mut parts, words) = self.split(None);
+        parts.extend(words);
+        let (hidden, _) = hide(text, &parts, &[]);
+        if leaks(&hidden, &parts) {
+            return HIDDEN_TEXT.to_string();
+        }
+        hidden
+    }
+
     /// [`Typed::hide`], with `current` typed too.
     pub fn hide_with(&self, text: &str, current: Option<&str>) -> String {
         let (parts, words) = self.split(current);
@@ -984,19 +1024,36 @@ fn too_common(word: &str) -> bool {
 /// `text` with each word of `noted` (the user's About me and app notes) hidden as
 /// [`hide_noted`] hides it, but word by word: the whole line is never replaced,
 /// so a line Howl frames keeps that framing. Common words are left alone (see
-/// [`too_common`]).
+/// [`too_common`]). A word cut inside one of them is hidden too (see [`cut_notes`]),
+/// and a line masked before keeps its marks.
 pub fn mask_noted(text: &str, noted: &[String]) -> String {
+    mask_with(text, noted, true)
+}
+
+/// [`mask_noted`] for a live line: a cut word stays, so choices can be told apart.
+pub fn mask_whole(text: &str, noted: &[String]) -> String {
+    mask_with(text, noted, false)
+}
+
+fn mask_with(text: &str, noted: &[String], cut: bool) -> String {
     if noted.is_empty() {
         return text.to_owned();
+    }
+    if text.contains(NOTE_TEXT) {
+        let parts: Vec<String> = text
+            .split(NOTE_TEXT)
+            .map(|part| mask_with(part, noted, cut))
+            .collect();
+        return parts.join(NOTE_TEXT);
     }
     let limit = text.chars().count();
     let mut parts: Vec<Vec<Glyph>> = Vec::new();
     let mut words: Vec<Vec<Glyph>> = Vec::new();
+    if cut {
+        words.extend(cut_notes(text, noted).iter().map(|cut| known(cut)));
+    }
     for note in noted {
-        let kept: Vec<String> = note_words(note, true)
-            .into_iter()
-            .filter(|word| !too_common(word))
-            .collect();
+        let kept = masked_words(note);
         for pair in kept.windows(2) {
             let glued = format!("{}{}", pair[0], pair[1]);
             if glued.chars().count() <= limit {
@@ -1012,6 +1069,53 @@ pub fn mask_noted(text: &str, noted: &[String]) -> String {
             .map(|c| vec![Glyph::Known(c)]),
     );
     hide_as(text, &parts, &words, NOTE_TEXT).0
+}
+
+/// The words of `note` that [`mask_noted`] hides.
+fn masked_words(note: &str) -> Vec<String> {
+    note_words(note, true)
+        .into_iter()
+        .filter(|word| !too_common(word))
+        .collect()
+}
+
+/// What `text` holds of a word of `noted`, or of a run of them written without spaces,
+/// that was cut: its start before a "…" or [`HIDDEN_TEXT`], or any part of it after
+/// [`HIDDEN_TEXT`], which stands for typed text that held the rest.
+pub fn cut_notes(text: &str, noted: &[String]) -> Vec<String> {
+    let apart = |c: char| !c.is_alphanumeric();
+    let hidden = || text.match_indices(HIDDEN_TEXT);
+    let cuts: Vec<&str> = text
+        .match_indices('…')
+        .chain(hidden())
+        .filter_map(|(at, _)| text[..at].rsplit(apart).next())
+        .filter(|cut| !cut.is_empty())
+        .collect();
+    let rests: Vec<&str> = hidden()
+        .filter_map(|(at, mark)| text[at + mark.len()..].split(apart).next())
+        .filter(|rest| !rest.is_empty())
+        .collect();
+    let mut found = Vec::new();
+    if cuts.is_empty() && rests.is_empty() {
+        return found;
+    }
+    for note in noted {
+        let words = masked_words(note);
+        let run = words.concat();
+        let mut at = 0;
+        for word in &words {
+            let starts = |cut: &&&str| prefix_match(&run[at..], &known(cut)).is_some();
+            found.extend(cuts.iter().filter(starts).map(|cut| (*cut).to_owned()));
+            at += word.len();
+        }
+        let holds = |rest: &&&str| {
+            let rest = known(rest);
+            run.char_indices()
+                .any(|(at, _)| prefix_match(&run[at..], &rest).is_some())
+        };
+        found.extend(rests.iter().filter(holds).map(|rest| (*rest).to_owned()));
+    }
+    found
 }
 
 /// The paths and names `note` writes, as [`operands`] finds them. A [`COMMON_WORDS`]
@@ -1549,6 +1653,8 @@ pub struct ActivityLog {
     lock: Mutex<()>,
     /// Entries as they are recorded, for the app window's run view.
     sink: Mutex<Option<Sink>>,
+    /// Reads the user's notes, whose words the file never holds.
+    notes: Option<fn() -> Vec<String>>,
 }
 
 impl ActivityLog {
@@ -1557,6 +1663,16 @@ impl ActivityLog {
             path,
             lock: Mutex::new(()),
             sink: Mutex::new(None),
+            notes: None,
+        }
+    }
+
+    /// This log, keeping the words of the notes `notes` reads out of its file.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn without_words_of(self, notes: fn() -> Vec<String>) -> Self {
+        Self {
+            notes: Some(notes),
+            ..self
         }
     }
 
@@ -1606,7 +1722,8 @@ impl ActivityLog {
         if let Some(sink) = sink {
             sink(&entry);
         }
-        let _ = self.append(&entry);
+        let noted = self.notes.map(|read| read()).unwrap_or_default();
+        let _ = self.append(&entry.without_words_of(&noted));
     }
 
     /// Ensure the file exists, so it can be opened even before anything ran.

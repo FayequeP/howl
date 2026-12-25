@@ -510,11 +510,22 @@ fn start_job(
             ends(JobEvent::Ended { number, end });
         },
     );
-    let detail = match started {
-        Ok(number) => jobs::started_message(number, goal),
-        Err(message) => message,
+    job_finished(window, goal, started)
+}
+
+/// What the request that starts a Howl Jr background job ends with: the shown start
+/// message, and a spoken sentence that says it started, never that it finished.
+fn job_finished(
+    window: TargetWindow,
+    goal: &str,
+    started: std::result::Result<u64, String>,
+) -> Finished {
+    let (began, detail) = match started {
+        Ok(number) => (true, jobs::started_message(number, goal)),
+        Err(message) => (false, message),
     };
     Finished::without_action(Some(window), detail)
+        .with_speech(Some(reply_speech::job_started(began)))
 }
 
 /// The install the setup wizard found, if it is complete.
@@ -1028,6 +1039,37 @@ mod tests {
         assert!(!request(Job::Demo, true).drives());
         assert!(request(Job::Typed("type Hello into Subject".into()), true).drives());
         assert!(!request(Job::Typed("type Hello into Subject".into()), false).drives());
+    }
+
+    #[test]
+    fn starting_a_background_job_says_it_started_and_never_that_it_finished() {
+        let window = TargetWindow {
+            hwnd: 0,
+            title: "Notes".into(),
+        };
+        let goal = "sort the downloads folder";
+        let finished = job_finished(window.clone(), goal, Ok(1));
+        assert_eq!(finished.outcome, None, "the start is the whole result");
+        assert!(
+            finished
+                .detail
+                .starts_with("Started Howl Jr job 1 in the background"),
+            "shown: {}",
+            finished.detail
+        );
+        assert_eq!(finished.speech, Some(reply_speech::JOB_STARTED));
+        let said = reply_speech::sentence(finished.outcome, finished.speech, finished.question);
+        assert_eq!(said, reply_speech::JOB_STARTED);
+        assert_ne!(said, reply_speech::FAILED, "started is not a failure");
+        assert!(!said.contains(goal), "the goal is never spoken: {said}");
+
+        let refused = job_finished(window, goal, Err("Howl Jr is already working.".into()));
+        assert_eq!(refused.detail, "Howl Jr is already working.");
+        assert_eq!(
+            reply_speech::sentence(refused.outcome, refused.speech, refused.question),
+            reply_speech::FAILED,
+            "a job that did not start says it failed"
+        );
     }
     use crate::safety_controls::native::hook_probe;
     use howlpc::actions::input::{self, InputSink, InputStep, PlayError};
