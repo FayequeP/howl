@@ -5018,10 +5018,8 @@ $form.Controls.Add($edit)
         use std::process::{Command, Stdio};
 
         let out = env::temp_dir().join(format!("howl-jr-fixture-{}.txt", std::process::id()));
-        let timing = env::temp_dir().join(format!(
-            "howl-jr-fixture-timing-{}.txt",
-            std::process::id()
-        ));
+        let timing =
+            env::temp_dir().join(format!("howl-jr-fixture-timing-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&out);
         let _ = std::fs::remove_file(&timing);
         /// Closes the fixture however the test ends.
@@ -5032,7 +5030,7 @@ $form.Controls.Add($edit)
                 let _ = self.0.wait();
             }
         }
-        let fixture = Fixture(
+        let mut fixture = Fixture(
             Command::new("powershell.exe")
                 .args([
                     "-NoProfile",
@@ -5109,6 +5107,7 @@ $form.Controls.Add($edit)
             let mut desk = planner::LiveDesk::for_target(&target).expect("read the fixture window");
             let mut questions = Vec::new();
             let logged = std::cell::RefCell::new(Vec::new());
+            let job_started = Instant::now();
             let end = run_job(
                 1,
                 "fill in the customer name Asha Rao",
@@ -5135,9 +5134,14 @@ $form.Controls.Add($edit)
             let front_title = window_text(front);
             let typed = std::fs::read_to_string(&out).unwrap_or_default();
             let handler_timing = std::fs::read_to_string(&timing).unwrap_or_default();
+            let fixture_exit = fixture.0.try_wait();
+            let window_alive = unsafe { IsWindow(Some(form)) }.as_bool();
             eprintln!(
-                "DIAG test typed={typed:?} timing={handler_timing:?} end={:?} message={:?}",
-                end.kind, end.message
+                "DIAG test total_ms={} job_ms={} fixture_exit={fixture_exit:?} window_alive={window_alive} typed={typed:?} timing={handler_timing:?} end={:?} message={:?}",
+                started.elapsed().as_millis(),
+                job_started.elapsed().as_millis(),
+                end.kind,
+                end.message
             );
 
             DestroyWindow(other)?;
