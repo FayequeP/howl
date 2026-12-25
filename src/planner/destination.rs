@@ -213,8 +213,12 @@ impl Destination {
             }
             let before = latest.clone();
             let mut kept = follow(line, &paths, &mut latest);
+            let followed = matches!(
+                &latest,
+                Some(Some(place)) if !paths.is_empty() && same(place, &paths[0].text)
+            );
             let first_with_path = before.is_none() && !paths.is_empty();
-            let whole = first_with_path && whole_order(line, &paths);
+            let whole = first_with_path && whole_order(line, &paths, followed);
             // Once there is a place, only a message that does nothing but correct it moves
             // it. Any other with a path may just mention that one, so the user decides.
             if before.is_some() && !paths.is_empty() {
@@ -860,17 +864,18 @@ fn plain_order(line: &str, path: &Found) -> bool {
 
 /// Whether the first request `line` is one whole order to save to its one path: an exact
 /// order, or clauses that each order that save or are a closed whole companion.
-fn whole_order(line: &str, paths: &[Found]) -> bool {
+fn whole_order(line: &str, paths: &[Found], followed: bool) -> bool {
     if paths.len() != 1 || !paths[0].exact {
         return false;
     }
     if exact(line, paths).is_some() || save_order(line, paths) || plain_order(line, &paths[0]) {
         return true;
     }
-    if line[..paths[0].at].contains([':', '=', '[']) {
+    if line[..paths[0].at].contains([',', ';', ':', '—', '–', '=', '[']) {
         return false;
     }
     let mut marked = marked(line, paths);
+    let mut wishes = 0;
     for wish in [
         "i want you to ",
         "i need you to ",
@@ -879,14 +884,32 @@ fn whole_order(line: &str, paths: &[Found]) -> bool {
         "don't forget to ",
         "dont forget to ",
     ] {
+        wishes += marked.matches(wish).count();
         marked = marked.replace(wish, "");
+    }
+    let trimmed = marked.trim_start();
+    let wished_use_suffix = wishes > 0
+        && !has_ending(&paths[0].text)
+        && line[paths[0].at + paths[0].text.len()..]
+            .trim_start_matches(['"', '\'', '”', '’'])
+            .trim_start()
+            .to_lowercase()
+            .starts_with("as ");
+    if wished_use_suffix {
+        return false;
+    }
+    let moved_or_then =
+        wishes == 1 && (trimmed.starts_with("move ") || trimmed.starts_with("then "));
+    if wishes > 0 && !followed && !moved_or_then {
+        return false;
+    }
+    let parsed = clauses(&marked);
+    if wishes > 0 && trimmed.starts_with("and ") {
+        return false;
     }
     let mut ordered = false;
     let mut call_me = false;
-    for clause in clauses(&marked) {
-        if clause.said.is_empty() {
-            continue;
-        }
+    for clause in parsed.into_iter().filter(|clause| !clause.said.is_empty()) {
         if clause.asks || clause.governed {
             return false;
         }
@@ -1316,7 +1339,7 @@ fn starts_file_name(rest: &str) -> bool {
     let words: Vec<String> = rest
         .split_whitespace()
         .map(|word| {
-            word.trim_end_matches(|c| ".,;:!?)]}".contains(c))
+            word.trim_end_matches(|c| ".,;:!?]".contains(c))
                 .trim_matches(|c| matches!(c, '"' | '\''))
                 .to_lowercase()
         })
@@ -1332,7 +1355,7 @@ fn starts_file_name(rest: &str) -> bool {
 
 /// `word` without the marks a sentence puts after it.
 fn bare(word: &str) -> &str {
-    word.trim_end_matches(|c| ".,;:!?)]}".contains(c))
+    word.trim_end_matches(|c| ".,;:!?]".contains(c))
 }
 
 /// Whether the last part of `path` ends as a file does, such as .txt but not .5.
