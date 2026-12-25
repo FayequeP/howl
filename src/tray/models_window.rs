@@ -2131,6 +2131,138 @@ mod tests {
     }
 
     #[test]
+    fn what_is_sent_for_your_model_server_tells_the_truth_for_each_address() {
+        let cases = [
+            (
+                "https://192.0.2.40/v1",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "http://127.0.0.1:11434/v1",
+                true,
+                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://localhost:11434/v1",
+                true,
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                true,
+                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "https://localhost:1@remote.example/v1",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "127.0.0.1:11434/v1",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+        ];
+        for (address, local, where_line) in cases {
+            for model in ["", "qwen"] {
+                let mut form = Form::default();
+                form.choose(Provider::LocalServer);
+                form.address = address.to_owned();
+                form.model = model.to_owned();
+                let view = View {
+                    picked: Item::LocalServer,
+                    address: address.to_owned(),
+                    model: model.to_owned(),
+                    ..View::default()
+                };
+                let text = what_is_sent(&view, &form);
+                let expected = if local && !model.is_empty() {
+                    models::privacy_notice(&ModelSettings::Local {
+                        url: address.to_owned(),
+                        model: model.to_owned(),
+                    })
+                } else {
+                    where_line.to_owned()
+                };
+                assert_eq!(text, expected, "address {address:?}, model {model:?}");
+                for secret in ["localhost:1@", "remote.example"] {
+                    assert!(!text.contains(secret), "{secret:?} in {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_sent_for_an_openai_compatible_address_tells_the_truth() {
+        let cases = [
+            (
+                "https://192.0.2.40/v1",
+                true,
+                "Sent to 192.0.2.40 with your key · its charges apply",
+            ),
+            (
+                "http://127.0.0.1:11434/v1",
+                true,
+                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://localhost:11434/v1",
+                true,
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                true,
+                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "https://localhost:1@remote.example/v1",
+                false,
+                "Sent with your key · its charges apply",
+            ),
+            ("", false, "Sent with your key · its charges apply"),
+            (
+                "127.0.0.1:11434/v1",
+                false,
+                "Sent with your key · its charges apply",
+            ),
+        ];
+        for (address, valid, where_line) in cases {
+            for model in ["", "gpt-test"] {
+                let mut form = Form::default();
+                form.choose(Provider::OpenAiKey);
+                form.address = address.to_owned();
+                form.model = model.to_owned();
+                let view = View {
+                    picked: Item::OpenAi,
+                    address: address.to_owned(),
+                    model: model.to_owned(),
+                    ..View::default()
+                };
+                let text = what_is_sent(&view, &form);
+                let expected = if valid && !model.is_empty() {
+                    models::privacy_notice(&ModelSettings::OpenAiCompatible {
+                        base_url: address.to_owned(),
+                        model: model.to_owned(),
+                    })
+                } else {
+                    where_line.to_owned()
+                };
+                assert_eq!(text, expected, "address {address:?}, model {model:?}");
+                for secret in ["localhost:1@", "remote.example"] {
+                    assert!(!text.contains(secret), "{secret:?} in {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn local_model_on_explains_running_on_this_pc_not_off() {
         let view = View {
             local: LocalSettings {

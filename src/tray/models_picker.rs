@@ -5,7 +5,7 @@
 //! wins, then the local model, then Off.
 
 use howlpc::{
-    brain::models::ModelSettings,
+    brain::models::{ModelSettings, is_local_server_url},
     llm::{
         LocalSettings, ModelSpec,
         catalog::{CATALOG, KNOWN, RUNTIME_BYTES},
@@ -435,27 +435,25 @@ impl View {
 
     /// Where the picked entry sends what Howl asks it.
     pub fn where_line(&self) -> String {
-        let host = |address: &str| {
-            address
-                .split("://")
-                .nth(1)
-                .unwrap_or(address)
-                .split('/')
-                .next()
-                .unwrap_or(address)
-                .to_owned()
-        };
         match self.picked {
             Item::Local(_) => "Runs on this PC · nothing leaves the PC".to_owned(),
-            Item::LocalServer => format!(
-                "Sent to {} on this PC · nothing leaves the PC",
-                host(&self.address)
-            ),
+            Item::LocalServer => {
+                if is_local_server_url(&self.address) {
+                    format!(
+                        "Sent to {} on this PC · nothing leaves the PC",
+                        display_host(&self.address)
+                    )
+                } else {
+                    "Howl only connects to a model server on this PC.".to_owned()
+                }
+            }
             Item::ChatGpt => "Sent to OpenAI · counts toward your ChatGPT plan".to_owned(),
             Item::OpenAi => {
-                let host = host(&self.address);
-                if is_loopback(&self.address) {
+                let host = display_host(&self.address);
+                if is_local_server_url(&self.address) {
                     format!("Sent to {host} on this PC · nothing leaves the PC")
+                } else if host.is_empty() {
+                    "Sent with your key · its charges apply".to_owned()
                 } else {
                     format!("Sent to {host} with your key · its charges apply")
                 }
@@ -592,24 +590,21 @@ impl View {
     }
 }
 
-/// Whether `address` names this PC, as the models code reads it.
-fn is_loopback(address: &str) -> bool {
-    let host = address
-        .split("://")
-        .nth(1)
-        .unwrap_or(address)
+/// The shown host of `address`, without a user name, password or anything
+/// after an `@`, and empty when the address has no readable authority.
+fn display_host(address: &str) -> &str {
+    let authority = address
+        .trim()
+        .split_once("://")
+        .map_or("", |(_, rest)| rest)
         .split('/')
         .next()
-        .unwrap_or(address)
-        .split(':')
-        .next()
-        .unwrap_or(address);
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+        .unwrap_or("");
+    if authority.contains('@') {
+        ""
+    } else {
+        authority
+    }
 }
 
 const LINK_ID: usize = 2120;
@@ -1917,6 +1912,94 @@ mod tests {
             local.where_line(),
             "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC"
         );
+    }
+
+    #[test]
+    fn your_model_server_row_only_claims_this_pc_for_an_accepted_local_address() {
+        let cases = [
+            (
+                "https://192.0.2.40/v1",
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "http://127.0.0.1:11434/v1",
+                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://localhost:11434/v1",
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "https://localhost:1@remote.example/v1",
+                "Howl only connects to a model server on this PC.",
+            ),
+            ("", "Howl only connects to a model server on this PC."),
+            (
+                "127.0.0.1:11434/v1",
+                "Howl only connects to a model server on this PC.",
+            ),
+        ];
+        for (address, expected) in cases {
+            let view = View {
+                picked: Item::LocalServer,
+                address: address.to_owned(),
+                ..View::default()
+            };
+            let line = view.where_line();
+            assert_eq!(line, expected, "address {address:?}");
+            assert!(!line.contains('@'), "{address:?}: {line}");
+            for secret in ["localhost:1@", "remote.example", "192.0.2.40"] {
+                assert!(!line.contains(secret), "{secret:?} in {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn openai_row_only_claims_this_pc_for_an_accepted_local_address() {
+        let cases = [
+            (
+                "https://192.0.2.40/v1",
+                "Sent to 192.0.2.40 with your key · its charges apply",
+            ),
+            (
+                "http://127.0.0.1:11434/v1",
+                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://localhost:11434/v1",
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "https://localhost:1@remote.example/v1",
+                "Sent with your key · its charges apply",
+            ),
+            ("", "Sent with your key · its charges apply"),
+            (
+                "127.0.0.1:11434/v1",
+                "Sent with your key · its charges apply",
+            ),
+        ];
+        for (address, expected) in cases {
+            let view = View {
+                picked: Item::OpenAi,
+                address: address.to_owned(),
+                ..View::default()
+            };
+            let line = view.where_line();
+            assert_eq!(line, expected, "address {address:?}");
+            assert!(!line.contains('@'), "{address:?}: {line}");
+            for secret in ["localhost:1@", "remote.example"] {
+                assert!(!line.contains(secret), "{secret:?} in {line}");
+            }
+        }
     }
 
     #[test]

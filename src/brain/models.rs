@@ -28,6 +28,7 @@ use crate::planner::{Model, ModelError, Prompt};
 pub use opencode::{OPENCODE_KEYS_URL, OpenCodeModel, SignInFailure, sign_in_opencode};
 pub use settings::{
     ANTHROPIC_BASE_URL, ModelSettings, OPENAI_BASE_URL, OPENCODE_BASE_URL, SettingsFile,
+    is_local_server_url,
 };
 
 const MAX_REPLY_BYTES: usize = 64 * 1024;
