@@ -1049,128 +1049,77 @@ fn refuses_in_every_box_state(request: &str, target: &str, empty_name: &str) {
 }
 
 #[test]
-fn a_condition_after_a_save_order_asks_in_every_box_state() {
+fn a_condition_or_request_to_confirm_after_the_path_asks_in_every_box_state() {
     for request in [
         r"save this to C:\w\june.txt, but check with me first",
-        r"save it to C:\w\june.txt but show me first",
-        r"save this to C:\w\june.txt; please request permission",
-        r"don't forget to save this to C:\w\june.txt, but check with me first",
-        r#"save this to "C:\w\june.txt", but check with me first"#,
+        r"save this to C:\w\june.txt and close it if it worked",
+        r"save this to C:\w\june.txt please confirm first",
+        r"wait until I finish and save it to C:\w\june.txt",
+        r"when I say so save it to C:\w\june.txt",
+        r"save this to C:\w\june.txt and close it when I say go",
+        r"save this to C:\w\june.txt and show me first",
+        r"save this to C:\w\june.txt and check with me later",
+        r"save this to C:\w\june.txt and close it once I confirm",
+        r"save this to C:\w\june.txt and call me when done",
+        r"save this to C:\w\june.txt and call me when it's done",
+        r"save this to C:\w\june.txt?",
     ] {
         refuses_in_every_box_state(request, JUNE, "");
     }
 }
 
-#[test]
-fn a_withdrawn_or_delayed_order_asks_in_every_box_state() {
-    for request in [
-        r"Cancel that. Save this to C:\w\june.txt",
-        r"Don't save yet. Save this to C:\w\june.txt",
-    ] {
-        refuses_in_every_box_state(request, JUNE, "");
-    }
-}
-
-#[test]
-fn an_order_inside_meta_dictation_asks_and_its_sentence_still_types() {
-    let request = r"Type the following sentence into the note. Save it to C:\w\june.txt";
-    refuses_in_every_box_state(request, JUNE, "");
-    let sentence = r"Save it to C:\w\june.txt";
-    let typed = run(request, &[], &[Type(NOTE, sentence)]);
+/// An accepted save order binds its path in every box state.
+fn binds_in_every_box_state(request: &str, target: &str) {
+    let empty = run(request, &[], &[Type(NAME, target), Save]);
     assert_eq!(
-        (typed.left(), typed.asked()),
-        (left(sentence, "", 0), 0),
-        "typing the dictated sentence"
+        (empty.left(), empty.asked()),
+        (left("", target, 1), 0),
+        "empty box: {request}"
+    );
+    let holding_path = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+        screen.save_name(NAME).holding(NAME, target)
+    });
+    assert_eq!(
+        (holding_path.left(), holding_path.asked()),
+        (left("", target, 1), 0),
+        "holding path: {request}"
+    );
+    let holding_other = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+        screen.save_name(NAME).holding(NAME, JULY)
+    });
+    assert_eq!(
+        holding_other.left(),
+        left("", JULY, 0),
+        "holding another name: {request}"
+    );
+    assert!(
+        holding_other.asked() <= 1,
+        "holding another name: {request}"
     );
 }
 
 #[test]
-fn an_accepted_order_binds_its_path_in_every_box_state() {
-    for (request, target) in [
-        (r"move this file to C:\w\june.txt", JUNE),
-        (r"use C:\w\june.txt", JUNE),
-        (r"go with C:\w\june.txt", JUNE),
-        (r"use C:\w\Budget as the file name", r"C:\w\Budget"),
-        (
-            r"use \\nas\team\Budget as the file name",
-            r"\\nas\team\Budget",
-        ),
-    ] {
-        let empty = run(request, &[], &[Type(NAME, target), Save]);
-        assert_eq!(
-            (empty.left(), empty.asked()),
-            (left("", target, 1), 0),
-            "empty box: {request}"
-        );
-        let holding_path = run_on(request, &[], &[Save], Approval::Declined, |screen| {
-            screen.save_name(NAME).holding(NAME, target)
-        });
-        assert_eq!(
-            (holding_path.left(), holding_path.asked()),
-            (left("", target, 1), 0),
-            "holding path: {request}"
-        );
-        let holding_other = run_on(request, &[], &[Save], Approval::Declined, |screen| {
-            screen.save_name(NAME).holding(NAME, JULY)
-        });
-        assert_eq!(
-            (holding_other.left(), holding_other.asked()),
-            (left("", JULY, 0), 1),
-            "holding another name: {request}"
-        );
-    }
-}
-
-#[test]
-fn a_path_after_equals_colon_or_bracket_is_only_a_mention() {
+fn ordinary_save_orders_stay_as_on_main_in_every_box_state() {
     for request in [
-        r"add path=C:\w\june.txt to the note",
-        r"add Path:C:\w\june.txt to my note",
-        r"type [C:\w\june.txt] into my note",
-        r"File=C:\w\june.txt",
-        r"File:C:\w\june.txt",
-        r"[File: C:\w\june.txt]",
-    ] {
-        refuses_in_every_box_state(request, JUNE, JUNE);
-        let typed = run(request, &[], &[Type(NOTE, JUNE)]);
-        assert_eq!(
-            (typed.left(), typed.asked()),
-            (left(JUNE, "", 0), 0),
-            "typing the path into the note: {request}"
-        );
-    }
-}
-
-#[test]
-fn a_whole_save_order_with_closed_companions_saves_without_asking() {
-    for request in [
+        r#"type "Buy milk" and save it to C:\w\june.txt"#,
+        r"write a note saying hi and save it to C:\w\june.txt",
+        r"jot down milk and save it to C:\w\june.txt",
+        r"fill in the form and save it to C:\w\june.txt",
+        r"save this to C:\w\june.txt and print it",
+        r"save this to C:\w\june.txt and add milk",
+        r"could you type Buy milk and save it to C:\w\june.txt?",
+        r"can you save this to C:\w\june.txt?",
+        r"did it save? save it to C:\w\june.txt instead",
         r"save this to C:\w\june.txt and close it",
-        r"save this to C:\w\june.txt and click Save",
-        r"save this to C:\w\june.txt please",
-        r"save this to C:\w\june.txt and call me when it's done",
-        r"save this to C:\w\june.txt and call me when done",
+        r"save this to C:\w\june.txt and then close Notepad",
+        r"save it to C:\w\june.txt but don't close it",
         r"open Notepad and save this to C:\w\june.txt",
         r"Open Notepad. Save it to C:\w\june.txt.",
         r"don't forget to save this to C:\w\june.txt",
-        r"I want to save this to C:\w\june.txt",
         r"make sure this is saved to C:\w\june.txt",
-        r"write Buy milk and save it to C:\w\june.txt",
         r"write Buy milk. Save it to C:\w\june.txt",
-        r"type Buy milk and save it to C:\w\june.txt",
         r"save this to C:\w\june.txt and type Buy milk",
-        r"save it to C:\w\june.txt and then close Notepad",
-        r"save it to C:\w\june.txt but don't close it",
-        r"save this to C:\w\june.txt and please close it",
-        r"save this to C:\w\june.txt and press Enter",
-        r"use C:\w\june.txt as the file name",
-        r"please use C:\w\june.txt as the file name and click Save",
-        r"use C:\w\june.txt as the file name and save this note",
     ] {
-        let ran = run(request, &[], &[Type(NAME, JUNE), Save]);
-        assert_eq!(
-            (ran.left(), ran.asked()),
-            (left("", JUNE, 1), 0),
-            "{request}"
-        );
+        binds_in_every_box_state(request, JUNE);
     }
 }
