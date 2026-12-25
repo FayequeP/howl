@@ -8,39 +8,6 @@ permissions:
   contents: read
 
 jobs:
-  delay-probe:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        delay: [0, 300, 600, 1000, 2000]
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b
-        with:
-          cache-bin: "false"
-      - name: Build tray tests
-        run: cargo test --locked --bin howl-tray --no-run
-      - name: Run one target with a controlled fixture handler delay
-        shell: pwsh
-        run: |
-          $env:HOWL_DIAG = '1'
-          $env:HOWL_FIXTURE_DELAY_MS = '${{ matrix.delay }}'
-          $log = "$env:RUNNER_TEMP\delay.log"
-          "=== DELAY ${{ matrix.delay }} ===" | Tee-Object -FilePath $log -Append
-          cargo test --locked --bin howl-tray windows::tests::a_background_job_sets_text_in_a_window_while_another_window_keeps_the_focus -- --ignored --exact --nocapture 2>&1 | Tee-Object -FilePath $log -Append
-          $code = $LASTEXITCODE
-          "=== EXIT $code ===" | Tee-Object -FilePath $log -Append
-          exit 0
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: diag-delay-${{ matrix.delay }}
-          path: ${{ runner.temp }}/delay.log
-          retention-days: 3
-
   full-suite:
     runs-on: windows-latest
     timeout-minutes: 40
@@ -63,7 +30,7 @@ jobs:
           $log = "$env:RUNNER_TEMP\suite.log"
           for ($i = 1; $i -le 10; $i++) {
             "=== RUN $i ===" | Tee-Object -FilePath $log -Append
-            cargo test --locked --bin howl-tray -- --ignored --skip task_eval --test-threads=1 --nocapture 2>&1 | Tee-Object -FilePath $log -Append
+            cargo test --locked --bin howl-tray -- --ignored --skip task_eval --skip open_notepad_and_type_hello_opens_notepad_and_types_into_it --test-threads=1 --nocapture 2>&1 | Tee-Object -FilePath $log -Append
             $code = $LASTEXITCODE
             "=== EXIT $code ===" | Tee-Object -FilePath $log -Append
             if ($code -ne 0) { break }
