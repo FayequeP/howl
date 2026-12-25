@@ -3716,14 +3716,7 @@ pub fn run(
             .map(|element| log_target(element, op, &words, typed, seen, &planned.noted))
     };
     // The maskers the pill and the log use, applied before anything is cut.
-    let mask = |text: &str| {
-        let mut text = activity_log::mask_noted(&private.hide_anywhere(text), &planned.noted);
-        // A short value is left inside a longer word until here.
-        for value in &meant {
-            text = text.replace(value.as_str(), activity_log::HIDDEN_TEXT);
-        }
-        text
-    };
+    let mask = |text: &str| activity_log::mask_noted(&private.hide_anywhere(text), &planned.noted);
     let mut ended = ended(
         &planned.task,
         outcome,
@@ -14526,6 +14519,165 @@ mod tests {
             assert_eq!(answer, expected, "{case}");
             assert_eq!(ended.ending, format!("{expected} {TYPE_ANSWER}"), "{case}");
         }
+    }
+
+    /// A single typed character is hidden in the saved reply and ending only where it
+    /// stands alone as a word, inside a script that puts spaces between words.
+    #[test]
+    fn a_saved_reply_hides_a_single_typed_character_only_where_it_stands_alone() {
+        let hidden = activity_log::HIDDEN_TEXT;
+        let mut failures = Vec::new();
+        let check = |case: &str, got: &str, want: String, failures: &mut Vec<String>| {
+            if got != want {
+                failures.push(format!("{case}: got {got:?}, want {want:?}"));
+            }
+        };
+        // A pressed key.
+        let mut rig = Rig::new();
+        rig.desk.press_changes = true;
+        let mut scripted = model(&[
+            &[
+                r#"{"step":1,"goal":"Pressed"}"#,
+                r#"{"act":1,"step":1,"do":"press","keys":"a"}"#,
+            ],
+            &[r#"{"done":"I saved it in a file."}"#],
+        ]);
+        let ended = rig.run(&mut task("press a"), &mut scripted, true, usize::MAX);
+        assert_eq!(rig.actions(), ["press A"]);
+        let answer = ended.answer.clone().expect("the model's reply");
+        check(
+            "pressed key: answer",
+            &answer,
+            format!("I saved it in {hidden} file."),
+            &mut failures,
+        );
+        check(
+            "pressed key: ending",
+            &ended.ending,
+            format!(
+                "Not confirmed: Howl saw the press in step 1 respond, not what came of it. The model says: I saved it in {hidden} file."
+            ),
+            &mut failures,
+        );
+
+        // A value typed as text, inside a longer word that starts with the same letter.
+        let mut rig = Rig::new();
+        rig.desk.windows = vec![Window::new("Form", &[(Role::Edit, "Search")], &rig.log)];
+        let mut scripted = model(&[
+            &[
+                r#"{"step":1,"goal":"Typed"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"I"}"#,
+            ],
+            &[r#"{"done":"I saved it in Invoice."}"#],
+        ]);
+        let ended = rig.run(&mut task("tidy up"), &mut scripted, true, usize::MAX);
+        assert_eq!(rig.actions().len(), 1);
+        let answer = ended.answer.expect("the model's reply");
+        check(
+            "typed I: answer",
+            &answer,
+            format!("{hidden} saved it in Invoice."),
+            &mut failures,
+        );
+        check(
+            "typed I: ending",
+            &ended.ending,
+            format!("Done: {hidden} saved it in Invoice."),
+            &mut failures,
+        );
+
+        // Typing that may have delivered only its first letter.
+        let mut rig = Rig::new();
+        rig.desk.windows[0] = Window::new(
+            "Documents - File Explorer",
+            &[(Role::Edit, "Code"), (Role::Button, "Continue")],
+            &rig.log,
+        );
+        rig.desk.windows[0].typing_fails_after_delivery = true;
+        let mut scripted = model(&[
+            &[
+                r#"{"step":1,"goal":"The plan is in"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"Plan"}"#,
+            ],
+            &[
+                r#"{"step":1,"goal":"Continued"}"#,
+                r#"{"act":2,"step":1,"do":"click","control":2}"#,
+            ],
+            &[r#"{"done":"I typed P and posted it."}"#],
+        ]);
+        let ended = rig.run(
+            &mut task("enter Plan and continue"),
+            &mut scripted,
+            true,
+            usize::MAX,
+        );
+        assert_eq!(rig.actions().len(), 2);
+        let answer = ended.answer.expect("the model's reply");
+        check(
+            "interrupted: answer",
+            &answer,
+            format!("I typed {hidden} and posted it."),
+            &mut failures,
+        );
+        check(
+            "interrupted: ending",
+            &ended.ending,
+            format!(
+                "Not confirmed: Howl saw the click in step 1 respond, not what came of it. The model says: I typed {hidden} and posted it."
+            ),
+            &mut failures,
+        );
+
+        // A single digit is hidden alone, but not inside a longer number.
+        let mut rig = Rig::new();
+        rig.desk.windows = vec![Window::new("Form", &[(Role::Edit, "Search")], &rig.log)];
+        let mut scripted = model(&[
+            &[
+                r#"{"step":1,"goal":"Typed"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"7"}"#,
+            ],
+            &[r#"{"done":"Found 7 files in 2027."}"#],
+        ]);
+        let ended = rig.run(&mut task("tidy up"), &mut scripted, true, usize::MAX);
+        assert_eq!(rig.actions().len(), 1);
+        let answer = ended.answer.expect("the model's reply");
+        check(
+            "digit: answer",
+            &answer,
+            format!("Found {hidden} files in 2027."),
+            &mut failures,
+        );
+        check(
+            "digit: ending",
+            &ended.ending,
+            format!("Done: Found {hidden} files in 2027."),
+            &mut failures,
+        );
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A single character of a script written without spaces between words stays
+    /// hidden inside longer text in the saved reply and ending.
+    #[test]
+    fn a_saved_reply_hides_a_single_cjk_character_inside_a_longer_word() {
+        let hidden = activity_log::HIDDEN_TEXT;
+        let mut rig = Rig::new();
+        rig.desk.windows = vec![Window::new("Form", &[(Role::Edit, "Search")], &rig.log)];
+        let mut scripted = model(&[
+            &[
+                r#"{"step":1,"goal":"Typed"}"#,
+                r#"{"act":1,"step":1,"do":"type","control":1,"text":"李"}"#,
+            ],
+            &[r#"{"done":"Found 李梅 and 客户李."}"#],
+        ]);
+        let ended = rig.run(&mut task("tidy up"), &mut scripted, true, usize::MAX);
+        assert_eq!(rig.actions().len(), 1);
+        let answer = ended.answer.expect("the model's reply");
+        assert_eq!(answer, format!("Found {hidden}梅 and 客户{hidden}."));
+        assert_eq!(
+            ended.ending,
+            format!("Done: Found {hidden}梅 and 客户{hidden}.")
+        );
     }
 
     #[test]

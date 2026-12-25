@@ -766,11 +766,19 @@ impl Typed {
         self.hide_with(text, None)
     }
 
-    /// [`Typed::hide`], with a short value hidden inside a longer word too.
+    /// [`Typed::hide`], with a two-character value and a single character of a
+    /// script that puts no space between words hidden inside a longer word too.
     pub fn hide_anywhere(&self, text: &str) -> String {
         let (mut parts, words) = self.split(None);
-        parts.extend(words);
-        let (hidden, _) = hide(text, &parts, &[]);
+        let mut whole = Vec::new();
+        for word in words {
+            if word.len() == 1 && matches!(word[0], Glyph::Known(c) if !is_cjk(c)) {
+                whole.push(word);
+            } else {
+                parts.push(word);
+            }
+        }
+        let (hidden, _) = hide(text, &parts, &whole);
         if leaks(&hidden, &parts) {
             return HIDDEN_TEXT.to_string();
         }
