@@ -4,11 +4,12 @@ use super::{
         Approval, Approver, Boundaries, Clock, Evidence, Execution, Executor, Image, Inbox,
         ModelError, Observer, Snapshot,
     },
-    closing::{self, Asked, Closer},
+    closing::{self, Asked, Closer, Order},
     destination::{Destination, Misplaced},
     grammar::{ACTS_PER_REPLY, Blocked},
     notes::Context,
     prompt::{self, TurnInput},
+    proof::{self, Proof, Proven},
     queue::{Act, ActState, Next, StepQueue, StepState},
     repeat::Deliveries,
     reply::{LineError, Record, ReplyParser},
@@ -390,6 +391,10 @@ pub struct Task {
     /// How many instructions there were when an order to close was last carried out: one
     /// order closes one window.
     closed_for: usize,
+    /// The program of the window the task started in, by its own file name.
+    program: Option<String>,
+    /// The results Howl saw for itself.
+    proven: Vec<Proven>,
 }
 
 /// The file-name box of the Save As dialog on screen and what it holds, if there is one.
@@ -436,6 +441,8 @@ impl Task {
             approved_name: None,
             home: None,
             closed_for: 0,
+            program: None,
+            proven: Vec::new(),
         }
     }
 
@@ -559,7 +566,10 @@ impl Task {
             self.attempts.show(Screen::of(&table));
             self.queue.read(&table);
             self.deliveries.saw(&table);
-            self.home.get_or_insert(table.window_id);
+            if self.home.is_none() {
+                self.home = Some(table.window_id);
+                self.program = hands.observer.program();
+            }
             let windows = hands.observer.windows();
             let notes = self
                 .context
@@ -1103,6 +1113,87 @@ impl Task {
         self.queue.act(self.unseen_point?)
     }
 
+    /// Note that Howl saw `act` come to `proof`, and tell the model: `seen` is what the plan
+    /// says of it.
+    fn prove(&mut self, act: ActId, proof: Proof, seen: String) -> ActState {
+        self.proven.push(Proven {
+            act,
+            given: self.user_instructions().len(),
+            proof,
+        });
+        self.feedback = Some(format!(
+            "Howl checked act {act}: {seen}. If that is all the user asked for, say done; if not, go on."
+        ));
+        ActState::Verified(seen)
+    }
+
+    /// Whether `window` is gone, given until the watch after `sent` is over.
+    fn gone(&self, window: u64, sent: Duration, hands: &mut Hands<'_>) -> bool {
+        loop {
+            if hands.observer.window_gone(window) {
+                return true;
+            }
+            let over = hands.clock.now() >= sent + self.limits.watch;
+            if over || hands.inbox.stopped() || !hands.observer.pause() {
+                return false;
+            }
+        }
+    }
+
+    /// What Howl saw for itself of the task's result, in its own words. None when it saw no
+    /// such result.
+    pub fn saw(&self) -> Option<&'static str> {
+        let any = |saved| {
+            self.proven
+                .iter()
+                .any(|proven| matches!(proven.proof, Proof::Saved { .. }) == saved)
+        };
+        match (any(true), any(false)) {
+            (true, true) => Some("Howl saw the file saved and the window closed"),
+            (true, false) => Some("Howl saw the file saved"),
+            (false, true) => Some("Howl saw the window close"),
+            (false, false) => None,
+        }
+    }
+
+    /// Why a done is not proven when every action of the task is settled: Howl saw a result,
+    /// but not that it is all the user asked for, or saw none of what they ordered in so many
+    /// words. None for a task that rests on no such result and no such order, and for one
+    /// that sent nothing for a save that names no file.
+    pub fn unproven(&self) -> Option<String> {
+        let program = self.program.as_deref();
+        let said = self.user_instructions();
+        let Some(last) = self.proven.last() else {
+            let orders: Option<Vec<Order>> = said
+                .iter()
+                .map(|line| Order::folded(line, program))
+                .collect();
+            let orders = orders.filter(|orders| !orders.is_empty() && !self.resumes());
+            let checked = |order: &Order| order.close || matches!(order.save, Some(Some(_)));
+            let sent = self.queue.sent().next().is_some();
+            let unseen = orders.is_some_and(|orders| sent || orders.iter().any(checked));
+            return unseen.then(|| "Howl did not see that happen".to_owned());
+        };
+        let orders: Option<Vec<Order>> = said
+            .iter()
+            .map(|line| Order::exact(line, program))
+            .collect();
+        let orders = orders.filter(|orders| !orders.is_empty() && !self.resumes());
+        if orders.is_some_and(|orders| proof::is_all(&orders, &self.proven, &self.queue)) {
+            return None;
+        }
+        let action = &self.queue.act(last.act)?.action;
+        let did = match last.proof {
+            Proof::Saved { .. } => "save a file",
+            Proof::Closed { .. } => "close the window",
+        };
+        Some(format!(
+            "Howl saw the {} in step {} {did}, not whether that is all you asked for",
+            action.op.verb(),
+            action.step
+        ))
+    }
+
     /// What shows that a toggle has nothing left to do: its checkbox reads as wanted.
     fn already_set(op: &Op, now: &Snapshot) -> Option<String> {
         let Op::Toggle {
@@ -1385,6 +1476,11 @@ impl Task {
         let typed = matches!(action.op, Op::Type { .. });
         let held = save_name.filter(|_| !typed).map(|(_, held)| held);
         hands.executor.saves_under(held);
+        let sent = hands.clock.now();
+        let name_box = match action.op {
+            Op::Click { .. } | Op::Double { .. } => hands.observer.save_name().map(|(id, _)| id),
+            _ => None,
+        };
         let execution = hands.executor.execute(&action, &before);
         // A correction given while the action was outlined wins: it does not run on
         // the old plan, and the next turn drops it as it takes the correction.
@@ -1395,7 +1491,7 @@ impl Task {
             self.closed_for = self.instructions.len();
         }
         if !matches!(execution, Execution::AlreadySet(_) | Execution::Failed(_)) {
-            self.queue.send(act);
+            self.queue.send(act, before.window_id, opens_menu);
             self.sent_in.insert(act, (self.replies, hands.clock.now()));
             let given = self.user_instructions().len();
             if !opens_menu {
@@ -1411,7 +1507,8 @@ impl Task {
         if let Some(aim) = hands.executor.aimed() {
             self.queue.aim_point(act, aim);
         }
-        let state = match execution {
+        let performed = execution == Execution::Performed;
+        let mut state = match execution {
             Execution::AlreadySet(seen) => {
                 self.send_nothing(act, seen);
                 return Ok(());
@@ -1419,6 +1516,21 @@ impl Task {
             Execution::Failed(reason) | Execution::Unfinished(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
                 Evidence::Changed(seen) => self.came_to(&action, seen, hands.observer),
+                Evidence::Saved { path, named } => {
+                    self.queue.prove(act, name_box);
+                    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+                    // A name Howl did not type there may be private.
+                    let typed = self.queue.sent().any(|sent| {
+                        sent.led_to == Some(act)
+                            && matches!(&sent.action.op, Op::Type { control, text }
+                                if Some(*control) == name_box && *text == named)
+                    });
+                    let seen = match typed {
+                        true => format!("saved {name:?}"),
+                        false => "saved a file".to_owned(),
+                    };
+                    self.prove(act, Proof::Saved { path, named }, seen)
+                }
                 Evidence::Opened(seen) => {
                     self.queue.open_dialog(act);
                     self.deliveries.opened(&before);
@@ -1427,6 +1539,17 @@ impl Task {
                 Evidence::NoChange | Evidence::Unknown => ActState::Unverified,
             },
         };
+        if let Some((_, asked)) = close
+            && performed
+            && !self.queue.act(act).is_some_and(|act| act.opened)
+            && before
+                .window_id
+                .is_some_and(|window| self.gone(window, sent, hands))
+        {
+            let ordered = asked == Asked::Ordered;
+            self.queue.prove(act, None);
+            state = self.prove(act, Proof::Closed { ordered }, "the window closed".into());
+        }
         if let ActState::Verified(seen) = &state {
             self.deliveries.changed(&action, seen, &before);
         }

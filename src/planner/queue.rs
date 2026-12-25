@@ -62,6 +62,12 @@ pub struct Act {
     /// Whether it changed a checkbox whose state could not be read afterwards, so nothing
     /// shows that it came to the state it asked for.
     pub unread: bool,
+    /// The window it was sent in, when known.
+    pub window: Option<u64>,
+    /// Whether it was a click on a menu.
+    pub opens_menu: bool,
+    /// The action whose proven result it led to, or itself when it has one.
+    pub led_to: Option<ActId>,
 }
 
 /// What may happen next.
@@ -285,6 +291,9 @@ impl StepQueue {
                     aim: None,
                     opened: false,
                     unread: false,
+                    window: None,
+                    opens_menu: false,
+                    led_to: None,
                 });
                 Ok(())
             }
@@ -417,15 +426,13 @@ impl StepQueue {
 
     /// The clicks, key presses and checkbox changes Howl sent whose result nothing shows,
     /// in the order they were sent, whether they were seen to respond or not. Cancelling or
-    /// rewriting their step does not take them back, and only what [`settles`] says makes
-    /// one good.
+    /// rewriting their step does not take them back, and only a proven result of their own
+    /// (see [`StepQueue::prove`]) or what [`settles`] says makes one good.
     pub fn unresolved(&self) -> impl DoubleEndedIterator<Item = &Act> {
         self.sent.iter().enumerate().filter_map(|(at, id)| {
             let act = self.act(*id)?;
-            let settled = self.sent[at + 1..]
-                .iter()
-                .filter_map(|id| self.act(*id))
-                .any(|later| settles(act, later));
+            let mut later = self.sent[at + 1..].iter().filter_map(|id| self.act(*id));
+            let settled = act.led_to.is_some() || later.any(|later| settles(act, later));
             ((act.action.op.only_seen_to_respond() || act.unread) && !settled).then_some(act)
         })
     }
@@ -438,10 +445,55 @@ impl StepQueue {
             .any(|act| act.action.step == step)
     }
 
-    /// Note that action `id` is being handed to the executor.
-    pub fn send(&mut self, id: ActId) {
+    /// Note that action `id` is being handed to the executor in `window`, and whether it is
+    /// a click on a menu.
+    pub fn send(&mut self, id: ActId, window: Option<u64>, opens_menu: bool) {
         self.sent.retain(|&sent| sent != id);
         self.sent.push(id);
+        if let Some(act) = self.act_mut(id) {
+            (act.window, act.opens_menu) = (window, opens_menu);
+        }
+    }
+
+    /// Every action handed to the executor, in the order it was sent.
+    pub fn sent(&self) -> impl DoubleEndedIterator<Item = &Act> {
+        self.sent.iter().filter_map(|id| self.act(*id))
+    }
+
+    /// Howl saw for itself what action `id` came to. That settles it and the actions that led
+    /// to it: the click that opened its dialog and what was typed there, and the click on the
+    /// menu right before.
+    ///
+    /// Of what was typed, only text in `name_box` led to it.
+    pub fn prove(&mut self, id: ActId, name_box: Option<ControlId>) {
+        let sent: Vec<&Act> = self.sent().collect();
+        let Some(at) = sent.iter().position(|act| act.action.id == id) else {
+            return;
+        };
+        let window = sent[at].window;
+        let opener = sent[..at]
+            .iter()
+            .rposition(|act| act.window != window)
+            .filter(|&opener| sent[opener].opened);
+        let typed = sent[opener.map_or(at, |opener| opener + 1)..at]
+            .iter()
+            .filter(|act| {
+                matches!(act.action.op, Op::Type { control, .. } if Some(control) == name_box)
+            });
+        let first = opener.unwrap_or(at);
+        let menu = sent[..first]
+            .last()
+            .filter(|act| act.opens_menu && act.window == sent[first].window);
+        let led: Vec<ActId> = typed
+            .chain(menu)
+            .chain([&sent[first], &sent[at]])
+            .map(|act| act.action.id)
+            .collect();
+        for act in self.acts.iter_mut() {
+            if led.contains(&act.action.id) {
+                act.led_to = Some(id);
+            }
+        }
     }
 
     /// The screen changed by itself before action `at` played: drop it and every other

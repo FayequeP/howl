@@ -2,12 +2,11 @@ use super::contract::{
     Bounds, ChangeKind, Element, ElementRef, Role, Snapshot, Toggled, TreeQuality, UiEvent,
     UiEvents, UiReader,
 };
+use super::file_save::{FileStamp, SavedFile, file_stamp};
 use crate::actions::{NativeExecutor, gesture::left_its_place};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    fs,
-    os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf, Prefix},
     rc::Rc,
     sync::{
@@ -75,6 +74,9 @@ pub struct NativeUiEvents {
     probes: Option<SyncSender<InvokeProbe>>,
     index: EventIndex,
     session: Rc<Session>,
+    /// The file the last action wrote, as it was when that was seen.
+    /// With it, what the file-name box held as Save was pressed.
+    saved: Option<(SavedFile, String)>,
 }
 
 pub(crate) struct Session {
@@ -96,23 +98,8 @@ pub(crate) struct Session {
 
 struct SaveAttempt {
     expected: UiEvent,
+    named: String,
     destinations: Vec<(PathBuf, Option<FileStamp>)>,
-}
-
-#[derive(PartialEq, Eq)]
-struct FileStamp(u64, u64, u64);
-
-fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(Some(FileStamp(
-            metadata.creation_time(),
-            metadata.last_write_time(),
-            metadata.file_size(),
-        ))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-        Ok(_) => Err(std::io::ErrorKind::InvalidInput.into()),
-    }
 }
 
 impl SaveAttempt {
@@ -122,6 +109,7 @@ impl SaveAttempt {
         folder: Option<PathBuf>,
         notepad: bool,
     ) -> Self {
+        let named = path.clone().unwrap_or_default();
         let destinations = path
             .map(PathBuf::from)
             .and_then(|path| local_save_destination(path, folder.as_deref()))
@@ -138,23 +126,21 @@ impl SaveAttempt {
             .collect();
         Self {
             expected,
+            named,
             destinations,
         }
     }
 
     fn verified_event(&self, dialog_open: bool) -> Option<UiEvent> {
-        if dialog_open {
-            return None;
-        }
-        self.destinations
-            .iter()
-            .any(|(path, before)| {
-                file_stamp(path)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|after| before.as_ref() != Some(&after))
-            })
-            .then_some(self.expected)
+        (!dialog_open && self.written().is_some()).then_some(self.expected)
+    }
+
+    /// The file that is new or changed since Save was pressed, as it is now.
+    fn written(&self) -> Option<SavedFile> {
+        self.destinations.iter().find_map(|(path, before)| {
+            let after = file_stamp(path).ok().flatten()?;
+            (before.as_ref() != Some(&after)).then(|| SavedFile::new(path.clone(), *before, after))
+        })
     }
 }
 
@@ -571,6 +557,7 @@ impl NativeUi {
                 probes: None,
                 index,
                 session: shared.clone(),
+                saved: None,
             },
             NativeExecutor::new(shared),
         ))
@@ -1673,6 +1660,7 @@ fn bounds_are_clipped_to_the_window_and_empty_ones_are_dropped() {
 
 impl UiEvents for NativeUiEvents {
     fn discard_pending(&mut self) {
+        self.saved = None;
         self.session.dialog_invoke.take();
         self.session.invoke_evidence.borrow_mut().take();
         let _guard = self.index.lock().unwrap();
@@ -1742,6 +1730,13 @@ impl UiEvents for NativeUiEvents {
 }
 
 impl NativeUiEvents {
+    /// The file the last action wrote through a Save As that closed, once it stopped
+    /// changing and is still new or changed and not empty. None once `stopped` is pressed.
+    pub(crate) fn saved_file(&mut self, stopped: &dyn Fn() -> bool) -> Option<(PathBuf, String)> {
+        let (file, named) = self.saved.take()?;
+        Some((file.proven(stopped)?, named))
+    }
+
     fn next_save_event(&mut self, timeout: Duration) -> Option<UiEvent> {
         let mut watched = self.session.dialog_invoke.borrow_mut();
         let invoke = watched.as_ref()?;
@@ -1754,6 +1749,7 @@ impl NativeUiEvents {
             }
             let dialog_open = unsafe { IsWindow(Some(self.session.window)) }.as_bool();
             if let Some(event) = invoke.verified_event(dialog_open) {
+                self.saved = invoke.written().map(|file| (file, invoke.named.clone()));
                 watched.take();
                 return Some(event);
             }
@@ -1771,6 +1767,7 @@ impl NativeUiEvents {
 #[cfg(test)]
 mod save_tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn save_requires_a_written_file_and_a_closed_dialog() {
@@ -1799,6 +1796,41 @@ mod save_tests {
         assert_eq!(cancelled, None);
         assert_eq!(still_open, None);
         assert_eq!(saved, Some(expected));
+    }
+
+    /// A folder of its own, and a Save pressed with `named` in the file-name box.
+    fn pressed(named: &str) -> (PathBuf, SaveAttempt) {
+        let folder = std::env::temp_dir().join(format!(
+            "howlpc-saved-file-{}-{}",
+            std::process::id(),
+            GENERATION.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("older.txt"), "older").unwrap();
+        let expected = UiEvent {
+            source: ElementRef { snapshot: 1, id: 1 },
+            kind: ChangeKind::Invoked,
+        };
+        let attempt = SaveAttempt::new(expected, Some(named.into()), Some(folder.clone()), true);
+        (folder, attempt)
+    }
+
+    #[test]
+    fn the_saved_file_is_the_one_the_box_named_and_no_other() {
+        for (named, written, saved) in [
+            ("plan.txt", "plan.txt", Some("plan.txt")),
+            ("plan", "plan.txt", Some("plan.txt")),
+            ("older.txt", "older.txt", Some("older.txt")),
+            ("plan.txt", "other.txt", None),
+            ("older.txt", "other.txt", None),
+        ] {
+            let (folder, attempt) = pressed(named);
+            fs::write(folder.join(written), "new words").unwrap();
+            let found = attempt.written().map(|file| file.path().to_path_buf());
+            let expected = saved.map(|name| folder.join(name));
+            fs::remove_dir_all(&folder).unwrap();
+            assert_eq!(found, expected, "{named} {written}");
+        }
     }
 }
 
