@@ -100,6 +100,8 @@ const GOES_ON: &[&str] = &[
 /// Words that may stand before a correction, and after it.
 const OPENS: &[&str] = &["no", "sorry", "wait", "actually", "ok", "yes", "please"];
 const CLOSES: &[&str] = &["instead", "please", "now"];
+/// Words that begin a trailing time clause, as in "call me when done".
+const DATES: &[&str] = &["before", "after", "until", "while", "when"];
 /// What a correction may say between those and its path, besides "save it to".
 const CORRECTIONS: &[&str] = &[
     "to",
@@ -208,6 +210,9 @@ impl Destination {
         let mut mention = false;
         for line in instructions {
             let paths = paths(line);
+            if mention {
+                latest = None;
+            }
             let before = latest.clone();
             let mut kept = follow(line, &paths, &mut latest);
             // Once there is a place, only a message that does nothing but correct it moves
@@ -220,6 +225,13 @@ impl Destination {
                 mention = false;
             } else if before.is_none() {
                 save_to = save_order(line, &paths);
+                if paths.is_empty() {
+                    if mention {
+                        latest = Some(None);
+                    }
+                } else if ordered_first(line, &paths) {
+                    mention = false;
+                }
                 if !paths.is_empty() && !ordered_first(line, &paths) {
                     mention = latest.is_none();
                     latest = Some(None);
@@ -814,8 +826,8 @@ fn plain_order(line: &str, path: &Found) -> bool {
         return false;
     }
     let before = line[..path.at].trim_end_matches(quote).to_lowercase();
-    let words: Vec<&str> = before.split_whitespace().collect();
-    let words = words.strip_prefix(&["also"]).unwrap_or(&words);
+    let raw: Vec<&str> = before.split_whitespace().collect();
+    let words = raw.strip_prefix(&["also"]).unwrap_or(&raw);
     let Some((verb, rest)) = words.split_first() else {
         return false;
     };
@@ -830,6 +842,7 @@ fn plain_order(line: &str, path: &Found) -> bool {
         return false;
     }
     match thing {
+        [] => raw == ["save", "to"] || raw == ["save", "as"],
         [it] => matches!(*it, "it" | "this"),
         [det, noun] => {
             matches!(*det, "this" | "the" | "my") && matches!(*noun, "note" | "document" | "file")
@@ -857,6 +870,7 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
     }
     let marked = marked(line, paths);
     let mut ordered = false;
+    let mut companion = false;
     for clause in clauses(&marked) {
         let found: Vec<usize> = clause
             .said
@@ -866,12 +880,27 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
             .map(|(at, _)| at)
             .collect();
         if found.is_empty() {
+            if ordered && !clause.said.is_empty() {
+                let commands = mood(&clause.said, clause.asks) == Some(Mood::Order)
+                    || clause.said.split_first().is_some_and(|(first, rest)| {
+                        first.is(REFUSES) && mood(rest, clause.asks) == Some(Mood::Order)
+                    });
+                let time = companion && clause.said.first().is_some_and(|part| part.is(DATES));
+                let follows = !clause.governed
+                    && !clause.asks
+                    && (commands || clause.said.iter().all(|part| part.is(CLOSES)) || time);
+                if !follows {
+                    return false;
+                }
+                companion = true;
+            }
             continue;
         }
         if found.len() != 1 || !clause_orders(&clause.said, found[0]) {
             return false;
         }
         ordered = true;
+        companion = false;
     }
     ordered
 }
@@ -1020,17 +1049,6 @@ fn path_end(text: &str, before: Option<char>) -> (usize, bool) {
         if Some(mark) == close || !matches!(mark, '"' | '”') {
             let apostrophe = !matches!(mark, '"' | '”') && ends.any(|(_, other)| other == mark);
             return (end, !apostrophe || has_ending(&text[..end]));
-        }
-        // A double quote that opened before the words around a path ends a quoted path
-        // where the path itself ends, never in the middle of later words.
-        let (word_end, exact) = scan_path(&text[..end]);
-        let trimmed = text[..end].trim_end().len();
-        if word_end == trimmed
-            || has_ending(&text[..word_end])
-            || text[..word_end].ends_with(['\\', '/'])
-            || !exact
-        {
-            return (word_end, exact);
         }
         return (end, true);
     }
