@@ -12382,44 +12382,61 @@ mod tests {
         let live = changes_while_waiting(&mut rig, 3);
         let controls = std::sync::Arc::new(TaskControls::new(ActivityLog::new(None)));
         controls.pause.arm();
-        let resumer = {
-            let controls = controls.clone();
-            std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                while !controls.pause.is_paused() {
-                    if std::time::Instant::now() > deadline {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                controls.pause.resume();
-            })
-        };
         let waits = Cell::new(0);
-        let (ended, questions, _) = preview_run(
-            &mut rig,
+        let show = |_: Preview| {
+            if !controls.step.is_waiting() {
+                return;
+            }
+            waits.set(waits.get() + 1);
+            if waits.get() == 1 {
+                *live.borrow_mut() = Some(Live::Renamed("Delete".into()));
+            } else {
+                // The approved action is outlined again: a touch here pauses it.
+                assert!(controls.pause.touched());
+            }
+            assert!(controls.step.answer(true), "a step was waiting for Go");
+        };
+        // `PauseLatch::hold` asks `stopped` while the pause is held. Answer
+        // Continue from there, so the planner has taken the pause before it
+        // clears; a separate thread could resume before `hold` ever runs.
+        let resumed = Cell::new(false);
+        let stopped = || {
+            if controls.pause.is_paused() && !resumed.replace(true) {
+                controls.pause.resume();
+            }
+            false
+        };
+        let mut presenter = GuardedPresenter {
+            show: &show,
+            stopped: &stopped,
+            controls: controls.as_ref(),
+            dwell: Duration::from_millis(5),
+            poll: Duration::from_millis(2),
+            preview: Some(Duration::from_secs(5)),
+        };
+        let questions = RefCell::new(Vec::new());
+        let mut ask = |question: &Question| {
+            questions.borrow_mut().push(question.clone());
+            Some(Answer::Approved)
+        };
+        let ended = run(
             &mut task("clear the form"),
             &mut clearing_model(),
-            Answer::Approved,
-            &controls,
-            |controls, _| {
-                if !controls.step.is_waiting() {
-                    return;
-                }
-                waits.set(waits.get() + 1);
-                if waits.get() == 1 {
-                    *live.borrow_mut() = Some(Live::Renamed("Delete".into()));
-                } else {
-                    // The approved action is outlined again: a touch here pauses it.
-                    assert!(controls.pause.touched());
-                }
-                assert!(controls.step.answer(true), "a step was waiting for Go");
+            &mut rig.desk,
+            People {
+                presenter: &mut presenter,
+                ask: &mut ask,
+                log: &|_| {},
+                stopped: &|| false,
+                model_on: &|| true,
             },
+            &mut (),
+            &CorrectionLine::default(),
+            &SystemClock::default(),
+            Duration::from_millis(50),
         );
-        resumer.join().unwrap();
-        assert_eq!(questions.len(), 1);
+        assert_eq!(questions.into_inner().len(), 1);
         assert_eq!(waits.get(), 2, "the approved action waits again");
-        assert_eq!(controls.pause.holds(), 1, "the pause was waited out");
         assert_eq!(controls.pause.holds(), 1, "the pause was waited out");
         assert_eq!(rig.actions(), ["click Delete"]);
         assert_eq!(

@@ -259,8 +259,22 @@ fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// Tests in this binary start real local model server processes. The product picks a
+/// free port by binding and releasing it before the child starts, so two tests starting
+/// a server at the same time can receive the same port and one child then fails to bind
+/// (or a health check reaches the other test's server). Keep one server test running
+/// at a time.
+static ONE_SERVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn one_server() -> std::sync::MutexGuard<'static, ()> {
+    ONE_SERVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn starts_the_server_streams_a_constrained_reply_and_stops() {
+    let _serial = one_server();
     let rig = Rig::new("ok").installed();
     let mut model = rig.model("loading");
     model.start().unwrap();
@@ -309,6 +323,7 @@ fn reply_to(model: &mut LocalModel, prompt: &Prompt) -> String {
 
 #[test]
 fn the_system_prompt_state_is_saved_once_and_restored_after_a_restart() {
+    let _serial = one_server();
     let rig = Rig::new("state").installed();
     let mut model = rig.model("ok");
     reply(&mut model).unwrap();
@@ -335,6 +350,7 @@ fn the_system_prompt_state_is_saved_once_and_restored_after_a_restart() {
 
 #[test]
 fn a_changed_system_prompt_or_model_file_replaces_the_saved_state() {
+    let _serial = one_server();
     let rig = Rig::new("state-key").installed();
     let mut model = rig.model("ok");
     reply_to(&mut model, &prompt_with("Rules, first version."));
@@ -373,6 +389,7 @@ fn a_changed_system_prompt_or_model_file_replaces_the_saved_state() {
 
 #[test]
 fn a_damaged_saved_state_is_read_again_from_the_prompt() {
+    let _serial = one_server();
     let rig = Rig::new("state-damaged").installed();
     let mut model = rig.model("ok");
     reply(&mut model).unwrap();
@@ -393,6 +410,7 @@ fn a_damaged_saved_state_is_read_again_from_the_prompt() {
 
 #[test]
 fn after_an_idle_unload_the_model_reports_loading_and_gets_its_state_back() {
+    let _serial = one_server();
     let rig = Rig::new("idle").installed();
     let mut model = rig.model("idle");
     assert!(!model.is_loaded(), "not started yet");
@@ -422,6 +440,7 @@ fn after_an_idle_unload_the_model_reports_loading_and_gets_its_state_back() {
 
 #[test]
 fn a_no_after_a_cold_start_and_the_warm_up_sends_nothing() {
+    let _serial = one_server();
     let rig = Rig::new("cold-no").installed();
     let mut model = rig.model("loading");
     let mut when_asked = Vec::new();
@@ -448,6 +467,7 @@ fn a_no_after_a_cold_start_and_the_warm_up_sends_nothing() {
 
 #[test]
 fn a_stop_before_the_model_is_asked_sends_no_warm_up() {
+    let _serial = one_server();
     let rig = Rig::new("stop-early").installed();
     let mut model = rig.model("loading");
 
@@ -464,6 +484,7 @@ fn a_stop_before_the_model_is_asked_sends_no_warm_up() {
 
 #[test]
 fn proxy_variables_never_route_the_local_model_through_a_proxy() {
+    let _serial = one_server();
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     proxy.set_nonblocking(true).unwrap();
@@ -495,6 +516,7 @@ fn proxy_variables_never_route_the_local_model_through_a_proxy() {
 
 #[test]
 fn dropping_the_model_stops_the_server() {
+    let _serial = one_server();
     let rig = Rig::new("drop").installed();
     let mut model = rig.model("ok");
     model.start().unwrap();
@@ -508,6 +530,7 @@ fn dropping_the_model_stops_the_server() {
 #[cfg(windows)]
 #[test]
 fn the_server_dies_with_a_howl_that_exits_without_unwinding() {
+    let _serial = one_server();
     let rig = Rig::new("orphan").installed();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -551,6 +574,7 @@ fn exiting_parent() {
 
 #[test]
 fn a_missing_download_is_an_error_and_starts_nothing() {
+    let _serial = one_server();
     let rig = Rig::new("missing");
     let mut model = rig.model("ok");
     assert_eq!(
@@ -566,6 +590,7 @@ fn a_missing_download_is_an_error_and_starts_nothing() {
 
 #[test]
 fn too_little_free_memory_refuses_to_start() {
+    let _serial = one_server();
     let rig = Rig::new("memory").installed();
     let mut model = rig.model_with("ok", 2 * GIB, Duration::from_secs(10));
     assert_eq!(
@@ -586,6 +611,7 @@ fn too_little_free_memory_refuses_to_start() {
 
 #[test]
 fn a_server_that_exits_while_loading_is_reported_with_its_log() {
+    let _serial = one_server();
     let rig = Rig::new("crash-start").installed();
     let mut model = rig.model("crash_on_start");
     match model.start() {
@@ -599,6 +625,7 @@ fn a_server_that_exits_while_loading_is_reported_with_its_log() {
 
 #[test]
 fn a_server_that_never_gets_healthy_times_out_and_is_stopped() {
+    let _serial = one_server();
     let rig = Rig::new("unhealthy").installed();
     let mut model = rig.model("never_healthy");
     assert_eq!(
@@ -611,6 +638,7 @@ fn a_server_that_never_gets_healthy_times_out_and_is_stopped() {
 
 #[test]
 fn a_crash_mid_reply_is_an_error_and_the_next_reply_restarts() {
+    let _serial = one_server();
     let rig = Rig::new("crash-reply").installed();
     let mut model = rig.model("crash_mid_reply");
     let mut chunks = Vec::new();
@@ -628,6 +656,7 @@ fn a_crash_mid_reply_is_an_error_and_the_next_reply_restarts() {
 
 #[test]
 fn a_slow_reply_times_out() {
+    let _serial = one_server();
     let rig = Rig::new("slow").installed();
     let mut model = rig.model_with("slow", 6 * GIB, Duration::from_secs(1));
     let error = reply(&mut model).unwrap_err();
@@ -639,6 +668,7 @@ fn a_slow_reply_times_out() {
 
 #[test]
 fn a_server_error_is_reported() {
+    let _serial = one_server();
     let rig = Rig::new("error").installed();
     let mut model = rig.model("error");
     let error = reply(&mut model).unwrap_err();
@@ -650,6 +680,7 @@ fn a_server_error_is_reported() {
 
 #[test]
 fn the_planner_runs_a_task_on_the_local_model() {
+    let _serial = one_server();
     let rig = Rig::new("planner").installed();
     let mut model = rig.model("ok");
     let trace = trace();
@@ -666,6 +697,7 @@ fn the_planner_runs_a_task_on_the_local_model() {
 
 #[test]
 fn local_model_failures_stop_the_task_without_acting() {
+    let _serial = one_server();
     for (label, mode, installed, expected) in [
         ("p-missing", "ok", false, "not downloaded"),
         ("p-crash", "crash_mid_reply", true, "stopped unexpectedly"),
@@ -695,6 +727,7 @@ fn local_model_failures_stop_the_task_without_acting() {
 
 #[test]
 fn a_warm_up_reads_the_planners_system_prompt_so_the_task_reads_only_its_own_part() {
+    let _serial = one_server();
     let rig = Rig::new("warm").installed();
     let shared = SharedModel::default();
     let warmed = shared.warm_in_background(rig.model("ok")).join().unwrap();
@@ -723,6 +756,7 @@ fn a_warm_up_reads_the_planners_system_prompt_so_the_task_reads_only_its_own_par
 
 #[test]
 fn a_task_waits_for_the_warm_up_and_a_stop_ends_the_wait() {
+    let _serial = one_server();
     let rig = Rig::new("warm-wait").installed();
     let shared = SharedModel::default();
     let warming = shared.warm_in_background(rig.model("slow_load"));
@@ -749,6 +783,7 @@ fn stops_after(rig: &Rig, idle: Duration) -> LocalModel {
 
 #[test]
 fn a_shared_model_nobody_uses_leaves_no_server_and_starts_checked_again() {
+    let _serial = one_server();
     let idle = Duration::from_millis(500);
     let rig = Rig::new("shared-idle").installed();
     let shared = SharedModel::default();
@@ -792,6 +827,7 @@ fn a_shared_model_nobody_uses_leaves_no_server_and_starts_checked_again() {
 
 #[test]
 fn a_stop_before_a_retired_model_loads_starts_no_server() {
+    let _serial = one_server();
     let idle = Duration::from_millis(500);
     let rig = Rig::new("shared-stop").installed();
     let shared = SharedModel::default();
@@ -825,6 +861,7 @@ fn a_stop_before_a_retired_model_loads_starts_no_server() {
 
 #[test]
 fn a_stop_while_the_files_are_checked_starts_no_server() {
+    let _serial = one_server();
     let rig = Rig::new("stop-checks").installed().draft(b"draft");
     let stop = Arc::new(AtomicBool::new(false));
     let launched = Arc::new(AtomicBool::new(false));
@@ -854,6 +891,7 @@ fn a_stop_while_the_files_are_checked_starts_no_server() {
 
 #[test]
 fn a_stop_while_the_log_is_set_up_starts_no_server() {
+    let _serial = one_server();
     let idle = Duration::from_millis(500);
     let rig = Rig::new("stop-log").installed();
     let shared = SharedModel::default();
@@ -886,6 +924,7 @@ fn a_stop_while_the_log_is_set_up_starts_no_server() {
 
 #[test]
 fn a_shared_model_in_use_keeps_its_server() {
+    let _serial = one_server();
     let idle = Duration::from_millis(1500);
     let rig = Rig::new("shared-busy").installed();
     let shared = SharedModel::default();
@@ -912,6 +951,7 @@ fn a_shared_model_in_use_keeps_its_server() {
 
 #[test]
 fn a_stop_before_a_warm_up_sends_nothing() {
+    let _serial = one_server();
     let rig = Rig::new("warm-stop").installed();
     let mut model = rig.model("ok");
     assert_eq!(model.warm(&mut || false), Ok(false));
@@ -1196,6 +1236,7 @@ fn after<'a>(arguments: &'a [String], flag: &str) -> &'a str {
 
 #[test]
 fn default_local_model_does_not_request_a_drafter() {
+    let _serial = one_server();
     let default = LocalSettings::default_for(Some(16 * GIB));
     assert_eq!(default.active().unwrap().draft, None);
 
@@ -1215,6 +1256,7 @@ fn default_local_model_does_not_request_a_drafter() {
 
 #[test]
 fn explicit_lfm3_pair_enables_dflash2() {
+    let _serial = one_server();
     let rig = Rig::new("draft").installed().draft(b"draft");
     let saved = rig.record("local-model.json");
     fs::write(&saved, r#"{"enabled":true,"model":"LFM3-1.7B-DFlash2"}"#).unwrap();
@@ -1244,6 +1286,7 @@ fn explicit_lfm3_pair_enables_dflash2() {
 
 #[test]
 fn a_pair_that_cannot_draft_is_an_error_and_never_runs_the_model_alone() {
+    let _serial = one_server();
     let rig = Rig::new("draft-refused").installed().draft(b"draft");
     let mut model = rig.pair("drafter_refused");
     let error = reply(&mut model).unwrap_err();
@@ -1259,6 +1302,7 @@ fn a_pair_that_cannot_draft_is_an_error_and_never_runs_the_model_alone() {
 
 #[test]
 fn a_missing_wrong_or_too_large_pair_starts_nothing() {
+    let _serial = one_server();
     let missing = Rig::new("draft-missing").installed();
     let resized = Rig::new("draft-size").installed().draft(b"drafts");
     let swapped = Rig::new("draft-swapped").installed().draft(b"other");
@@ -1300,6 +1344,7 @@ fn a_missing_wrong_or_too_large_pair_starts_nothing() {
 
 #[test]
 fn lfm3_draft_preserves_planner_grammar_and_stop() {
+    let _serial = one_server();
     let task = |rig: &Rig, model: &mut LocalModel| {
         let trace = trace();
         let screen = FakeScreen::new(&trace, "Contact us", &[(14, "edit", "First name")]);
@@ -1365,6 +1410,7 @@ fn refuses_the_next_task(rig: &Rig, model: &mut LocalModel, expected: &str) {
 
 #[test]
 fn valid_pair_drafts_after_idle() {
+    let _serial = one_server();
     let (rig, mut model) = idle_pair("idle-valid");
     let stopped: Vec<_> = model.reply_if(&prompt(), &mut || false).collect();
     assert_eq!(stopped, [Err(ModelError::not_sent())]);
@@ -1393,6 +1439,7 @@ fn valid_pair_drafts_after_idle() {
 
 #[test]
 fn idle_pair_refuses_changed_files_before_next_task() {
+    let _serial = one_server();
     for (file, changed, original, expected) in [
         ("tiny.gguf", "ggml", "gguf", "tiny.gguf: its SHA-256"),
         (
@@ -1421,6 +1468,7 @@ fn idle_pair_refuses_changed_files_before_next_task() {
 
 #[test]
 fn idle_pair_refuses_low_memory_before_next_task() {
+    let _serial = one_server();
     let (rig, mut model) = idle_pair("idle-memory");
     fs::write(rig.record("low-memory"), b"").unwrap();
     refuses_the_next_task(&rig, &mut model, "needs 3072 MB of free memory");
@@ -1429,6 +1477,7 @@ fn idle_pair_refuses_low_memory_before_next_task() {
 
 #[test]
 fn idle_pair_refuses_target_only_wake_before_next_task() {
+    let _serial = one_server();
     let (rig, mut model) = idle_pair("idle-target-only");
     fs::write(rig.record("target-only"), b"").unwrap();
     refuses_the_next_task(&rig, &mut model, "did not take the drafter");
@@ -1438,6 +1487,7 @@ fn idle_pair_refuses_target_only_wake_before_next_task() {
 /// request, once it has been idle for as long as it was told to wait.
 #[test]
 fn a_pair_near_its_idle_limit_is_checked_again_though_it_says_it_is_awake() {
+    let _serial = one_server();
     let rig = Rig::new("idle-late").installed().draft(b"draft");
     let mut model = rig.pair("late_sleep");
     for _ in 0..3 {
@@ -1456,6 +1506,7 @@ fn a_pair_near_its_idle_limit_is_checked_again_though_it_says_it_is_awake() {
 
 #[test]
 fn a_pair_that_does_not_say_it_is_awake_is_checked_again() {
+    let _serial = one_server();
     let rig = Rig::new("idle-silent").installed().draft(b"draft");
     let mut model = rig.pair("silent_props");
     reply(&mut model).unwrap();
