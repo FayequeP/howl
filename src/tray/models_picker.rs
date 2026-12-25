@@ -722,6 +722,7 @@ struct Spacing {
     pad: i32,
     in_use_gap: i32,
     title_gap: i32,
+    divider_gap: i32,
     where_gap: i32,
     where_extra: i32,
     field_top_gap: i32,
@@ -741,6 +742,7 @@ const NORMAL: Spacing = Spacing {
     pad: DETAIL_PAD,
     in_use_gap: 12,
     title_gap: 8,
+    divider_gap: 10,
     where_gap: 4,
     where_extra: 4,
     field_top_gap: FIELD_GAP,
@@ -760,6 +762,7 @@ const COMPACT: Spacing = Spacing {
     pad: 6,
     in_use_gap: 8,
     title_gap: 2,
+    divider_gap: 4,
     where_gap: 1,
     where_extra: 0,
     field_top_gap: 1,
@@ -825,6 +828,7 @@ pub struct Layout {
     /// The note under the name, when the in-use model needs one.
     pub in_use_note: Rect,
     pub title: Rect,
+    pub divider: Rect,
     pub where_line: Rect,
     pub fields: Vec<(Field, Rect)>,
     pub note: Rect,
@@ -1011,6 +1015,12 @@ fn layout_with(
         inner.right,
         s(26),
     );
+    let divider = Rect {
+        left: inner.left,
+        top: in_use.bottom + s(spacing.divider_gap),
+        right: inner.right,
+        bottom: in_use.bottom + s(spacing.divider_gap + 1),
+    };
     // The where line gets the room its text needs, so it never runs into the
     // first field's label.
     let where_text = view.where_line();
@@ -1096,6 +1106,7 @@ fn layout_with(
         in_use_badge,
         in_use_note,
         title,
+        divider,
         where_line,
         fields,
         note,
@@ -1496,6 +1507,55 @@ mod tests {
         let scrolled = layout(712, 420, 96, &view, 36);
         assert_eq!(at_96.rows[0].1.top - scrolled.rows[0].1.top, 36);
         assert_eq!(at_96.content_height, scrolled.content_height);
+    }
+
+    #[test]
+    fn the_divider_stays_above_the_title_in_every_layout() {
+        let mut cloud = local_view();
+        cloud.picked = Item::OpenAi;
+        cloud.address = "https://api.openai.com/v1".to_owned();
+        cloud.saved_key = true;
+        cloud.key_note = "A key is saved for this address.".to_owned();
+        cloud.message = "The key could not be saved: it was refused.".to_owned();
+        let local_not_downloaded = View {
+            local: LocalSettings {
+                enabled: true,
+                model: CATALOG[0].name.to_owned(),
+            },
+            picked: Item::Local(CATALOG[0]),
+            ..View::default()
+        };
+        let views = [local_view(), local_not_downloaded, cloud];
+        let sizes = [(712, 420), (712, 360), (712, 332), (464, 354)];
+        let mut saw_normal = [false; 4];
+        let mut saw_compact = [false; 4];
+        for (index, dpi) in [96, 120, 144, 192].into_iter().enumerate() {
+            for view in &views {
+                for (width, height) in sizes {
+                    let layout = layout(scale(dpi, width), scale(dpi, height), dpi, view, 0);
+                    if layout.compact {
+                        saw_compact[index] = true;
+                    } else {
+                        saw_normal[index] = true;
+                    }
+                    // The 18-unit heading's first ink sits at least 6 units below
+                    // the top of its row (7 px at 100%, 13 px at 200% in the
+                    // hosted Windows renders). The divider must end a further
+                    // 2 units above that ink, leaving a visible gap.
+                    let title_ink_top = layout.title.top + scale(dpi, 6);
+                    let gap = title_ink_top - layout.divider.bottom;
+                    assert!(
+                        gap >= scale(dpi, 2),
+                        "{dpi} dpi {width}x{height} compact={}: divider {:?} crosses the title {:?} (ink near {title_ink_top}, gap {gap})",
+                        layout.compact,
+                        layout.divider,
+                        layout.title,
+                    );
+                }
+            }
+            assert!(saw_normal[index], "{dpi}: no normal layout was checked");
+            assert!(saw_compact[index], "{dpi}: no compact layout was checked");
+        }
     }
 
     /// The width a label takes, a little over the real Segoe UI average so a row
@@ -3218,16 +3278,7 @@ mod ui {
                 );
             }
             self.paint_badge(hdc, badge_rect, view.is_private(), badge);
-            fill(
-                hdc,
-                Rect {
-                    left: layout.in_use.left,
-                    top: layout.in_use.bottom + scale(self.dpi, 10),
-                    right: layout.in_use.right,
-                    bottom: layout.in_use.bottom + scale(self.dpi, 11),
-                },
-                LINE_2,
-            );
+            fill(hdc, layout.divider, LINE_2);
             draw(
                 hdc,
                 self.fonts.heading,
