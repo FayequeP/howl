@@ -21,12 +21,12 @@ class Server:
         self.start_at = time.monotonic()
         env = os.environ.copy()
         env["LLAMA_API_KEY"] = secrets.token_hex(16)
+        if env_extra:
+            env.update(env_extra)
         if remove_log_env:
             for key in list(env):
                 if key.startswith("LLAMA_ARG_LOG_"):
                     del env[key]
-        if env_extra:
-            env.update(env_extra)
         self.api_key = env["LLAMA_API_KEY"]
         self.logf = open(os.path.join(log_dir, f"{name}.log"), "w", encoding="utf-8", buffering=1)
         args = [
@@ -203,7 +203,6 @@ def main():
             while time.monotonic() < deadline and server.count_after(before) == 0:
                 time.sleep(0.1)
             flow = server.count_after(before)
-            after_verify = server.count_after(time.monotonic() - request_seconds - 0.001)
             entry = summary["runs"][server.name]
             entry.update({
                 "health_status": 200,
