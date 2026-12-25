@@ -18,6 +18,7 @@ pub mod fakes;
 pub mod grammar;
 pub mod notes;
 pub mod prompt;
+mod proof;
 pub mod queue;
 mod repeat;
 pub mod reply;

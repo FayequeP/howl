@@ -33,6 +33,7 @@ use howlpc::{
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
+    path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -194,6 +195,14 @@ impl Scope for Background<'_> {
 
     fn window_id(&mut self) -> Option<u64> {
         self.desk.scope().window_id()
+    }
+
+    fn saved_file(&mut self, stopped: &dyn Fn() -> bool) -> Option<(PathBuf, String)> {
+        self.desk.scope().saved_file(stopped)
+    }
+
+    fn window_gone(&mut self, window: u64) -> bool {
+        self.desk.scope().window_gone(window)
     }
 
     fn follow_dialog(&mut self) -> Option<String> {

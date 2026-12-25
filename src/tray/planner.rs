@@ -756,6 +756,8 @@ struct State<'d, 'p> {
     seen: Option<String>,
     /// Whether that was a dialog it opened.
     opened_dialog: bool,
+    /// The file the last action wrote, as the file itself shows.
+    saved: Option<(String, String)>,
     /// Where the last point action was aimed, for the planner's queue.
     aimed: Option<Aim>,
     /// The window and end of every point action this task aimed, as in [`Aim`].
@@ -1975,6 +1977,7 @@ impl State<'_, '_> {
             saves_under,
             ..
         } = self;
+        let stopped = people.stopped;
         let mut operator = TaskOperator {
             people,
             progress,
@@ -2021,6 +2024,7 @@ impl State<'_, '_> {
             read.snapshot,
             Step::new(move |_: &Snapshot| resolved.clone()),
         );
+        let saved_file = desk.scope().saved_file(stopped);
         // A step that waited for an approval it did not get never ran: the answer's own
         // entry records it, or the stop's. A step given up for a correction is not
         // logged as stopped: the correction's own line records it.
@@ -2075,7 +2079,12 @@ impl State<'_, '_> {
             Op::Type { text, .. } => Some(text.as_str()),
             _ => None,
         };
-        self.outcome(report, typed_text)
+        let execution = self.outcome(report, typed_text);
+        // A dialog that opened instead may say that the save failed.
+        self.saved = saved_file
+            .filter(|_| execution == Execution::Performed && !self.opened_dialog)
+            .map(|(path, named)| (path.to_string_lossy().into_owned(), named));
+        execution
     }
 
     fn outcome(&mut self, report: Report, typed_text: Option<&str>) -> Execution {
@@ -2483,11 +2492,19 @@ impl Observer for Bridge<'_, '_, '_> {
         // control, a dialog it opened, or a window it opened. Anything else on the
         // screen, such as a clock, is no proof.
         let mut state = self.0.borrow_mut();
-        match state.seen.take() {
+        let seen = state.seen.take();
+        if let Some((path, named)) = state.saved.take() {
+            return Evidence::Saved { path, named };
+        }
+        match seen {
             Some(seen) if state.opened_dialog => Evidence::Opened(seen),
             Some(seen) => Evidence::Changed(seen),
             None => Evidence::NoChange,
         }
+    }
+
+    fn window_gone(&mut self, window: u64) -> bool {
+        self.0.borrow_mut().desk.scope().window_gone(window)
     }
 
     fn can_pause(&self) -> bool {
@@ -3639,6 +3656,7 @@ pub fn run(
         progress: "Step 1".into(),
         seen: None,
         opened_dialog: false,
+        saved: None,
         aimed: None,
         pointed: std::mem::take(&mut planned.pointed),
         launched: None,
@@ -3992,6 +4010,8 @@ fn ended(
         } else {
             format!("Howl saw the {verb} in step {step} respond, not what came of it")
         });
+    } else if carried_out {
+        unconfirmed.extend(task.unproven());
     }
     let progress = match done {
         1 => "1 step done.".to_owned(),
@@ -4084,6 +4104,20 @@ fn ended(
         ),
         (Outcome::Stopped, None) => {
             stop(format!("Stopped. {progress}"), Some(reply_speech::STOPPED))
+        }
+        // The model's own sentence may say more, or other, than what Howl saw.
+        (Outcome::Done(_), None)
+            if unconfirmed.is_empty()
+                && let Some(saw) = task.saw() =>
+        {
+            let message = format!("Done: {saw}.");
+            pill = Some(message.clone());
+            (
+                StepOutcome::Completed(Verification::Verified),
+                message,
+                false,
+                None,
+            )
         }
         (Outcome::Done(summary), None) if unconfirmed.is_empty() => {
             pill = Some(format!("Done: {}", summary.trim()));
@@ -4787,6 +4821,9 @@ mod tests {
         cell::{Cell, RefCell},
         rc::Rc,
     };
+
+    /// How a task that saved a file or closed the window ends.
+    mod completion;
 
     type Log = Rc<RefCell<Vec<String>>>;
 

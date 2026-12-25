@@ -1,5 +1,8 @@
 pub mod contract;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod file_save;
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) mod native;
