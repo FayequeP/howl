@@ -765,7 +765,7 @@ const COMPACT: Spacing = Spacing {
     field_top_gap: 1,
     field_gap: 1,
     progress_text_gap: 1,
-    band_gap_top: 1,
+    band_gap_top: 4,
     band_gap_bottom: 1,
     primary_gap: 8,
     link_gap: 6,
