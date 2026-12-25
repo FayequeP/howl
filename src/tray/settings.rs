@@ -85,29 +85,71 @@ fn damaged_copy_path(path: &Path) -> PathBuf {
 }
 
 /// Keep the damaged settings at `copy` only if that name is free, so an older copy
-/// is never replaced and a link of that name is never written through.
+/// is never replaced and a link of that name is never written through. The bytes go
+/// to a private file beside `copy` and take that name only once complete.
 fn keep_damaged_copy(copy: &Path, existing: &[u8]) -> io::Result<()> {
-    let file = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(copy)
-    {
-        Ok(file) => file,
+    keep_damaged_copy_with(copy, existing, |file, existing| file.write_all(existing))
+}
+
+fn keep_damaged_copy_with(
+    copy: &Path,
+    existing: &[u8],
+    write: impl FnOnce(&mut fs::File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let (private, mut file) = create_private_copy(copy)?;
+    let written = write(&mut file, existing);
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&private);
+        return Err(copy_error(error));
+    }
+    let published = match fs::hard_link(&private, copy) {
+        Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let name = copy
-                .file_name()
-                .unwrap_or(copy.as_os_str())
-                .to_string_lossy();
-            return Err(io::Error::new(
-                error.kind(),
-                format!(
-                    "An older damaged copy named {name} is in the way, so the settings were left unchanged; move it to let Howl save again."
-                ),
-            ));
+            Err(older_copy_in_the_way(copy, error))
         }
-        Err(error) => return Err(copy_error(error)),
+        Err(error) => Err(copy_error(error)),
     };
-    write_damaged_copy(file, copy, existing).map_err(copy_error)
+    let _ = fs::remove_file(&private);
+    published
+}
+
+/// A new private file beside `copy` that only this call created, so a failed write
+/// never leaves a partial file at the damaged copy's name.
+fn create_private_copy(copy: &Path) -> io::Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let mut private = copy.as_os_str().to_os_string();
+        private.push(format!(
+            ".partial-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let private = PathBuf::from(private);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&private)
+        {
+            Ok(file) => return Ok((private, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(copy_error(error)),
+        }
+    }
+}
+
+fn older_copy_in_the_way(copy: &Path, error: io::Error) -> io::Error {
+    let name = copy
+        .file_name()
+        .unwrap_or(copy.as_os_str())
+        .to_string_lossy();
+    io::Error::new(
+        error.kind(),
+        format!(
+            "An older damaged copy named {name} is in the way, so the settings were left unchanged; move it to let Howl save again."
+        ),
+    )
 }
 
 fn copy_error(error: io::Error) -> io::Error {
@@ -117,17 +159,6 @@ fn copy_error(error: io::Error) -> io::Error {
             "Could not keep a copy of the damaged settings file, so it was left unchanged: {error}"
         ),
     )
-}
-
-/// Write a copy this call created, removing it on failure so a partial copy does not
-/// block later saves.
-fn write_damaged_copy(mut writer: impl Write, copy: &Path, existing: &[u8]) -> io::Result<()> {
-    if let Err(error) = writer.write_all(existing) {
-        drop(writer);
-        let _ = fs::remove_file(copy);
-        return Err(error);
-    }
-    Ok(())
 }
 
 impl Settings {
@@ -209,6 +240,15 @@ mod tests {
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    fn folder_names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -602,6 +642,11 @@ mod tests {
             "older copy",
             "the older copy stays"
         );
+        assert_eq!(
+            folder_names(&folder),
+            ["settings.json", "settings.json.damaged"],
+            "no private copy is left behind"
+        );
         // Moving the older copy lets the next save keep the damaged settings.
         fs::remove_file(&copy).unwrap();
         settings.save_at(&path).unwrap();
@@ -630,6 +675,11 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
         assert_eq!(fs::read_to_string(&copy).unwrap(), "keep me");
+        assert_eq!(
+            folder_names(&folder),
+            ["elsewhere.txt", "settings.json", "settings.json.damaged"],
+            "no private copy is left behind"
+        );
         fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -656,34 +706,44 @@ mod tests {
             "the link stays"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
+        assert_eq!(
+            folder_names(&folder),
+            ["settings.json", "settings.json.damaged"],
+            "no private copy is left behind"
+        );
         fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
-    fn a_failed_copy_write_removes_the_partial_copy() {
-        struct StopHalfway(fs::File);
-        impl io::Write for StopHalfway {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.write_all(&buf[..buf.len().min(4)])?;
-                Err(io::Error::other("disk full"))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                self.0.flush()
-            }
-        }
+    fn a_failed_copy_write_leaves_another_file_that_takes_the_final_name() {
         let folder = settings_folder();
         let path = folder.join("settings.json");
         let copy = folder.join("settings.json.damaged");
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&copy)
-            .unwrap();
-        let error = write_damaged_copy(StopHalfway(file), &copy, b"not json").unwrap_err();
-        assert_eq!(error.to_string(), "disk full");
-        assert!(!copy.exists(), "the partial copy is removed");
-        // The removed partial copy does not block the next save from keeping one.
         fs::write(&path, "not json").unwrap();
+        let error = keep_damaged_copy_with(&copy, b"not json", |file, existing| {
+            file.write_all(&existing[..4])?;
+            fs::write(&copy, "another program's file")?;
+            Err(io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            error.to_string(),
+            "Could not keep a copy of the damaged settings file, so it was left unchanged: disk full"
+        );
+        assert_eq!(
+            fs::read_to_string(&copy).unwrap(),
+            "another program's file",
+            "the file another program put there stays"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
+        assert_eq!(
+            folder_names(&folder),
+            ["settings.json", "settings.json.damaged"],
+            "no private copy is left behind"
+        );
+        // The failed copy does not block the next save from keeping one.
+        fs::remove_file(&copy).unwrap();
         let mut settings = Settings::load_at(&path);
         settings.hands_free = true;
         settings.save_at(&path).unwrap();
@@ -714,6 +774,11 @@ mod tests {
                 fs::read(&copy).unwrap(),
                 *input,
                 "{label}: the damaged file is kept beside it"
+            );
+            assert_eq!(
+                folder_names(&folder),
+                ["settings.json", "settings.json.damaged"],
+                "{label}: no private copy is left behind"
             );
             assert_eq!(
                 Settings::load_at(&path),
