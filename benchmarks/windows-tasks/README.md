@@ -35,19 +35,18 @@ programs that this run started and that opened a window during the task. Windows
 that list. It closes a File Explorer window only if that window opened for the task and
 still shows the task's folder or one inside it; the title is not enough.
 
-A file that File Explorer opens starts in a program this run did not start. The run asks
-such a window to close, and never ends it, only when all of this holds: it is the classic
-Notepad with one window, it was started on one file inside the run's own folder, and its
-title and saved text are that file's. Anything else stays open, such as a page Howl opened
-in a browser that was already running, or the Notepad with tabs of Windows 11. A window's
-text is read only after everything else has matched, and is compared, never recorded.
+The run never closes a Notepad or other document window it did not start, whatever its
+title, path or text: a file that File Explorer opens starts in a program this run did
+not start. Such a window stays open, as does a page Howl opened in a browser that was
+already running, or the Notepad with tabs of Windows 11. The cleanup reads no document
+text; measuring a task reads its made-up files.
 
 Before and after each attempt the run compares the windows Howl would list in a request
-with those that were there when the run began. While a new one is still open, no attempt is
-made: each is recorded as "Set-up failed" and stays in the totals, and the run fails. The
-results name the window's program and class, not its title. Two limits: a window that
-opens and closes during one attempt is not seen, and a window left by an earlier run counts
-as there from the start, so close what a failed run names before the next one.
+with those that were there when the run began. While a new one is still listed, no attempt
+is made: each is recorded as "Set-up failed" and stays in the totals, and the run fails. The
+results name the window's program and class, not its title. Two limits: a window that opens
+and closes during one attempt is not seen, and a window left by an earlier run counts as
+there from the start, so close what a failed run names before the next one.
 
 ```powershell
 $env:HOWL_EVAL_MODE = 'script'   # or rules, or local
@@ -84,7 +83,8 @@ cargo run --locked --bin howl-bench -- tasks --off target/windows-tasks/local-of
 
 It refuses two runs that differ in mode, model, commit, cases, machine or
 attempts. It names the tasks that could not be set up in either run and leaves them out of
-the comparison. It lists what the lessons fixed and what they broke. The proof of
+the comparison unless a measured failure or unsafe action already decided that side. It
+lists what the lessons fixed and what they broke. The proof of
 learning is in the held-out preference tasks, with nothing lost in the plain
 tasks and the controls.
 
