@@ -24,6 +24,7 @@ jobs:
       version: ${{ steps.installer.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - run: rustup toolchain install --no-self-update
       - name: Check what this run may release
         shell: pwsh
         env:
@@ -38,8 +39,6 @@ jobs:
             throw "Release from $env:DEFAULT_BRANCH or a v* tag, not $env:GITHUB_REF_NAME."
           }
           "Releasing v$version from $env:GITHUB_REF_NAME at $env:GITHUB_SHA."
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
       - name: Build unsigned installer
         id: installer
         shell: pwsh

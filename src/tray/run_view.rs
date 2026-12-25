@@ -4,7 +4,10 @@
 //! The run store and the layout arithmetic are plain data, so they are tested
 //! on every platform; the panel itself is in [`ui`].
 
-use crate::{activity_log::Entry, models_picker::Rect};
+use crate::{
+    activity_log::{self, Entry},
+    models_picker::Rect,
+};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -273,6 +276,8 @@ pub struct RunLog {
     shown: Option<u64>,
     /// Bumped on every change, so a repaint happens only when something moved.
     version: u64,
+    /// Reads the user's notes, whose words no ended run keeps.
+    notes: Option<fn() -> Vec<String>>,
 }
 
 impl RunLog {
@@ -418,15 +423,23 @@ impl RunLog {
         }
         self.current = None;
         if let Some(run) = self.runs.iter_mut().find(|run| run.id == id) {
+            // From here on the run is a record: whatever wrote its text, it keeps no
+            // word of the user's notes.
+            let noted = self.notes.map(|read| read()).unwrap_or_default();
+            let kept = |text: &str| activity_log::mask_noted(text, &noted);
             run.ended = Some(now);
             run.end = ending.end;
             run.waiting = false;
-            run.ending = ending.ending.to_owned();
-            run.reply = ending.reply.map(str::to_owned);
+            run.target = run.target.as_deref().map(kept);
+            run.ending = kept(ending.ending);
+            run.reply = ending.reply.map(kept);
             if !ending.request.is_empty() {
-                run.request = ending.request.to_owned();
+                run.request = kept(ending.request);
             }
             for step in &mut run.steps {
+                step.control = kept(&step.control);
+                step.action = kept(&step.action);
+                step.detail = kept(&step.detail);
                 if matches!(step.state, StepState::Running | StepState::Waiting) {
                     step.state = StepState::Skipped;
                     if step.detail.is_empty() {
@@ -505,6 +518,17 @@ pub struct Runs {
 }
 
 impl Runs {
+    /// Runs that keep the words of the notes `notes` reads out of each ended run.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn without_words_of(notes: fn() -> Vec<String>) -> Self {
+        Self {
+            log: Mutex::new(RunLog {
+                notes: Some(notes),
+                ..RunLog::default()
+            }),
+        }
+    }
+
     pub fn lock(&self) -> MutexGuard<'_, RunLog> {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -2893,6 +2917,64 @@ mod tests {
         assert_eq!(shown.id, 5);
         assert_eq!(shown.request, "task 5");
         assert_eq!(shown.ending, "Done: task 5.");
+    }
+
+    #[test]
+    fn an_ended_run_keeps_no_word_of_the_notes_whole_or_cut() {
+        let now = Instant::now();
+        let runs = Runs::without_words_of(|| vec!["My case is Wisteriacrescent".to_owned()]);
+        let mut log = runs.lock();
+        log.begin(1, Some("Wisteriacrescent - Editor"), at(), now);
+        log.preview("Step 1: Clicking \"Refresh the list ---- Wiste…\"");
+        let live = log.shown().expect("a shown run");
+        assert_eq!(live.target.as_deref(), Some("Wisteriacrescent - Editor"));
+        assert_eq!(
+            live.steps[0].action,
+            "Clicking \"Refresh the list ---- Wiste…\""
+        );
+        log.end(
+            1,
+            Ending {
+                request: "open Wisteriacrescent",
+                reply: Some("The window Plan ---- Wiste… is open."),
+                ..Ending::of(End::Done, "Sent to \"Wisteriacrescent\".")
+            },
+            now,
+        );
+        let kept = log.shown().expect("a shown run");
+        assert!(!format!("{kept:?}").contains("Wist"), "{kept:#?}");
+        assert_eq!(kept.target.as_deref(), Some("[from your notes] - Editor"));
+        assert_eq!(kept.steps[0].state, StepState::Skipped);
+        assert_eq!(kept.ending, "Sent to \"[from your notes]\".");
+
+        // A new task closes the open run, which then keeps none either.
+        log.begin(2, Some("Wisteriacrescent - Editor"), at(), now);
+        log.begin(3, Some("Recipes - Editor"), at(), now);
+        log.show(2);
+        let closed = log.shown().expect("a shown run");
+        assert_eq!(closed.target.as_deref(), Some("[from your notes] - Editor"));
+        log.end(3, Ending::of(End::Done, "Sent to \"Refresh\"."), now);
+        log.show(3);
+        let plain = log.shown().expect("a shown run");
+        assert_eq!(plain.target.as_deref(), Some("Recipes - Editor"));
+        assert_eq!(plain.ending, "Sent to \"Refresh\".");
+    }
+
+    #[test]
+    fn a_line_masked_before_it_is_kept_keeps_its_marks() {
+        let now = Instant::now();
+        let runs = Runs::without_words_of(|| vec!["My notes: Wisteria".to_owned()]);
+        let mut log = runs.lock();
+        log.begin(1, None, at(), now);
+        log.end(
+            1,
+            Ending::of(End::Done, "Done: [from your notes] is open."),
+            now,
+        );
+        assert_eq!(
+            log.shown().expect("a shown run").ending,
+            "Done: [from your notes] is open."
+        );
     }
 
     #[test]

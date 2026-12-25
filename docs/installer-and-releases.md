@@ -31,6 +31,30 @@ branch other than `main`, and a version that is already tagged on another
 commit. Running it again on the same tag replaces the release's files. A
 version with a hyphen (`0.2.0-beta.1`) is published as a pre-release.
 
+## Rust version
+
+[`rust-toolchain.toml`](../rust-toolchain.toml) is the one place the Rust
+version is set. It pins one exact release (`channel = "1.101.0"`, never
+`stable`) and the `rustfmt` and `clippy` components. Locally, `rustup` reads
+it automatically in this folder and uses that version for `cargo`, `rustc`,
+`cargo fmt` and `cargo clippy`. Every CI job that compiles or tests Howl,
+and the Release workflow's installer job, run `rustup toolchain install`,
+which installs that same pinned version from the file; no workflow updates
+or selects the `stable` channel. The `toolchain` CI job fails if a workflow
+names a toolchain or if `rustc` is not the pinned version.
+
+To raise the version:
+
+1. Set `channel` in `rust-toolchain.toml` to the new exact release.
+2. Run `rustup toolchain install` and the checks in
+   [Run and check](../README.md#run-and-check): `cargo fmt --all -- --check`,
+   `cargo clippy --workspace --all-targets --locked -- -D warnings` and
+   `cargo test --workspace --locked`. Fix any new lints or formatting in the
+   same pull request.
+3. Merge with a green CI run. The next release build uses the new pin.
+
+Do not add `rustup update stable` or `rustup default stable` to a workflow.
+
 ## What the installer does
 
 - Installs for the current Windows account only, without administrator

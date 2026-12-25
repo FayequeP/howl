@@ -14,10 +14,22 @@ use std::{
 #[serde(default)]
 pub struct Settings {
     /// The hands-free microphone is available to a tap of the shortcut.
+    #[serde(deserialize_with = "hands_free_from_file")]
     pub hands_free: bool,
     /// How many steps and minutes a Howl Jr job may take before it stops on its own.
     #[serde(deserialize_with = "job_limits_from_file")]
     pub job_limits: JobLimits,
+}
+
+/// Read hands-free from the file: only a JSON `true` turns it on, and any other
+/// value leaves it off instead of throwing away the other settings.
+fn hands_free_from_file<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Value::deserialize(deserializer)?
+        .as_bool()
+        .unwrap_or_default())
 }
 
 /// Read the job limits one limit at a time: a value of the wrong type leaves only
@@ -237,6 +249,79 @@ mod tests {
             "the bad one reads as its default"
         );
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_mistyped_hands_free_keeps_the_job_limits_when_it_is_toggled() {
+        for bad in ["\"typo\"", "\"true\"", "1", "null", "{}", "[]"] {
+            let path = scratch();
+            fs::write(
+                &path,
+                format!(r#"{{"hands_free":{bad},"job_limits":{{"steps":17,"minutes":19}}}}"#),
+            )
+            .unwrap();
+            let mut settings = Settings::load_at(&path);
+            assert!(!settings.hands_free, "{bad}: only true turns hands-free on");
+            assert_eq!(
+                settings.job_limits,
+                JobLimits {
+                    steps: 17,
+                    minutes: 19,
+                },
+                "{bad}: limits are kept"
+            );
+            // The tray loads, turns hands-free on, and saves what it holds.
+            settings.hands_free = true;
+            settings.save_at(&path).unwrap();
+            let reloaded = Settings::load_at(&path);
+            assert!(reloaded.hands_free, "{bad}: the toggle is saved");
+            assert_eq!(
+                reloaded.job_limits,
+                JobLimits {
+                    steps: 17,
+                    minutes: 19,
+                },
+                "{bad}: limits are not reset"
+            );
+            fs::remove_file(&path).unwrap();
+        }
+
+        // The file's key order does not matter, and a good limit beside a bad
+        // hands_free still reads as written.
+        let combined = scratch();
+        fs::write(
+            &combined,
+            r#"{"job_limits":{"steps":-5,"minutes":19},"hands_free":"typo"}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load_at(&combined);
+        assert!(!loaded.hands_free);
+        assert_eq!(
+            loaded.job_limits,
+            JobLimits {
+                steps: 1,
+                minutes: 19,
+            }
+        );
+        fs::remove_file(&combined).unwrap();
+
+        let good = scratch();
+        fs::write(
+            &good,
+            r#"{"job_limits":{"steps":17,"minutes":19},"hands_free":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Settings::load_at(&good),
+            Settings {
+                hands_free: true,
+                job_limits: JobLimits {
+                    steps: 17,
+                    minutes: 19,
+                },
+            }
+        );
+        fs::remove_file(&good).unwrap();
     }
 
     #[test]
