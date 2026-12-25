@@ -463,8 +463,37 @@ pub fn place(work: [i32; 4], width: i32, height: i32) -> (i32, i32) {
 
 /// The outer size of the Models window, never larger than the work area it opens in.
 pub fn fit_size(work: [i32; 4], width: i32, height: i32) -> (i32, i32) {
-    let _ = work;
-    (width, height)
+    let [left, top, right, bottom] = work;
+    (
+        width.min((right - left).max(1)),
+        height.min((bottom - top).max(1)),
+    )
+}
+
+const MARGIN: i32 = 24;
+const HEADER: i32 = 80;
+const LEAD: &str =
+    "Pick what plans tasks with several steps. Single commands always use Howl's own rules.";
+
+/// The heading's height for a client of `width`: the lead wraps when narrow.
+pub fn header_height(width: i32, dpi: i32) -> i32 {
+    let s = |value: i32| (value * dpi + 48) / 96;
+    let available = width - 2 * s(MARGIN);
+    let lines = crate::models_picker::wrapped_lines(dpi, available.max(0), LEAD).max(1);
+    s(HEADER).max(s(48) + lines * s(18) + s(8))
+}
+
+/// Where the picker sits inside a Models window client of `width` by `height`.
+pub fn picker_bounds(width: i32, height: i32, dpi: i32) -> [i32; 4] {
+    let s = |value: i32| (value * dpi + 48) / 96;
+    let left = s(MARGIN);
+    let top = header_height(width, dpi);
+    [
+        left,
+        top,
+        (width - left).max(left),
+        (height - s(20)).max(top),
+    ]
 }
 
 /// One local model as the list shows it.
@@ -632,8 +661,6 @@ mod ui {
     const CLASS: PCWSTR = w!("HowlPCModelsWindow");
     const EVENT: u32 = WM_APP + 41;
     const REFRESH: u32 = WM_APP + 42;
-    const MARGIN: i32 = 24;
-    const HEADER: i32 = 80;
 
     // The page's colours (assets/brand/README.md and the preview).
     const INK: COLORREF = COLORREF(0x0022_1E1F);
@@ -1225,13 +1252,16 @@ mod ui {
             };
             let body = font(14, FW_NORMAL.0 as i32);
             let heading = font(20, FW_SEMIBOLD.0 as i32);
+            let mut client = RECT::default();
+            let _ = GetClientRect(window, &mut client);
+            let bounds = picker_bounds(client.right, client.bottom, dpi);
             let picker = models_picker::create(
                 window,
                 Rect {
-                    left: scale(dpi, MARGIN),
-                    top: scale(dpi, HEADER),
-                    right: scale(dpi, WIDTH - MARGIN),
-                    bottom: scale(dpi, HEIGHT - 20),
+                    left: bounds[0],
+                    top: bounds[1],
+                    right: bounds[2],
+                    bottom: bounds[3],
                 },
                 dpi,
                 Box::new(Events { owner: window }),
@@ -1798,14 +1828,23 @@ mod ui {
                     if let Some((dpi, [body, heading])) = header {
                         let margin = scale(dpi, MARGIN);
                         text_line(hdc, heading, INK, margin, scale(dpi, 16), "Models");
-                        text_line(
-                            hdc,
-                            body,
-                            INK_2,
-                            margin,
-                            scale(dpi, 48),
-                            "Pick what plans tasks with several steps. Single commands always use Howl's own rules.",
+                        let lead_lines = crate::models_picker::wrapped_lines(
+                            dpi,
+                            (client.right - 2 * margin).max(0),
+                            LEAD,
                         );
+                        if lead_lines > 1 {
+                            let top = scale(dpi, 48);
+                            let rect = RECT {
+                                left: margin,
+                                top,
+                                right: (client.right - margin).max(margin),
+                                bottom: top + lead_lines * scale(dpi, 18),
+                            };
+                            wrapped_text(hdc, body, INK_2, rect, LEAD);
+                        } else {
+                            text_line(hdc, body, INK_2, margin, scale(dpi, 48), LEAD);
+                        }
                     }
                     let _ = EndPaint(hwnd, &paint);
                 }
@@ -1839,6 +1878,26 @@ mod ui {
             let mut size = windows::Win32::Foundation::SIZE::default();
             let _ = GetTextExtentPoint32W(hdc, &text, &mut size);
             let _ = TextOutW(hdc, x, y, &text);
+            SelectObject(hdc, old);
+        }
+    }
+
+    fn wrapped_text(
+        hdc: windows::Win32::Graphics::Gdi::HDC,
+        font: HFONT,
+        color: COLORREF,
+        mut rect: RECT,
+        text: &str,
+    ) {
+        use windows::Win32::Graphics::Gdi::{
+            DRAW_TEXT_FORMAT, DrawTextW, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        };
+        unsafe {
+            let old = SelectObject(hdc, windows::Win32::Graphics::Gdi::HGDIOBJ(font.0));
+            SetTextColor(hdc, color);
+            SetBkMode(hdc, TRANSPARENT);
+            let mut text: Vec<u16> = text.encode_utf16().collect();
+            let _ = DrawTextW(hdc, &mut text, &mut rect, DRAW_TEXT_FORMAT(0x10 | 0x800));
             SelectObject(hdc, old);
         }
     }
@@ -2346,7 +2405,31 @@ mod tests {
                 x >= work[0] && y >= work[1] && x + width <= work[2] && y + height <= work[3],
                 "{dpi}: at ({x},{y}) {width}x{height} leaves {work:?}"
             );
+            let (client_width, client_height) = (width - frame_width, height - frame_height);
+            let bounds = picker_bounds(client_width, client_height, dpi);
+            assert!(
+                bounds[0] >= 0
+                    && bounds[1] >= 0
+                    && bounds[2] <= client_width
+                    && bounds[3] <= client_height,
+                "{dpi}: picker {bounds:?} leaves the {client_width}x{client_height} client"
+            );
         }
+        assert_eq!(picker_bounds(760, 520, 96), [24, 80, 736, 500]);
+        assert_eq!(header_height(760, 96), 80);
+        for dpi in [96, 120, 144] {
+            assert_eq!(
+                header_height((760 * dpi + 48) / 96, dpi),
+                (80 * dpi + 48) / 96
+            );
+        }
+        assert!(
+            header_height(1028, 192) > (80 * 192 + 48) / 96,
+            "the lead wraps at 200% on a 1024 px screen"
+        );
+        let wrapped = picker_bounds(1028, 749, 192);
+        assert_eq!(wrapped[1], header_height(1028, 192));
+        assert!(wrapped[2] <= 1028 && wrapped[3] <= 749);
     }
 
     #[test]

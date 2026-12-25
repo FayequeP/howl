@@ -685,6 +685,10 @@ impl Rect {
 
 /// The list is this wide (96-dpi units): the longest model name and its In use tag fit.
 pub const LIST_WIDTH: i32 = 304;
+/// The narrowest list before it gives room to the detail pane.
+const LIST_MIN: i32 = 140;
+/// The narrowest the detail pane is kept in a tight window.
+const DETAIL_MIN: i32 = 260;
 const LIST_PAD: i32 = 8;
 const GROUP_ROW: i32 = 26;
 /// A row, sized so the whole list fits the pane at 100, 125 and 150%.
@@ -700,8 +704,76 @@ const FIELD_HEIGHT: i32 = 28;
 const LABEL_HEIGHT: i32 = 14;
 const LINE_HEIGHT: i32 = 18;
 const ACTION_HEIGHT: i32 = 36;
+const IN_USE_ROW: i32 = 24;
+const LINK_ROW: i32 = 24;
 /// One wheel notch, as Windows sends it.
 pub const WHEEL_NOTCH: i32 = 120;
+
+/// A conservative width for `text` in a `px` font, as a percentage of the font
+/// size per character. Used to reserve rows before GDI measures the text.
+fn text_px(dpi: i32, px: i32, percent: i32, text: &str) -> i32 {
+    scale(dpi, (text.chars().count() as i32 * px * percent + 99) / 100)
+}
+
+/// Vertical spacing (96-dpi units) that tightens when the window is shorter
+/// than the full layout needs.
+#[derive(Clone, Copy)]
+struct Spacing {
+    pad: i32,
+    in_use_gap: i32,
+    title_gap: i32,
+    where_gap: i32,
+    where_extra: i32,
+    field_top_gap: i32,
+    field_gap: i32,
+    progress_text_gap: i32,
+    band_gap_top: i32,
+    band_gap_bottom: i32,
+    primary_gap: i32,
+    link_gap: i32,
+    action_row_gap: i32,
+    link_row: i32,
+    collapse_progress: bool,
+    compact: bool,
+}
+
+const NORMAL: Spacing = Spacing {
+    pad: DETAIL_PAD,
+    in_use_gap: 12,
+    title_gap: 8,
+    where_gap: 4,
+    where_extra: 4,
+    field_top_gap: FIELD_GAP,
+    field_gap: FIELD_GAP,
+    progress_text_gap: 4,
+    band_gap_top: 6,
+    band_gap_bottom: 6,
+    primary_gap: 16,
+    link_gap: 12,
+    action_row_gap: 4,
+    link_row: LINK_ROW,
+    collapse_progress: false,
+    compact: false,
+};
+
+const COMPACT: Spacing = Spacing {
+    pad: 6,
+    in_use_gap: 12,
+    title_gap: 2,
+    where_gap: 1,
+    where_extra: 0,
+    field_top_gap: 1,
+    field_gap: 1,
+    progress_text_gap: 1,
+    band_gap_top: 1,
+    band_gap_bottom: 1,
+    primary_gap: 8,
+    link_gap: 6,
+    action_row_gap: 1,
+    link_row: 20,
+    collapse_progress: true,
+    compact: true,
+};
 
 /// How far to scroll for a wheel `delta`: a high-resolution wheel or a
 /// touchpad sends less than a notch at a time, so the rest is kept in `rest`
@@ -744,6 +816,14 @@ pub struct Layout {
     /// The full height of the list's lines, for scrolling.
     pub content_height: i32,
     pub in_use: Rect,
+    /// The in-use label's row; the whole band when all three fit on one row.
+    pub in_use_label: Rect,
+    /// Where the in-use name draws (wrapped onto its own row when narrow).
+    pub in_use_name: Rect,
+    /// The row the badge draws in, right-aligned.
+    pub in_use_badge: Rect,
+    /// The note under the name, when the in-use model needs one.
+    pub in_use_note: Rect,
     pub title: Rect,
     pub where_line: Rect,
     pub fields: Vec<(Field, Rect)>,
@@ -753,6 +833,10 @@ pub struct Layout {
     pub message: Rect,
     /// The bottom row: the primary button, then the links.
     pub actions: Rect,
+    /// The links moved onto a second row under the primary button.
+    pub actions_wrapped: bool,
+    /// The compact spacing was used to fit a short window.
+    pub compact: bool,
 }
 
 /// The box a button's label is drawn in: the button, inset by equal padding.
@@ -770,10 +854,64 @@ pub fn scale(dpi: i32, value: i32) -> i32 {
     (value * dpi + 48) / 96
 }
 
+/// Whether the picked entry says anything under its fields.
+fn note_shown(view: &View) -> bool {
+    matches!(view.picked, Item::Local(_) | Item::ChatGpt | Item::OpenCode)
+        || !view.key_note.is_empty()
+}
+
+/// The width the action buttons and links need on one row.
+fn actions_need(dpi: i32, view: &View, spacing: &Spacing) -> i32 {
+    let s = |value: i32| scale(dpi, value);
+    let mut need = 0;
+    if let Some(primary) = view.primary() {
+        need += text_px(dpi, 14, 58, &primary.label) + s(28);
+        need += s(spacing.primary_gap);
+    }
+    for (index, link) in view.links().iter().enumerate() {
+        if index > 0 {
+            need += s(spacing.link_gap);
+        }
+        need += text_px(dpi, 14, 58, &link.label) + s(8);
+    }
+    need
+}
+
 /// Lay the picker out for a client of `width` by `height` at `dpi`.
 pub fn layout(width: i32, height: i32, dpi: i32, view: &View, scroll: i32) -> Layout {
+    let normal = layout_with(width, height, dpi, view, scroll, &NORMAL);
+    let line = scale(dpi, LINE_HEIGHT);
+    let band = normal.note.height() + normal.message.height();
+    let needed_band = if !view.message.is_empty() || note_shown(view) {
+        2 * line
+    } else {
+        line
+    };
+    if normal.progress_text.bottom <= normal.actions.top && band >= needed_band {
+        normal
+    } else {
+        layout_with(width, height, dpi, view, scroll, &COMPACT)
+    }
+}
+
+fn layout_with(
+    width: i32,
+    height: i32,
+    dpi: i32,
+    view: &View,
+    scroll: i32,
+    spacing: &Spacing,
+) -> Layout {
     let s = |value: i32| scale(dpi, value);
-    let list_width = s(LIST_WIDTH).min(width * 3 / 5);
+    let list_cap = s(LIST_WIDTH);
+    let detail_min = s(DETAIL_MIN);
+    let list_min = s(LIST_MIN);
+    let list_width = if width >= detail_min + list_min {
+        list_cap.min(width - detail_min)
+    } else {
+        // Too narrow for the detail minimum: keep the old share of the width.
+        list_cap.min(width * 3 / 5)
+    };
     let list = Rect {
         left: 0,
         top: 0,
@@ -801,59 +939,144 @@ pub fn layout(width: i32, height: i32, dpi: i32, view: &View, scroll: i32) -> La
     let content_height = top + scroll + pad;
 
     let inner = Rect {
-        left: detail.left + s(DETAIL_PAD),
-        top: s(DETAIL_PAD),
-        right: detail.right - s(DETAIL_PAD),
-        bottom: height - s(DETAIL_PAD),
+        left: detail.left + s(spacing.pad),
+        top: s(spacing.pad),
+        right: detail.right - s(spacing.pad),
+        bottom: height - s(spacing.pad),
+    };
+    let line = s(LINE_HEIGHT);
+    // The in-use line keeps the label and badge readable. When the name does
+    // not fit beside them it takes its own row, and the badge a row of its own
+    // only when the window is narrower still.
+    let header = view.in_use();
+    let gap = s(spacing.in_use_gap);
+    let label_width = text_px(dpi, 13, 50, IN_USE);
+    let badge_width = text_px(dpi, 12, 50, view.privacy()) + s(22);
+    let name_width = text_px(dpi, 14, 55, &header.name);
+    let row = s(IN_USE_ROW);
+    let one_row = label_width + gap + name_width + badge_width <= inner.width();
+    let two_rows = !one_row && label_width + gap + badge_width <= inner.width();
+    let mut in_use_height = row;
+    if !one_row {
+        in_use_height += line;
+    }
+    if !one_row && !two_rows {
+        in_use_height += line;
+    }
+    let rows_bottom = inner.top + in_use_height;
+    let mut in_use_label = Rect::row(inner.left, inner.top, inner.right, row);
+    let in_use_badge = if one_row || two_rows {
+        Rect {
+            left: inner.right - badge_width,
+            top: inner.top,
+            right: inner.right,
+            bottom: inner.top + row,
+        }
+    } else {
+        Rect::row(inner.left, rows_bottom - line, inner.right, line)
+    };
+    let in_use_name = if one_row {
+        Rect {
+            left: inner.left + label_width + gap,
+            top: inner.top,
+            right: inner.right - badge_width,
+            bottom: inner.top + row,
+        }
+    } else {
+        Rect::row(inner.left, inner.top + row, inner.right, line)
+    };
+    let in_use_note = if header.explains {
+        Rect::row(inner.left, rows_bottom, inner.right, line)
+    } else {
+        Rect::row(inner.left, rows_bottom, inner.right, 0)
     };
     let in_use = Rect::row(
         inner.left,
         inner.top,
         inner.right,
-        s(24)
-            + if view.in_use().explains {
-                s(LINE_HEIGHT)
-            } else {
-                0
-            },
+        in_use_note.bottom - inner.top,
     );
-    let title = Rect::row(inner.left, in_use.bottom + s(8), inner.right, s(26));
+    if one_row {
+        // As before: on one line the label centres over the whole band.
+        in_use_label = Rect::row(
+            inner.left,
+            inner.top,
+            inner.right,
+            in_use.bottom - inner.top,
+        );
+    }
+    let title = Rect::row(
+        inner.left,
+        in_use.bottom + s(spacing.title_gap),
+        inner.right,
+        s(26),
+    );
     // The where line gets the room its text needs, so it never runs into the
     // first field's label.
     let where_text = view.where_line();
-    let where_height = wrapped_lines(dpi, inner.width(), &where_text) * s(LINE_HEIGHT) + s(4);
-    let where_line = Rect::row(inner.left, title.bottom + s(4), inner.right, where_height);
+    let where_height =
+        wrapped_lines(dpi, inner.width(), &where_text) * line + s(spacing.where_extra);
+    let where_line = Rect::row(
+        inner.left,
+        title.bottom + s(spacing.where_gap),
+        inner.right,
+        where_height,
+    );
+    let actions_wrapped =
+        view.primary().is_some() && actions_need(dpi, view, spacing) > inner.width();
+    let actions_height = s(ACTION_HEIGHT)
+        + if actions_wrapped {
+            s(spacing.action_row_gap) + s(spacing.link_row)
+        } else {
+            0
+        };
     let actions = Rect::row(
         inner.left,
-        inner.bottom - s(ACTION_HEIGHT),
+        inner.bottom - actions_height,
         inner.right,
-        s(ACTION_HEIGHT),
+        actions_height,
     );
     // Each field keeps the label drawn above it, so labels and boxes never
     // share a band.
     let mut fields = Vec::new();
-    let mut field_top = where_line.bottom + s(FIELD_GAP);
+    let mut field_top = where_line.bottom + s(spacing.field_top_gap);
     for field in view.fields() {
         field_top += s(LABEL_HEIGHT);
         fields.push((
             field,
             Rect::row(inner.left, field_top, inner.right, s(FIELD_HEIGHT)),
         ));
-        field_top += s(FIELD_HEIGHT) + s(FIELD_GAP);
+        field_top += s(FIELD_HEIGHT) + s(spacing.field_gap);
     }
-    let progress = Rect::row(inner.left, field_top, inner.right, s(6));
-    let progress_text = Rect::row(inner.left, progress.bottom + s(4), inner.right, s(16));
+    let collapsed = spacing.collapse_progress && view.download.is_none();
+    let progress = Rect::row(
+        inner.left,
+        field_top,
+        inner.right,
+        if collapsed { 0 } else { s(6) },
+    );
+    let progress_text_top = progress.bottom
+        + if collapsed {
+            0
+        } else {
+            s(spacing.progress_text_gap)
+        };
+    let progress_text = Rect::row(
+        inner.left,
+        progress_text_top,
+        inner.right,
+        if collapsed { 0 } else { s(16) },
+    );
     // One band for the note and the message. When both want a line and only
     // one fits, the message wins: it is the latest word on what happened.
-    let band_top = progress_text.bottom + s(6);
-    let band_bottom = (actions.top - s(6)).max(band_top);
+    let band_top = progress_text.bottom + s(spacing.band_gap_top);
+    let band_bottom = (actions.top - s(spacing.band_gap_bottom)).max(band_top);
     let band = band_bottom - band_top;
-    let line = s(LINE_HEIGHT);
-    let note_lines = if view.message.is_empty() { 2 } else { 1 };
-    let note_height = if band >= note_lines * line || view.message.is_empty() {
-        (note_lines * line).min(band)
+    let has_message = !view.message.is_empty();
+    let note_height = if has_message {
+        if band >= 2 * line { line } else { 0 }
     } else {
-        0
+        (band / line).clamp(0, 2) * line
     };
     let note = Rect::row(inner.left, band_top, inner.right, note_height);
     let message = Rect {
@@ -868,6 +1091,10 @@ pub fn layout(width: i32, height: i32, dpi: i32, view: &View, scroll: i32) -> La
         rows,
         content_height,
         in_use,
+        in_use_label,
+        in_use_name,
+        in_use_badge,
+        in_use_note,
         title,
         where_line,
         fields,
@@ -876,6 +1103,8 @@ pub fn layout(width: i32, height: i32, dpi: i32, view: &View, scroll: i32) -> La
         progress_text,
         message,
         actions,
+        actions_wrapped,
+        compact: spacing.compact,
     }
 }
 
@@ -1212,6 +1441,26 @@ mod tests {
     }
 
     #[test]
+    fn the_full_layout_is_unchanged_at_each_scale() {
+        let mut cloud = local_view();
+        cloud.picked = Item::OpenAi;
+        cloud.address = "https://api.openai.com/v1".to_owned();
+        cloud.saved_key = true;
+        for dpi in [96, 120, 144, 192] {
+            let layout = layout(scale(dpi, 712), scale(dpi, 420), dpi, &cloud, 0);
+            assert!(!layout.compact, "{dpi}");
+            assert!(!layout.actions_wrapped, "{dpi}");
+            assert_eq!(layout.list.width(), scale(dpi, LIST_WIDTH), "{dpi}");
+            assert_eq!(layout.in_use.height(), scale(dpi, 24), "{dpi}");
+            assert_eq!(layout.actions.height(), scale(dpi, ACTION_HEIGHT), "{dpi}");
+            assert!(
+                layout.in_use_name.right <= layout.in_use_badge.left,
+                "{dpi}"
+            );
+        }
+    }
+
+    #[test]
     fn the_layout_scales_with_dpi_and_stays_inside_the_panel() {
         let view = View {
             picked: Item::OpenAi,
@@ -1293,6 +1542,27 @@ mod tests {
                         "{dpi} {width}x{height}: {} px of detail, the in-use row needs {in_use_row} px",
                         layout.detail.width()
                     );
+                    let disjoint = |a: Rect, b: Rect| {
+                        a.right <= b.left
+                            || b.right <= a.left
+                            || a.bottom <= b.top
+                            || b.bottom <= a.top
+                    };
+                    assert!(
+                        disjoint(layout.in_use_name, layout.in_use_badge),
+                        "{dpi} {width}: the in-use name and badge overlap"
+                    );
+                    for rect in [
+                        layout.in_use_label,
+                        layout.in_use_name,
+                        layout.in_use_badge,
+                        layout.in_use_note,
+                    ] {
+                        assert!(
+                            rect.left >= layout.detail.left && rect.right <= layout.detail.right,
+                            "{dpi} {width}: an in-use row leaves the detail pane"
+                        );
+                    }
                     let one_row = actions_need(dpi, view, 8, 6);
                     if inner < one_row {
                         assert!(
@@ -2514,7 +2784,11 @@ mod ui {
                     }
                 }
             }
+            let spacing = if layout.compact { COMPACT } else { NORMAL };
+            let primary_height = scale(self.dpi, ACTION_HEIGHT);
             let mut left = layout.actions.left;
+            let mut link_top = layout.actions.top;
+            let mut link_height = layout.actions.height();
             let primary = self.view.primary();
             unsafe {
                 match primary {
@@ -2526,14 +2800,21 @@ mod ui {
                             left,
                             layout.actions.top,
                             width,
-                            layout.actions.height(),
+                            primary_height,
                             true,
                         )
                         .ok();
                         let label = terminated(&primary.label);
                         let _ = SetWindowTextW(self.primary, PCWSTR(label.as_ptr()));
                         let _ = ShowWindow(self.primary, SW_SHOW);
-                        left += width + scale(self.dpi, 16);
+                        left += width + scale(self.dpi, spacing.primary_gap);
+                        if layout.actions_wrapped {
+                            left = layout.actions.left;
+                            link_top = layout.actions.top
+                                + primary_height
+                                + scale(self.dpi, spacing.action_row_gap);
+                            link_height = scale(self.dpi, spacing.link_row);
+                        }
                     }
                     None => {
                         let _ = ShowWindow(self.primary, SW_HIDE);
@@ -2543,19 +2824,11 @@ mod ui {
                     if let Some((_, button)) = self.links.get(index) {
                         let width =
                             measure(hdc, self.fonts.button, &link.label) + scale(self.dpi, 8);
-                        MoveWindow(
-                            *button,
-                            left,
-                            layout.actions.top,
-                            width,
-                            layout.actions.height(),
-                            true,
-                        )
-                        .ok();
+                        MoveWindow(*button, left, link_top, width, link_height, true).ok();
                         let label = terminated(&link.label);
                         let _ = SetWindowTextW(*button, PCWSTR(label.as_ptr()));
                         let _ = ShowWindow(*button, SW_SHOW);
-                        left += width + scale(self.dpi, 12);
+                        left += width + scale(self.dpi, spacing.link_gap);
                     }
                 }
                 for (index, _) in self.links.iter().enumerate() {
@@ -2898,31 +3171,38 @@ mod ui {
         fn paint_detail(&self, hdc: HDC, layout: &Layout) {
             let view = &self.view;
             let in_use = view.in_use();
-            let mut left = layout.in_use.left;
             draw(
                 hdc,
                 self.fonts.label,
                 INK_3,
-                layout.in_use,
+                layout.in_use_label,
                 "In use now",
                 SINGLE | V_CENTER,
             );
-            left += measure(hdc, self.fonts.label, "In use now") + scale(self.dpi, 12);
             let badge = view.privacy();
             let badge_width = measure(hdc, self.fonts.small, badge) + scale(self.dpi, 22);
-            let line = Rect {
-                bottom: layout.in_use.top + scale(self.dpi, 24),
-                ..layout.in_use
+            let badge_rect = Rect {
+                left: layout.in_use_badge.right - badge_width,
+                top: layout.in_use_badge.top,
+                right: layout.in_use_badge.right,
+                bottom: layout.in_use_badge.bottom,
+            };
+            let name_rect = if layout.in_use_name.top == layout.in_use_badge.top {
+                Rect {
+                    left: layout.in_use_label.left
+                        + measure(hdc, self.fonts.label, "In use now")
+                        + scale(self.dpi, 12),
+                    right: layout.in_use.right - badge_width,
+                    ..layout.in_use_name
+                }
+            } else {
+                layout.in_use_name
             };
             draw(
                 hdc,
                 self.fonts.strong,
                 INK,
-                Rect {
-                    left,
-                    right: layout.in_use.right - badge_width,
-                    ..line
-                },
+                name_rect,
                 &in_use.name,
                 SINGLE | V_CENTER | END_ELLIPSIS,
             );
@@ -2932,21 +3212,11 @@ mod ui {
                     hdc,
                     self.fonts.small,
                     INK_3,
-                    Rect {
-                        top: layout.in_use.bottom - scale(self.dpi, LINE_HEIGHT),
-                        bottom: layout.in_use.bottom,
-                        ..layout.in_use
-                    },
+                    layout.in_use_note,
                     &in_use.note,
                     SINGLE | END_ELLIPSIS,
                 );
             }
-            let badge_rect = Rect {
-                left: layout.in_use.right - badge_width,
-                top: line.top,
-                right: layout.in_use.right,
-                bottom: line.bottom,
-            };
             self.paint_badge(hdc, badge_rect, view.is_private(), badge);
             fill(
                 hdc,
