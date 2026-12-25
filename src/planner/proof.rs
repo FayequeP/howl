@@ -8,8 +8,8 @@ use super::{
 
 /// A result Howl saw for itself, not only that the app responded.
 pub(super) enum Proof {
-    /// This file was written, by its full path.
-    Saved(String),
+    /// The file at `path` was written, with `named` in the file-name box.
+    Saved { path: String, named: String },
     /// The window is gone, and whether the user's words ordered that.
     Closed { ordered: bool },
 }
@@ -28,17 +28,18 @@ impl Proven {
         at < self.given
             && match &self.proof {
                 Proof::Closed { ordered } => order.close && *ordered,
-                Proof::Saved(path) => {
+                Proof::Saved { path, named } => {
                     let superseded = orders[at + 1..self.given].iter().any(|o| o.save.is_some());
                     let wanted = order.save.as_ref().and_then(|save| save.as_ref());
-                    !superseded && wanted.is_some_and(|wanted| self.is_file(path, wanted, queue))
+                    !superseded
+                        && wanted.is_some_and(|wanted| self.is_file(path, named, wanted, queue))
                 }
             }
     }
 
-    /// Whether the file at `path` is the one the user calls `wanted`, and that name is all
-    /// that was typed for it.
-    fn is_file(&self, path: &str, wanted: &str, queue: &StepQueue) -> bool {
+    /// Whether the file at `path`, saved with `named` in the file-name box, is the one the
+    /// user calls `wanted`, and Howl typed that name into the box and nothing else.
+    fn is_file(&self, path: &str, named: &str, wanted: &str, queue: &StepQueue) -> bool {
         let path = path.to_lowercase();
         let mut typed = queue
             .sent()
@@ -47,7 +48,8 @@ impl Proven {
                 _ => None,
             })
             .peekable();
-        (path == wanted || path.rsplit(['\\', '/']).next() == Some(wanted))
+        named.to_lowercase() == wanted
+            && (path == wanted || path.rsplit(['\\', '/']).next() == Some(wanted))
             && typed.peek().is_some()
             && typed.all(|text| text.to_lowercase() == wanted)
     }
@@ -74,7 +76,7 @@ pub(super) fn is_all(orders: &[Order], proven: &[Proven], queue: &StepQueue) -> 
             proven
                 .iter()
                 .filter(|proven| {
-                    matches!(proven.proof, Proof::Saved(_)) == save
+                    matches!(proven.proof, Proof::Saved { .. }) == save
                         && proven.meets(at, orders, queue)
                 })
                 .count()

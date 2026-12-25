@@ -373,7 +373,7 @@ impl Scope for WindowScope {
         })
     }
 
-    fn saved_file(&mut self, stopped: &dyn Fn() -> bool) -> Option<PathBuf> {
+    fn saved_file(&mut self, stopped: &dyn Fn() -> bool) -> Option<(PathBuf, String)> {
         self.events.saved_file(stopped)
     }
 

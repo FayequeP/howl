@@ -1116,7 +1116,6 @@ impl Task {
     /// Note that Howl saw `act` come to `proof`, and tell the model: `seen` is what the plan
     /// says of it.
     fn prove(&mut self, act: ActId, proof: Proof, seen: String) -> ActState {
-        self.queue.prove(act);
         self.proven.push(Proven {
             act,
             given: self.user_instructions().len(),
@@ -1147,7 +1146,7 @@ impl Task {
         let any = |saved| {
             self.proven
                 .iter()
-                .any(|proven| matches!(proven.proof, Proof::Saved(_)) == saved)
+                .any(|proven| matches!(proven.proof, Proof::Saved { .. }) == saved)
         };
         match (any(true), any(false)) {
             (true, true) => Some("Howl saw the file saved and the window closed"),
@@ -1177,7 +1176,7 @@ impl Task {
         }
         let action = &self.queue.act(last.act)?.action;
         let did = match last.proof {
-            Proof::Saved(_) => "save a file",
+            Proof::Saved { .. } => "save a file",
             Proof::Closed { .. } => "close the window",
         };
         Some(format!(
@@ -1470,6 +1469,10 @@ impl Task {
         let held = save_name.filter(|_| !typed).map(|(_, held)| held);
         hands.executor.saves_under(held);
         let sent = hands.clock.now();
+        let name_box = match action.op {
+            Op::Click { .. } | Op::Double { .. } => hands.observer.save_name().map(|(id, _)| id),
+            _ => None,
+        };
         let execution = hands.executor.execute(&action, &before);
         // A correction given while the action was outlined wins: it does not run on
         // the old plan, and the next turn drops it as it takes the correction.
@@ -1505,22 +1508,20 @@ impl Task {
             Execution::Failed(reason) | Execution::Unfinished(reason) => ActState::Failed(reason),
             Execution::Performed => match hands.observer.evidence(&action, &before) {
                 Evidence::Changed(seen) => self.came_to(&action, seen, hands.observer),
-                Evidence::Saved(path) => {
-                    self.queue.prove(act);
+                Evidence::Saved { path, named } => {
+                    self.queue.prove(act, name_box);
                     let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+                    // A name Howl did not type there may be private.
                     let typed = self.queue.sent().any(|sent| {
                         sent.led_to == Some(act)
-                            && matches!(
-                                &sent.action.op,
-                                Op::Type { text, .. }
-                                    if text.to_lowercase().ends_with(&name.to_lowercase())
-                            )
+                            && matches!(&sent.action.op, Op::Type { control, text }
+                                if Some(*control) == name_box && *text == named)
                     });
                     let seen = match typed {
                         true => format!("saved {name:?}"),
                         false => "saved a file".to_owned(),
                     };
-                    self.prove(act, Proof::Saved(path), seen)
+                    self.prove(act, Proof::Saved { path, named }, seen)
                 }
                 Evidence::Opened(seen) => {
                     self.queue.open_dialog(act);
@@ -1538,6 +1539,7 @@ impl Task {
                 .is_some_and(|window| self.gone(window, sent, hands))
         {
             let ordered = asked == Asked::Ordered;
+            self.queue.prove(act, None);
             state = self.prove(act, Proof::Closed { ordered }, "the window closed".into());
         }
         if let ActState::Verified(seen) = &state {

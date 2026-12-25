@@ -75,7 +75,8 @@ pub struct NativeUiEvents {
     index: EventIndex,
     session: Rc<Session>,
     /// The file the last action wrote, as it was when that was seen.
-    saved: Option<SavedFile>,
+    /// With it, what the file-name box held as Save was pressed.
+    saved: Option<(SavedFile, String)>,
 }
 
 pub(crate) struct Session {
@@ -97,6 +98,7 @@ pub(crate) struct Session {
 
 struct SaveAttempt {
     expected: UiEvent,
+    named: String,
     destinations: Vec<(PathBuf, Option<FileStamp>)>,
 }
 
@@ -107,6 +109,7 @@ impl SaveAttempt {
         folder: Option<PathBuf>,
         notepad: bool,
     ) -> Self {
+        let named = path.clone().unwrap_or_default();
         let destinations = path
             .map(PathBuf::from)
             .and_then(|path| local_save_destination(path, folder.as_deref()))
@@ -123,6 +126,7 @@ impl SaveAttempt {
             .collect();
         Self {
             expected,
+            named,
             destinations,
         }
     }
@@ -1728,8 +1732,9 @@ impl UiEvents for NativeUiEvents {
 impl NativeUiEvents {
     /// The file the last action wrote through a Save As that closed, once it stopped
     /// changing and is still new or changed and not empty. None once `stopped` is pressed.
-    pub(crate) fn saved_file(&mut self, stopped: &dyn Fn() -> bool) -> Option<PathBuf> {
-        self.saved.take()?.proven(stopped)
+    pub(crate) fn saved_file(&mut self, stopped: &dyn Fn() -> bool) -> Option<(PathBuf, String)> {
+        let (file, named) = self.saved.take()?;
+        Some((file.proven(stopped)?, named))
     }
 
     fn next_save_event(&mut self, timeout: Duration) -> Option<UiEvent> {
@@ -1744,7 +1749,7 @@ impl NativeUiEvents {
             }
             let dialog_open = unsafe { IsWindow(Some(self.session.window)) }.as_bool();
             if let Some(event) = invoke.verified_event(dialog_open) {
-                self.saved = invoke.written();
+                self.saved = invoke.written().map(|file| (file, invoke.named.clone()));
                 watched.take();
                 return Some(event);
             }

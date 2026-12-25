@@ -757,7 +757,7 @@ struct State<'d, 'p> {
     /// Whether that was a dialog it opened.
     opened_dialog: bool,
     /// The file the last action wrote, as the file itself shows.
-    saved: Option<String>,
+    saved: Option<(String, String)>,
     /// Where the last point action was aimed, for the planner's queue.
     aimed: Option<Aim>,
     /// The window and end of every point action this task aimed, as in [`Aim`].
@@ -2056,7 +2056,7 @@ impl State<'_, '_> {
         // A dialog that opened instead may say that the save failed.
         self.saved = saved_file
             .filter(|_| execution == Execution::Performed && !self.opened_dialog)
-            .map(|path| path.to_string_lossy().into_owned());
+            .map(|(path, named)| (path.to_string_lossy().into_owned(), named));
         execution
     }
 
@@ -2465,8 +2465,8 @@ impl Observer for Bridge<'_, '_, '_> {
         // screen, such as a clock, is no proof.
         let mut state = self.0.borrow_mut();
         let seen = state.seen.take();
-        if let Some(path) = state.saved.take() {
-            return Evidence::Saved(path);
+        if let Some((path, named)) = state.saved.take() {
+            return Evidence::Saved { path, named };
         }
         match seen {
             Some(seen) if state.opened_dialog => Evidence::Opened(seen),

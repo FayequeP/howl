@@ -197,7 +197,7 @@ impl Scope for Background<'_> {
         self.desk.scope().window_id()
     }
 
-    fn saved_file(&mut self, stopped: &dyn Fn() -> bool) -> Option<PathBuf> {
+    fn saved_file(&mut self, stopped: &dyn Fn() -> bool) -> Option<(PathBuf, String)> {
         self.desk.scope().saved_file(stopped)
     }
 

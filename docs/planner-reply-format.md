@@ -264,15 +264,17 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   - A Save As that closed and left the file it named new or changed since the click,
     with something in it, and still so after a short moment. Howl does not know that the
     app finished writing it, and an empty file proves nothing. The plan shows
-    `done (saved "july.txt")` when Howl typed that name, or `done (saved a file)` for a
-    name that was already in the box. A save in place, or one that replaces a file after a
-    "Yes", has no such proof.
+    `done (saved "july.txt")` when Howl typed that name into the file-name box, or
+    `done (saved a file)` when it did not, such as a name already in the box. A save in
+    place, or one that replaces a file after a "Yes", has no such proof.
   - A close, once the window it was sent to no longer exists: `done (the window closed)`.
 
   That settles the click itself, the click that opened its dialog, the file name typed
   there and the click on the menu right before, and nothing else. A save counts only when
-  Howl itself typed exactly the ordered name, and nothing else, in that dialog; text typed
-  in another box, or another key press before the save, blocks it. The next turn tells the
+  Howl itself typed exactly the ordered name into the dialog's file-name box, with nothing
+  else typed in that dialog, and that box still held the ordered name when Save was
+  pressed. If the box cannot be read, or text was typed in another box, or another key
+  press came before the save, the save has no such proof. The next turn tells the
   model what was checked; the model still decides whether the task is done, and a Done
   that rests on such a proof states Howl's own fact instead of the model's sentence:
   `Done: Howl saw the file saved.`, `Done: Howl saw the window close.` or `Done: Howl saw
@@ -283,8 +285,10 @@ Key names: `a`-`z`, `0`-`9`, `f1`-`f24`, `enter`, `tab`, `esc`,
   for the latest save order when that file was written, a correction replaces only the
   order just before it, and the task did nothing else but focus, scroll, wait or look.
   Exact orders are those of "Closing a window" above, and a save alone, such as
-  `save this to C:\notes\july.txt`, also after "no," or before "instead". Anything else
-  ends as "Not confirmed: Howl saw the click in step 4 save a file, not whether that is
+  `save this to C:\notes\july.txt`, also after "no," or before "instead". For Done, a
+  message with a double space, tab, line break or non-breaking space anywhere, inside
+  quotes too, is not an exact order. Anything else ends as "Not confirmed: Howl saw the
+  click in step 4 save a file, not whether that is
   all you asked for". So does an exact order to close, or to save to a named file, that
   Howl has no proof of, even when nothing was sent.
 - **What settles a click or key press.** Besides such a proof, only text read back from the very field that

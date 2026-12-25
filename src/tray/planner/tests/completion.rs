@@ -26,6 +26,13 @@ fn note(text: &str) -> String {
     )
 }
 
+fn tags(text: &str) -> String {
+    format!(
+        r#""do":"type","name":"Tags:","text":{}"#,
+        serde_json::json!(text)
+    )
+}
+
 /// File, Save As, the name and Save.
 fn save_as(path: &str) -> Vec<String> {
     vec![FILE.into(), SAVE_AS.into(), name(path), SAVE.into()]
@@ -78,12 +85,14 @@ struct Editor {
     disk: Disk,
     closes: Closes,
     held: String,
+    /// At Save, the file-name box is changed to this before the file is written.
+    renames_on_save: Option<&'static str>,
     /// A bare name is saved in another folder after the first file is written.
     moves: bool,
     version: u64,
     responded: Option<UiEvent>,
     opened: Option<&'static str>,
-    saved: Option<PathBuf>,
+    saved: Option<(PathBuf, String)>,
     written: Vec<String>,
     acts: Vec<String>,
 }
@@ -200,6 +209,9 @@ impl Scope for Editor {
                 self.open(At::Question, "Confirm Save As");
             }
             (At::SaveAs, "Save") => {
+                if let Some(renamed) = self.renames_on_save.take() {
+                    self.held = renamed.into();
+                }
                 self.at = At::Note;
                 let path = match self.held.contains('\\') {
                     true => self.held.clone(),
@@ -210,7 +222,7 @@ impl Scope for Editor {
                 };
                 if self.disk == Disk::Writes {
                     self.written.push(path.clone());
-                    self.saved = Some(path.into());
+                    self.saved = Some((path.into(), self.held.clone()));
                 }
             }
             (At::Question, "No") => self.at = At::SaveAs,
@@ -248,7 +260,7 @@ impl Scope for Editor {
         self.opened.take().map(str::to_owned)
     }
 
-    fn saved_file(&mut self, _stopped: &dyn Fn() -> bool) -> Option<PathBuf> {
+    fn saved_file(&mut self, _stopped: &dyn Fn() -> bool) -> Option<(PathBuf, String)> {
         self.saved.take()
     }
 
@@ -899,16 +911,151 @@ fn a_task_that_finishes_howls_own_work_is_not_done_by_a_save() {
 fn a_save_with_two_spaces_in_its_name_matches_only_that_file() {
     let two = r"C:\plans\a  b.txt";
     let one = r"C:\plans\a b.txt";
-    let request = r#"save this to "C:\plans\a  b.txt""#;
     let mut wrong = save_as(one);
     wrong.insert(3, name(one));
-    let wrong = play(task(request), Editor::default(), wrong, None, true);
-    assert_eq!(wrong.editor.written, [one]);
-    assert!(wrong.not_confirmed(), "{}", wrong.message());
+    for request in [
+        r#"save this to "C:\plans\a  b.txt""#,
+        r"save this to C:\plans\a  b.txt",
+    ] {
+        let ran = play(task(request), Editor::default(), wrong.clone(), None, true);
+        assert_eq!(ran.editor.written, [one]);
+        assert!(ran.not_confirmed(), "{request}: {}", ran.message());
+    }
 
+    let request = r#"save this to "C:\plans\a  b.txt""#;
     let right = asked(request, save_as(two));
     assert_eq!(right.editor.written, [two]);
-    assert!(right.done(), "{}", right.message());
+    assert!(right.not_confirmed(), "{}", right.message());
+}
+
+#[test]
+fn typing_the_name_only_in_tags_is_not_a_save() {
+    let editor = Editor {
+        held: r"C:\old\budget.txt".into(),
+        ..Editor::default()
+    };
+    let acts = vec![FILE.into(), SAVE_AS.into(), tags("budget.txt"), SAVE.into()];
+    let ran = play(task("save this as budget.txt"), editor, acts, None, true);
+    assert_eq!(ran.editor.written, [r"C:\old\budget.txt"]);
+    assert!(ran.not_confirmed(), "{}", ran.message());
+}
+
+#[test]
+fn typing_the_same_name_in_both_boxes_is_not_a_save() {
+    let acts = vec![
+        FILE.into(),
+        SAVE_AS.into(),
+        name("budget.txt"),
+        tags("budget.txt"),
+        SAVE.into(),
+    ];
+    let ran = play(
+        task("save this as budget.txt"),
+        Editor::default(),
+        acts,
+        None,
+        true,
+    );
+    assert_eq!(ran.editor.written, [r"C:\plans\budget.txt"]);
+    assert!(ran.not_confirmed(), "{}", ran.message());
+}
+
+#[test]
+fn typing_other_text_in_tags_is_not_a_save() {
+    let editor = Editor {
+        held: "budget.txt".into(),
+        ..Editor::default()
+    };
+    let acts = vec![FILE.into(), SAVE_AS.into(), tags("secret"), SAVE.into()];
+    let ran = play(task("save this as budget.txt"), editor, acts, None, true);
+    assert_eq!(ran.editor.written, [r"C:\plans\budget.txt"]);
+    assert!(ran.not_confirmed(), "{}", ran.message());
+}
+
+#[test]
+fn a_name_box_changed_just_before_save_is_not_the_ordered_name() {
+    let editor = Editor {
+        renames_on_save: Some(r"C:\outer\budget.txt"),
+        ..Editor::default()
+    };
+    let ran = play(
+        task("save this as budget.txt"),
+        editor,
+        save_as("budget.txt"),
+        None,
+        true,
+    );
+    assert_eq!(ran.editor.written, [r"C:\outer\budget.txt"]);
+    assert!(ran.not_confirmed(), "{}", ran.message());
+}
+
+#[test]
+fn a_prefilled_name_is_not_told_to_the_model_or_kept_in_the_ending() {
+    const NAME: &str = "Q2";
+    let editor = Editor {
+        held: NAME.into(),
+        ..Editor::default()
+    };
+    let acts = vec![FILE.into(), SAVE_AS.into(), tags("FY27 q2"), SAVE.into()];
+    let say = move |prompt: &str| {
+        if prompt.contains(NAME) {
+            format!("Saved {NAME}")
+        } else {
+            "All finished.".to_owned()
+        }
+    };
+    let ran = play_with(task("save the note"), editor, acts, &[], true, say);
+    assert_eq!(ran.editor.written, [format!(r"C:\plans\{NAME}")]);
+    assert!(ran.not_confirmed(), "{}", ran.message());
+    assert!(
+        ran.prompts.iter().all(|prompt| !prompt.contains(NAME)),
+        "{:?}",
+        ran.prompts.last()
+    );
+    assert!(
+        ran.prompts.last().unwrap().contains("saved a file"),
+        "{:?}",
+        ran.prompts.last()
+    );
+    for text in [
+        ran.message().to_owned(),
+        ran.ended.pill.clone().unwrap_or_default(),
+        ran.ended.ending.clone(),
+        ran.ended.answer.clone().unwrap_or_default(),
+    ] {
+        assert!(!text.contains(NAME), "{text}");
+    }
+    let bare = asked("save this as budget.txt", save_as("budget.txt"));
+    assert!(bare.done(), "{}", bare.message());
+}
+
+#[test]
+fn a_close_order_with_tabs_or_no_break_spaces_inside_a_quoted_name_asks_at_once() {
+    for gap in ["\t", "\u{a0}"] {
+        let request = format!("save this to \"C:\\plans\\a{gap}as{gap}b.txt\" and close");
+        let ran = play(
+            task(&request),
+            Editor::default(),
+            vec![CLOSE.into()],
+            None,
+            false,
+        );
+        assert_eq!(ran.questions.len(), 1, "{request:?}: {}", ran.message());
+        assert!(
+            ran.editor.acts.is_empty(),
+            "{request:?}: {:?}",
+            ran.editor.acts
+        );
+        assert_eq!(ran.editor.at, At::Note, "{request:?}");
+    }
+}
+
+#[test]
+fn close_it_still_closes_without_a_question() {
+    let ran = asked("close it", vec![CLOSE.into()]);
+    assert!(ran.questions.is_empty());
+    assert_eq!(ran.editor.at, At::Gone);
+    assert!(ran.done(), "{}", ran.message());
 }
 
 #[test]

@@ -109,7 +109,8 @@ pub trait Scope: UiReader + UiEvents {
     /// The file the last action wrote, by the file itself: a Save As whose dialog closed
     /// and whose file is new or changed since, and no longer changing. Asked once, right
     /// after the action, and `None` when `stopped` becomes true before a proof is ready.
-    fn saved_file(&mut self, _stopped: &dyn Fn() -> bool) -> Option<PathBuf> {
+    /// With it, what the dialog's file-name box held as Save was pressed.
+    fn saved_file(&mut self, _stopped: &dyn Fn() -> bool) -> Option<(PathBuf, String)> {
         None
     }
 

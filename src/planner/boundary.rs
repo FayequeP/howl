@@ -304,8 +304,12 @@ pub enum Evidence {
     Changed(String),
     /// The action opened a dialog, which the task now works in.
     Opened(String),
-    /// The action saved this file, by its full path, as the file itself shows.
-    Saved(String),
+    /// The action saved the file at `path`, as the file itself shows, with `named` in the
+    /// dialog's file-name box.
+    Saved {
+        path: String,
+        named: String,
+    },
     NoChange,
     Unknown,
 }

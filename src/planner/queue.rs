@@ -463,7 +463,9 @@ impl StepQueue {
     /// Howl saw for itself what action `id` came to. That settles it and the actions that led
     /// to it: the click that opened its dialog and what was typed there, and the click on the
     /// menu right before.
-    pub fn prove(&mut self, id: ActId) {
+    ///
+    /// Of what was typed, only text in `name_box` led to it.
+    pub fn prove(&mut self, id: ActId, name_box: Option<ControlId>) {
         let sent: Vec<&Act> = self.sent().collect();
         let Some(at) = sent.iter().position(|act| act.action.id == id) else {
             return;
@@ -475,7 +477,9 @@ impl StepQueue {
             .filter(|&opener| sent[opener].opened);
         let typed = sent[opener.map_or(at, |opener| opener + 1)..at]
             .iter()
-            .filter(|act| matches!(act.action.op, Op::Type { .. }));
+            .filter(|act| {
+                matches!(act.action.op, Op::Type { control, .. } if Some(control) == name_box)
+            });
         let first = opener.unwrap_or(at);
         let menu = sent[..first]
             .last()
