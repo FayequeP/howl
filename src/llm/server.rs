@@ -31,6 +31,10 @@ pub const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// out of the process list.
 pub const API_KEY_ENV: &str = "LLAMA_API_KEY";
 const HEALTH_POLL: Duration = Duration::from_millis(100);
+/// How many ports a start tries when another process holds the chosen one.
+const START_ATTEMPTS: usize = 3;
+/// What llama-server logs and exits with when its port is already bound.
+const BIND_FAILURE: &str = "couldn't bind HTTP server socket";
 const LOCK_POLL: Duration = Duration::from_millis(50);
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 const LOG_FILE: &str = "llama-server.log";
@@ -91,6 +95,8 @@ pub struct Endpoint {
 /// Builds the server command from an install. Tests swap in a fake server.
 pub type Launch = Box<dyn Fn(&Installed, &LocalModelConfig, Endpoint) -> Command + Send>;
 pub type MemoryProbe = Box<dyn Fn() -> Option<Memory> + Send>;
+/// Picks the loopback port a new server listens on. Tests force collisions here.
+pub type PortPicker = Box<dyn Fn() -> io::Result<u16> + Send>;
 
 /// The llama-server command line: loopback only, offline, one slot, no web
 /// UI, no thinking, and weights left unrepacked to save memory. It skips
@@ -152,6 +158,27 @@ struct Server {
 }
 
 impl Server {
+    /// Whether `/props` answers this launch's key for the checked model and
+    /// runtime, and refuses a request that has no key. Another process on the
+    /// port neither holds the key nor is required to check one.
+    fn ready(&self) -> bool {
+        let model = self.installed.model.to_string_lossy();
+        let Some(props) = self.get("/props") else {
+            return false;
+        };
+        props["model_path"].as_str() == Some(model.as_ref())
+            && props["build_info"]
+                .as_str()
+                .is_some_and(|info| !info.is_empty())
+            && self.get_with_key("/props", None).is_none()
+    }
+
+    /// Whether the server exited because another process holds its port.
+    fn port_taken(&self, error: &LocalModelError) -> bool {
+        matches!(error, LocalModelError::Crashed(_))
+            && fs::read_to_string(&self.log).is_ok_and(|log| log.contains(BIND_FAILURE))
+    }
+
     /// Whether the server unloaded the model after its idle time, if it says.
     /// The question itself does not wake it.
     fn sleeping(&self) -> Option<bool> {
@@ -172,9 +199,15 @@ impl Server {
 
     /// The JSON the server answers a GET of `path` with, if it does.
     fn get(&self, path: &str) -> Option<Value> {
-        self.agent
-            .get(format!("{}{path}", self.base))
-            .header("Authorization", format!("Bearer {}", self.api_key))
+        self.get_with_key(path, Some(&self.api_key))
+    }
+
+    fn get_with_key(&self, path: &str, key: Option<&str>) -> Option<Value> {
+        let mut request = self.agent.get(format!("{}{path}", self.base));
+        if let Some(key) = key {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+        request
             .config()
             .timeout_global(Some(Duration::from_secs(2)))
             .build()
@@ -335,6 +368,7 @@ pub struct LocalModel {
     config: LocalModelConfig,
     launch: Launch,
     memory: MemoryProbe,
+    port: PortPicker,
     server: Option<Server>,
 }
 
@@ -344,10 +378,20 @@ impl LocalModel {
     }
 
     pub fn with_hooks(config: LocalModelConfig, launch: Launch, memory: MemoryProbe) -> Self {
+        Self::with_port_picker(config, launch, memory, Box::new(free_port))
+    }
+
+    pub fn with_port_picker(
+        config: LocalModelConfig,
+        launch: Launch,
+        memory: MemoryProbe,
+        port: PortPicker,
+    ) -> Self {
         Self {
             config,
             launch,
             memory,
+            port,
             server: None,
         }
     }
@@ -407,19 +451,53 @@ impl LocalModel {
         check_memory(&self.config.model, (self.memory)())?;
         self.config.install.verify_pair(&self.config.model)?;
 
-        let port = free_port().map_err(|err| LocalModelError::StartFailed(err.to_string()))?;
-        let api_key = new_api_key()?;
         fs::create_dir_all(prompt_state_dir(&self.config))
             .map_err(|err| LocalModelError::Disk(err.to_string()))?;
         let log = self.config.install.root.join(LOG_FILE);
-        let log_file = File::create(&log).map_err(|err| LocalModelError::Disk(err.to_string()))?;
+        let mut attempt = 1;
+        loop {
+            let port =
+                (self.port)().map_err(|err| LocalModelError::StartFailed(err.to_string()))?;
+            let api_key = new_api_key()?;
+            let mut server = match self.start_server(&installed, port, api_key, &log, may_start)? {
+                Some(server) => server,
+                None => return Ok(false),
+            };
+            match wait_healthy(&mut server, self.config.start_timeout) {
+                Ok(()) => {
+                    if server.installed.draft.is_some() && !server.drafts() {
+                        return Err(LocalModelError::StartFailed(format!(
+                            "the llama.cpp runtime did not take the drafter of {}",
+                            self.config.model.name
+                        )));
+                    }
+                    self.server = Some(server);
+                    return Ok(true);
+                }
+                Err(error) if attempt < START_ATTEMPTS && server.port_taken(&error) => {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn start_server(
+        &self,
+        installed: &Installed,
+        port: u16,
+        api_key: String,
+        log: &Path,
+        may_start: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Server>, LocalModelError> {
+        let log_file = File::create(log).map_err(|err| LocalModelError::Disk(err.to_string()))?;
         let log_err = log_file
             .try_clone()
             .map_err(|err| LocalModelError::Disk(err.to_string()))?;
         if !may_start() {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut command = (self.launch)(&installed, &self.config, Endpoint { port });
+        let mut command = (self.launch)(installed, &self.config, Endpoint { port });
         command
             .env(API_KEY_ENV, &api_key)
             .stdin(Stdio::null())
@@ -447,26 +525,17 @@ impl LocalModel {
             .timeout_global(Some(self.config.reply_timeout))
             .build()
             .into();
-        let mut server = Server {
+        Ok(Some(Server {
             child,
             _job: job,
             base: format!("http://{HOST}:{port}"),
             api_key,
-            log,
+            log: log.to_path_buf(),
             agent,
-            installed,
+            installed: installed.clone(),
             prompt_state: None,
             last_task: Instant::now(),
-        };
-        wait_healthy(&mut server, self.config.start_timeout)?;
-        if server.installed.draft.is_some() && !server.drafts() {
-            return Err(LocalModelError::StartFailed(format!(
-                "the llama.cpp runtime did not take the drafter of {}",
-                self.config.model.name
-            )));
-        }
-        self.server = Some(server);
-        Ok(true)
+        }))
     }
 
     /// Stop the server if it runs.
@@ -891,20 +960,11 @@ fn is_timeout(error: &ureq::Error) -> bool {
 
 fn wait_healthy(server: &mut Server, limit: Duration) -> Result<(), LocalModelError> {
     let started = Instant::now();
-    let url = format!("{}/health", server.base);
     loop {
         if let Some(detail) = server.exited() {
             return Err(LocalModelError::Crashed(detail));
         }
-        let healthy = server
-            .agent
-            .get(&url)
-            .config()
-            .timeout_global(Some(Duration::from_secs(2)))
-            .build()
-            .call()
-            .is_ok_and(|response| response.status().as_u16() == 200);
-        if healthy {
+        if server.ready() {
             return Ok(());
         }
         if started.elapsed() >= limit {

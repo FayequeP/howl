@@ -6,7 +6,9 @@ use howlpc::{
         LocalInstall, LocalModel, LocalModelConfig, LocalModelError, LocalSettings,
         LocalSettingsFile, Memory, ModelSpec,
         catalog::{DraftSpec, GIB, LFM3_1_7B_DFLASH2, RUNTIME_FILES},
-        server::{API_KEY_ENV, Endpoint, SharedModel, llama_command},
+        server::{
+            API_KEY_ENV, Endpoint, Launch, MemoryProbe, PortPicker, SharedModel, llama_command,
+        },
     },
     planner::{
         Boundaries, Clock, Limits, Model, ModelError, Outcome, Prompt, Stuck, Task,
@@ -20,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -120,52 +122,63 @@ impl Rig {
     }
 
     fn configured(&self, config: LocalModelConfig, mode: &str, free: u64) -> LocalModel {
+        self.configured_on(config, mode, free, None)
+    }
+
+    fn configured_on(
+        &self,
+        config: LocalModelConfig,
+        mode: &str,
+        free: u64,
+        port: Option<PortPicker>,
+    ) -> LocalModel {
         let mode = mode.to_owned();
         let requests = self.record("requests.jsonl");
         let starts = self.record("starts.txt");
         let slots = self.record("slots.txt");
         let arguments = self.record("arguments.txt");
         let low_memory = self.record("low-memory");
-        LocalModel::with_hooks(
-            config,
-            Box::new(move |installed, config, endpoint: Endpoint| {
-                let real = llama_command(installed, config, endpoint);
-                let args: Vec<_> = real.get_args().collect();
-                let line = args
-                    .iter()
-                    .map(|arg| arg.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("\t");
-                append(&arguments, &line);
-                let state_dir = args
-                    .iter()
-                    .position(|arg| *arg == "--slot-save-path")
-                    .map(|index| args[index + 1].to_owned())
-                    .unwrap();
-                let mut command = Command::new(std::env::current_exe().unwrap());
-                command
-                    .args([
-                        "fake_llama_server",
-                        "--exact",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ])
-                    .env("FAKE_LLAMA_PORT", endpoint.port.to_string())
-                    .env("FAKE_LLAMA_MODE", &mode)
-                    .env("FAKE_LLAMA_ARGUMENTS", &line)
-                    .env("FAKE_LLAMA_REQUESTS", &requests)
-                    .env("FAKE_LLAMA_STARTS", &starts)
-                    .env("FAKE_LLAMA_SLOTS", &slots)
-                    .env("FAKE_LLAMA_STATE_DIR", state_dir);
-                command
-            }),
-            Box::new(move || {
-                Some(Memory {
-                    total: 8 * GIB,
-                    available: if low_memory.is_file() { GIB } else { free },
-                })
-            }),
-        )
+        let launch: Launch = Box::new(move |installed, config, endpoint: Endpoint| {
+            let real = llama_command(installed, config, endpoint);
+            let args: Vec<_> = real.get_args().collect();
+            let line = args
+                .iter()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\t");
+            append(&arguments, &line);
+            let state_dir = args
+                .iter()
+                .position(|arg| *arg == "--slot-save-path")
+                .map(|index| args[index + 1].to_owned())
+                .unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "fake_llama_server",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("FAKE_LLAMA_PORT", endpoint.port.to_string())
+                .env("FAKE_LLAMA_MODE", &mode)
+                .env("FAKE_LLAMA_ARGUMENTS", &line)
+                .env("FAKE_LLAMA_REQUESTS", &requests)
+                .env("FAKE_LLAMA_STARTS", &starts)
+                .env("FAKE_LLAMA_SLOTS", &slots)
+                .env("FAKE_LLAMA_STATE_DIR", state_dir);
+            command
+        });
+        let memory: MemoryProbe = Box::new(move || {
+            Some(Memory {
+                total: 8 * GIB,
+                available: if low_memory.is_file() { GIB } else { free },
+            })
+        });
+        match port {
+            Some(port) => LocalModel::with_port_picker(config, launch, memory, port),
+            None => LocalModel::with_hooks(config, launch, memory),
+        }
     }
 
     fn model(&self, mode: &str) -> LocalModel {
@@ -621,6 +634,7 @@ fn a_server_that_exits_while_loading_is_reported_with_its_log() {
         other => panic!("{other:?}"),
     }
     assert!(!model.is_running());
+    assert_eq!(rig.ports().len(), 1, "the crash is not retried");
 }
 
 #[test]
@@ -634,6 +648,222 @@ fn a_server_that_never_gets_healthy_times_out_and_is_stopped() {
     );
     let port = rig.ports()[0];
     assert!(wait_until(|| !listening(port)));
+}
+
+/// A different program already listening on a port, answering as a
+/// llama-server would to a launch that does not hold its key: `/health` is
+/// public, everything else gets 401. With `props` it answers `/props` without
+/// checking a key, as a llama-server started without one does. It records
+/// request lines only, never headers or keys.
+struct StolenPort {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl StolenPort {
+    fn hold() -> Self {
+        Self::with_props(None)
+    }
+
+    fn answering_props(props: serde_json::Value) -> Self {
+        Self::with_props(Some(props.to_string()))
+    }
+
+    fn with_props(props: Option<String>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&requests);
+        let done = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => serve_stolen(stream, &seen, props.as_deref()),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for StolenPort {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve_stolen(mut stream: TcpStream, seen: &Arc<Mutex<Vec<String>>>, props: Option<&str>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).unwrap_or(0) == 0 {
+            return;
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let request_line = request_line.trim_end().to_owned();
+    seen.lock().unwrap().push(request_line.clone());
+    let (status, body) = if request_line.starts_with("GET /health ") {
+        ("200 OK", r#"{"status":"ok"}"#)
+    } else if request_line.starts_with("GET /props ") {
+        match props {
+            Some(props) => ("200 OK", props),
+            None => (
+                "401 Unauthorized",
+                r#"{"error":{"message":"Invalid API Key","type":"authentication_error","code":401}}"#,
+            ),
+        }
+    } else {
+        (
+            "401 Unauthorized",
+            r#"{"error":{"message":"Invalid API Key","type":"authentication_error","code":401}}"#,
+        )
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+fn model_picking_ports(rig: &Rig, mode: &str, ports: Vec<u16>) -> LocalModel {
+    let config = rig.model(mode).config().clone();
+    let queue = Arc::new(Mutex::new(ports));
+    let pick = move || -> std::io::Result<u16> { Ok(queue.lock().unwrap().remove(0)) };
+    rig.configured_on(config, mode, 6 * GIB, Some(Box::new(pick)))
+}
+
+#[test]
+fn a_port_that_is_taken_is_retried_without_sending_a_model_request_to_the_other_listener() {
+    let _serial = one_server();
+    let rig = Rig::new("port-taken").installed();
+    let stolen = StolenPort::hold();
+    let occupied = stolen.port;
+    let free = {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mut model = model_picking_ports(&rig, "ok", vec![occupied, occupied, free]);
+
+    assert_eq!(model.warm(&mut || true), Ok(true));
+
+    let seen = stolen.requests();
+    let sent: Vec<_> = seen
+        .iter()
+        .filter(|line| !line.starts_with("GET /props "))
+        .collect();
+    assert!(
+        sent.is_empty(),
+        "the other listener got requests besides readiness probes: {seen:?}"
+    );
+    assert_eq!(rig.ports(), [occupied, occupied, free]);
+    assert!(model.is_running());
+    let states = rig.states();
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert_eq!(
+        rig.lines("slots.txt"),
+        ["prime".to_owned(), format!("save {}", states[0])]
+    );
+}
+
+#[test]
+fn a_listener_that_does_not_require_a_key_is_not_trusted() {
+    let _serial = one_server();
+    let rig = Rig::new("port-open").installed();
+    let stolen = StolenPort::answering_props(serde_json::json!({
+        "model_path": LocalInstall::new(&rig.root).model_path(&TINY).to_string_lossy(),
+        "build_info": "b13335",
+        "is_sleeping": false,
+    }));
+    let occupied = stolen.port;
+    let free = {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mut model = model_picking_ports(&rig, "ok", vec![occupied, free]);
+
+    assert_eq!(model.warm(&mut || true), Ok(true));
+
+    let seen = stolen.requests();
+    let sent: Vec<_> = seen
+        .iter()
+        .filter(|line| !line.starts_with("GET /props "))
+        .collect();
+    assert!(
+        sent.is_empty(),
+        "the other listener got requests besides readiness probes: {seen:?}"
+    );
+    assert_eq!(rig.ports(), [occupied, free]);
+}
+
+#[test]
+fn a_port_that_stays_taken_fails_after_three_attempts_without_a_model_request() {
+    let _serial = one_server();
+    let rig = Rig::new("port-given-up").installed();
+    let stolen = StolenPort::hold();
+    let occupied = stolen.port;
+    let mut model = model_picking_ports(&rig, "ok", vec![occupied; 3]);
+
+    let error = model.start().unwrap_err();
+
+    assert!(
+        matches!(&error, LocalModelError::Crashed(detail) if detail.contains("couldn't bind HTTP server socket")),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("the local model stopped unexpectedly")
+    );
+    let seen = stolen.requests();
+    let sent: Vec<_> = seen
+        .iter()
+        .filter(|line| !line.starts_with("GET /props "))
+        .collect();
+    assert!(
+        sent.is_empty(),
+        "the other listener got requests besides readiness probes: {seen:?}"
+    );
+    assert_eq!(rig.ports(), [occupied; 3]);
+    assert!(!model.is_running());
 }
 
 #[test]
@@ -998,6 +1228,8 @@ fn fake_llama_server() {
         "llama-server refuses a missing --slot-save-path"
     );
     append(&starts, &port);
+    SLEEPING.store(false, Ordering::SeqCst);
+    PROPS_SILENT.store(false, Ordering::SeqCst);
     if mode == "crash_on_start" {
         eprintln!("llama_model_load: error loading model\nmain: error: failed to load model");
         std::process::exit(3);
@@ -1007,7 +1239,14 @@ fn fake_llama_server() {
         std::process::exit(0);
     });
     let started = Instant::now();
-    let listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    let port = port.parse::<u16>().unwrap();
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => listener,
+        Err(_) => {
+            eprintln!("couldn't bind HTTP server socket, hostname: 127.0.0.1, port: {port}");
+            std::process::exit(1);
+        }
+    };
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let mode = mode.clone();
@@ -1043,6 +1282,9 @@ fn append(path: &Path, line: &str) {
 /// Whether the fake has unloaded its model as llama-server does after an idle
 /// time. In mode "idle" it does so after every reply.
 static SLEEPING: AtomicBool = AtomicBool::new(false);
+/// Mode "silent_props": once the first reply has run, the fake stops answering
+/// `/props` as a server that has become unwell does.
+static PROPS_SILENT: AtomicBool = AtomicBool::new(false);
 
 struct Records<'a> {
     requests: &'a Path,
@@ -1081,10 +1323,10 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, sta
             body.len()
         );
     };
+    let loading = mode == "never_healthy"
+        || (mode == "loading" && started.elapsed() < Duration::from_millis(300))
+        || (mode == "slow_load" && started.elapsed() < Duration::from_millis(1500));
     if request_line.starts_with("GET /health ") {
-        let loading = mode == "never_healthy"
-            || (mode == "loading" && started.elapsed() < Duration::from_millis(300))
-            || (mode == "slow_load" && started.elapsed() < Duration::from_millis(1500));
         if loading {
             respond(
                 &mut stream,
@@ -1096,6 +1338,14 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, sta
         }
         return;
     }
+    if loading {
+        respond(
+            &mut stream,
+            "503 Service Unavailable",
+            r#"{"error":{"message":"Loading model"}}"#,
+        );
+        return;
+    }
     if authorization != format!("Bearer {key}") {
         respond(
             &mut stream,
@@ -1105,11 +1355,21 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, sta
         return;
     }
     if request_line.starts_with("GET /props ") {
-        if mode == "silent_props" {
+        if mode == "silent_props" && PROPS_SILENT.load(Ordering::SeqCst) {
             respond(&mut stream, "500 Internal Server Error", "{}");
             return;
         }
-        let props = serde_json::json!({"is_sleeping": SLEEPING.load(Ordering::SeqCst)});
+        let arguments: Vec<String> = std::env::var("FAKE_LLAMA_ARGUMENTS")
+            .unwrap()
+            .split('\t')
+            .map(str::to_owned)
+            .collect();
+        let props = serde_json::json!({
+            "is_sleeping": SLEEPING.load(Ordering::SeqCst),
+            "model_path": after(&arguments, "--model"),
+            "build_info": "b13335",
+            "total_slots": 1,
+        });
         respond(&mut stream, "200 OK", &props.to_string());
         return;
     }
@@ -1219,6 +1479,9 @@ fn serve(mut stream: TcpStream, mode: &str, key: &str, records: Records<'_>, sta
     }
     for piece in rest.as_bytes().chunks(16) {
         let _ = write!(stream, "{}", event(std::str::from_utf8(piece).unwrap()));
+    }
+    if mode == "silent_props" {
+        PROPS_SILENT.store(true, Ordering::SeqCst);
     }
     let _ = write!(stream, "data: [DONE]\n\n");
     if mode == "idle" {
