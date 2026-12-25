@@ -100,8 +100,6 @@ const GOES_ON: &[&str] = &[
 /// Words that may stand before a correction, and after it.
 const OPENS: &[&str] = &["no", "sorry", "wait", "actually", "ok", "yes", "please"];
 const CLOSES: &[&str] = &["instead", "please", "now"];
-/// Words that begin a trailing time clause, as in "call me when done".
-const DATES: &[&str] = &["before", "after", "until", "while", "when"];
 /// What a correction may say between those and its path, besides "save it to".
 const CORRECTIONS: &[&str] = &[
     "to",
@@ -215,6 +213,8 @@ impl Destination {
             }
             let before = latest.clone();
             let mut kept = follow(line, &paths, &mut latest);
+            let first_with_path = before.is_none() && !paths.is_empty();
+            let whole = first_with_path && whole_order(line, &paths);
             // Once there is a place, only a message that does nothing but correct it moves
             // it. Any other with a path may just mention that one, so the user decides.
             if before.is_some() && !paths.is_empty() {
@@ -229,17 +229,20 @@ impl Destination {
                     if mention {
                         latest = Some(None);
                     }
-                } else if ordered_first(line, &paths) {
+                } else if whole {
+                    latest = Some(Some(paths[0].text.clone()));
                     mention = false;
+                    kept[0] = true;
                 }
-                if !paths.is_empty() && !ordered_first(line, &paths) {
+                if !paths.is_empty() && !whole {
                     mention = latest.is_none();
                     latest = Some(None);
                 }
             }
+            let dictated = first_with_path && !whole && dictates_sentence(line, paths[0].at);
             let mut from = 0;
-            for (path, saves) in paths.iter().zip(kept) {
-                if saves {
+            for (index, (path, saves)) in paths.iter().zip(kept).enumerate() {
+                if saves && !(dictated && index == 0) {
                     rest.push(line[from..path.at].to_owned());
                     from = path.at + path.text.len();
                 }
@@ -785,7 +788,7 @@ fn clause_orders(said: &[Said], at: usize) -> bool {
         return false;
     }
     if said[start].is(&["use"]) {
-        return at == start + 1 && named_as_file(said, at);
+        return at == start + 1 && (named_as_file(said, at) || said[at + 1..].is_empty());
     }
     if !said[at + 1..].iter().all(|part| part.is(CLOSES)) {
         return false;
@@ -799,6 +802,7 @@ fn clause_orders(said: &[Said], at: usize) -> bool {
     }
     match words.as_slice() {
         ["write", "this", "note", "to"] => true,
+        ["go", "with"] => true,
         ["save", "a", "copy", "of", "this", "note", "to"] => true,
         ["save", "a", "note", "of", "the", "file", "at"] => true,
         ["make", "sure", "this", "is", "saved", "to"] => true,
@@ -854,22 +858,17 @@ fn plain_order(line: &str, path: &Found) -> bool {
     }
 }
 
-/// Whether the first request `line` orders a save to its one path, and does nothing else
-/// with it. Only the exact whole-message forms a correction may take, or a listed order to
-/// save, count; any other request with a path only mentions it.
-fn ordered_first(line: &str, paths: &[Found]) -> bool {
-    if paths.len() != 1 {
+/// Whether the first request `line` is one whole order to save to its one path: an exact
+/// order, or clauses that each order that save or are a closed whole companion.
+fn whole_order(line: &str, paths: &[Found]) -> bool {
+    if paths.len() != 1 || !paths[0].exact {
         return false;
     }
-    if exact(line, paths).is_some() || save_order(line, paths) {
+    if exact(line, paths).is_some() || save_order(line, paths) || plain_order(line, &paths[0]) {
         return true;
     }
-    let prefix = &line[..paths[0].at];
-    if prefix.contains([',', ';', ':', '—', '–']) {
+    if line[..paths[0].at].contains([':', '=', '[']) {
         return false;
-    }
-    if plain_order(line, &paths[0]) {
-        return true;
     }
     let mut marked = marked(line, paths);
     for wish in [
@@ -883,8 +882,14 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
         marked = marked.replace(wish, "");
     }
     let mut ordered = false;
-    let mut companion = false;
+    let mut call_me = false;
     for clause in clauses(&marked) {
+        if clause.said.is_empty() {
+            continue;
+        }
+        if clause.asks || clause.governed {
+            return false;
+        }
         let found: Vec<usize> = clause
             .said
             .iter()
@@ -893,19 +898,8 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
             .map(|(at, _)| at)
             .collect();
         if found.is_empty() {
-            if ordered && !clause.said.is_empty() {
-                let commands = mood(&clause.said, clause.asks) == Some(Mood::Order)
-                    || clause.said.split_first().is_some_and(|(first, rest)| {
-                        first.is(REFUSES) && mood(rest, clause.asks) == Some(Mood::Order)
-                    });
-                let time = companion && clause.said.first().is_some_and(|part| part.is(DATES));
-                let follows = !clause.governed
-                    && !clause.asks
-                    && (commands || clause.said.iter().all(|part| part.is(CLOSES)) || time);
-                if !follows {
-                    return false;
-                }
-                companion = true;
+            if !companion_clause(&clause.said, &mut call_me) {
+                return false;
             }
             continue;
         }
@@ -913,9 +907,187 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
             return false;
         }
         ordered = true;
-        companion = false;
+        call_me = false;
     }
     ordered
+}
+
+/// Whether `said` is one closed companion phrase in a whole save order.
+fn companion_clause(said: &[Said], call_me: &mut bool) -> bool {
+    let Some(words) = words_only(said) else {
+        return false;
+    };
+    if !words.is_empty() && words.iter().all(|word| *word == "please") {
+        return true;
+    }
+    let words = polite_trimmed(&words);
+    if words.is_empty() {
+        return false;
+    }
+    if *call_me {
+        *call_me = false;
+        if matches!(
+            words,
+            ["when", "done"]
+                | ["when", "it's", "done"]
+                | ["when", "its", "done"]
+                | ["when", "it", "is", "done"]
+        ) {
+            return true;
+        }
+    }
+    if words == ["call", "me"] {
+        *call_me = true;
+        return true;
+    }
+    if matches!(
+        words,
+        ["save"]
+            | ["save", "it"]
+            | ["save", "this"]
+            | ["save", "this", "note"]
+            | ["save", "this", "file"]
+            | ["save", "the", "note"]
+            | ["save", "the", "file"]
+    ) {
+        return true;
+    }
+    if let Some(rest) = words
+        .strip_prefix(&["don't"])
+        .or_else(|| words.strip_prefix(&["dont"]))
+    {
+        return closes(rest);
+    }
+    closes(words) || works_app(words) || dictates(words)
+}
+
+/// The clause's words, unless it holds a quote or pause.
+fn words_only(said: &[Said]) -> Option<Vec<&str>> {
+    said.iter()
+        .map(|part| match part {
+            Said::Word(word) => Some(word.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `words` without a leading or trailing "please" or "now".
+fn polite_trimmed<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    let mut words = words;
+    while let Some((first, rest)) = words.split_first() {
+        if matches!(*first, "please" | "now") {
+            words = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = words.split_last() {
+        if matches!(*last, "please" | "now") {
+            words = rest;
+        } else {
+            break;
+        }
+    }
+    words
+}
+
+/// Whether `words` close the app or window, with an optional object.
+fn closes(words: &[&str]) -> bool {
+    let Some(rest) = words.strip_prefix(&["close"]) else {
+        return false;
+    };
+    match rest {
+        [] => true,
+        [word] => !matches!(
+            *word,
+            "if" | "when" | "unless" | "only" | "but" | "and" | "or" | "then" | "because"
+        ),
+        [det, noun] => {
+            matches!(*det, "the" | "my" | "this" | "that")
+                && !matches!(
+                    *noun,
+                    "if" | "when" | "unless" | "only" | "but" | "and" | "or" | "then" | "because"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Whether `words` work the app or a control, as "open Notepad" or "click Save".
+fn works_app(words: &[&str]) -> bool {
+    if !(2..=4).contains(&words.len()) || !WORKS_APP.contains(&words[0]) {
+        return false;
+    }
+    words.iter().all(|word| {
+        !matches!(
+            *word,
+            "if" | "when" | "unless" | "only" | "but" | "and" | "or" | "then" | "because"
+        )
+    })
+}
+
+/// Whether `words` type one short literal text, without a quote or dictation instruction.
+fn dictates(words: &[&str]) -> bool {
+    let Some((verb, text)) = words.split_first() else {
+        return false;
+    };
+    matches!(*verb, "type" | "write")
+        && !text.is_empty()
+        && text.iter().all(|word| {
+            !matches!(
+                *word,
+                "following"
+                    | "sentence"
+                    | "paragraph"
+                    | "into"
+                    | "note"
+                    | "document"
+                    | "text"
+                    | "editor"
+                    | "page"
+                    | "line"
+                    | "saying"
+                    | "this"
+                    | "that"
+                    | "it"
+                    | "these"
+                    | "those"
+                    | "please"
+                    | "now"
+                    | "then"
+                    | "first"
+                    | "when"
+                    | "if"
+                    | "unless"
+                    | "but"
+                    | "because"
+            )
+        })
+}
+
+/// Whether a path ending with a sentence boundary before it follows a dictation command,
+/// as "Type the following sentence into the note. Save it to C:\w\june.txt" does.
+fn dictates_sentence(line: &str, path_at: usize) -> bool {
+    let Some((before, _)) = line[..path_at].rsplit_once(". ") else {
+        return false;
+    };
+    let before = before.trim_start().to_lowercase();
+    let first = before.split_whitespace().next().unwrap_or_default();
+    matches!(
+        first,
+        "type" | "write" | "enter" | "dictate" | "insert" | "paste"
+    ) && [
+        "sentence",
+        "line",
+        "paragraph",
+        "note",
+        "document",
+        "text",
+        "editor",
+        "page",
+    ]
+    .iter()
+    .any(|word| before.contains(word))
 }
 
 /// Whether `said` sends its path on to someone, as "send C:\a.txt to Sam" does.
@@ -1032,7 +1204,7 @@ fn starts_path(line: &str, at: usize) -> bool {
         && line[..at]
             .chars()
             .next_back()
-            .is_none_or(|c| c.is_whitespace() || "\"'`(“‘".contains(c))
+            .is_none_or(|c| c.is_whitespace() || "\"'`(“‘=:[".contains(c))
 }
 
 /// How long the path `text` starts with is, and whether that is certain. In quotes it ends
@@ -1087,6 +1259,9 @@ fn scan_path(text: &str) -> (usize, bool) {
         let start = at;
         at += word.len();
         let spoken = word.trim_end().to_lowercase();
+        if start > 0 && bare(&spoken) == "as" && starts_file_name(&text[at..]) {
+            return (text[..start].trim_end().len(), true);
+        }
         if start > 0 && JOINS.contains(&bare(&spoken)) {
             let rest = &text[at..];
             let next = rest.split_whitespace().next().unwrap_or_default();
@@ -1125,9 +1300,39 @@ fn is_verb(word: &str) -> bool {
         .any(|verbs| verbs.contains(&word))
 }
 
+/// Whether `rest` after "as" names the file name, as "the file name and click Save" does.
+fn starts_file_name(rest: &str) -> bool {
+    const NAMES: &[&[&str]] = &[
+        &["the", "file", "name"],
+        &["a", "file", "name"],
+        &["my", "file", "name"],
+        &["file", "name"],
+        &["the", "filename"],
+        &["a", "filename"],
+        &["my", "filename"],
+        &["filename"],
+        &["the", "name", "of", "the", "file"],
+    ];
+    let words: Vec<String> = rest
+        .split_whitespace()
+        .map(|word| {
+            word.trim_end_matches(|c| ".,;:!?)]}".contains(c))
+                .trim_matches(|c| matches!(c, '"' | '\''))
+                .to_lowercase()
+        })
+        .collect();
+    NAMES.iter().any(|name| {
+        words.len() >= name.len()
+            && words
+                .iter()
+                .zip(name.iter())
+                .all(|(word, want)| word.as_str() == *want)
+    })
+}
+
 /// `word` without the marks a sentence puts after it.
 fn bare(word: &str) -> &str {
-    word.trim_end_matches(|c| ".,;:!?".contains(c))
+    word.trim_end_matches(|c| ".,;:!?)]}".contains(c))
 }
 
 /// Whether the last part of `path` ends as a file does, such as .txt but not .5.
