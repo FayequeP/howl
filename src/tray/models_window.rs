@@ -475,6 +475,41 @@ pub fn place(work: [i32; 4], width: i32, height: i32) -> (i32, i32) {
     (fit(left, right, width), fit(top, bottom, height))
 }
 
+/// The outer size of the Models window, never larger than the work area it opens in.
+pub fn fit_size(work: [i32; 4], width: i32, height: i32) -> (i32, i32) {
+    let [left, top, right, bottom] = work;
+    (
+        width.min((right - left).max(1)),
+        height.min((bottom - top).max(1)),
+    )
+}
+
+const MARGIN: i32 = 24;
+const HEADER: i32 = 80;
+const LEAD: &str =
+    "Pick what plans tasks with several steps. Single commands always use Howl's own rules.";
+
+/// The heading's height for a client of `width`: the lead wraps when narrow.
+pub fn header_height(width: i32, dpi: i32) -> i32 {
+    let s = |value: i32| (value * dpi + 48) / 96;
+    let available = width - 2 * s(MARGIN);
+    let lines = crate::models_picker::wrapped_lines(dpi, available.max(0), LEAD).max(1);
+    s(HEADER).max(s(48) + lines * s(18) + s(8))
+}
+
+/// Where the picker sits inside a Models window client of `width` by `height`.
+pub fn picker_bounds(width: i32, height: i32, dpi: i32) -> [i32; 4] {
+    let s = |value: i32| (value * dpi + 48) / 96;
+    let left = s(MARGIN);
+    let top = header_height(width, dpi);
+    [
+        left,
+        top,
+        (width - left).max(left),
+        (height - s(20)).max(top),
+    ]
+}
+
 /// One local model as the list shows it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn model_line(spec: &ModelSpec) -> String {
@@ -640,8 +675,6 @@ mod ui {
     const CLASS: PCWSTR = w!("HowlPCModelsWindow");
     const EVENT: u32 = WM_APP + 41;
     const REFRESH: u32 = WM_APP + 42;
-    const MARGIN: i32 = 24;
-    const HEADER: i32 = 80;
 
     // The page's colours (assets/brand/README.md and the preview).
     const INK: COLORREF = COLORREF(0x0022_1E1F);
@@ -717,6 +750,7 @@ mod ui {
 
     struct Ui {
         window: HWND,
+        dpi: i32,
         picker: HWND,
         /// Pickers embedded in other windows, kept in step with this one: one Ui
         /// decides what is in use, so no two pickers can disagree.
@@ -926,6 +960,56 @@ mod ui {
         Ok(file)
     }
 
+    /// Render the Models window at `dpi` on a work area given as left, top, right,
+    /// bottom. Saves only the part of the window inside that work area, as someone
+    /// on that screen would see it. Returns the PNG and the window's outer rect.
+    #[cfg(test)]
+    pub fn render_scaled(
+        dir: &std::path::Path,
+        name: &str,
+        dpi: i32,
+        work: [i32; 4],
+    ) -> std::io::Result<(std::path::PathBuf, [i32; 4])> {
+        let mut ui = unsafe { create_at(dpi, Some(work)) }.map_err(std::io::Error::other)?;
+        ui.reload();
+        UI.with(|cell| {
+            if let Some(old) = cell.borrow_mut().take() {
+                unsafe {
+                    let _ = DestroyWindow(old.window);
+                }
+            }
+            *cell.borrow_mut() = Some(ui);
+        });
+        let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+        unsafe {
+            let _ = ShowWindow(window, SW_SHOW);
+            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+                Some(window),
+                None,
+                None,
+                windows::Win32::Graphics::Gdi::RDW_INVALIDATE
+                    | windows::Win32::Graphics::Gdi::RDW_UPDATENOW
+                    | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+            );
+        }
+        let mut client = RECT::default();
+        let mut outer = RECT::default();
+        let mut origin = windows::Win32::Foundation::POINT::default();
+        unsafe {
+            let _ = GetClientRect(window, &mut client);
+            let _ = GetWindowRect(window, &mut outer);
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(window, &mut origin);
+        }
+        let visible = Rect {
+            left: (work[0] - origin.x).clamp(0, client.right),
+            top: (work[1] - origin.y).clamp(0, client.bottom),
+            right: (work[2] - origin.x).clamp(0, client.right),
+            bottom: (work[3] - origin.y).clamp(0, client.bottom),
+        };
+        let file = models_picker::save_window_png_region(window, dir, name, visible)?;
+        Ok((file, [outer.left, outer.top, outer.right, outer.bottom]))
+    }
+
     /// Drive the real window: three Up presses pick OpenAI-compatible, then its
     /// one button is pressed with no key saved. Returns the window's message.
     #[cfg(test)]
@@ -1099,7 +1183,27 @@ mod ui {
         (value * dpi + 48) / 96
     }
 
+    /// The desktop's work area, in screen pixels, when Windows reports it.
+    fn work_area() -> Option<[i32; 4]> {
+        let mut work = RECT::default();
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut RECT as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .is_ok()
+        .then_some([work.left, work.top, work.right, work.bottom])
+    }
+
     unsafe fn create() -> windows::core::Result<Ui> {
+        let dpi = unsafe { GetDpiForSystem() } as i32;
+        unsafe { create_at(dpi, work_area()) }
+    }
+
+    unsafe fn create_at(dpi: i32, work: Option<[i32; 4]>) -> windows::core::Result<Ui> {
         unsafe {
             let instance = GetModuleHandleW(None)?.into();
             let class = WNDCLASSW {
@@ -1111,7 +1215,6 @@ mod ui {
                 ..Default::default()
             };
             RegisterClassW(&class);
-            let dpi = GetDpiForSystem() as i32;
             let style = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0);
             let mut frame = RECT {
                 right: scale(dpi, WIDTH),
@@ -1120,22 +1223,13 @@ mod ui {
             };
             AdjustWindowRectEx(&mut frame, style, false, WS_EX_TOOLWINDOW)?;
             let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
-            let mut work = RECT::default();
-            let (x, y) = if SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut work as *mut RECT as *mut _),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .is_ok()
-            {
-                place(
-                    [work.left, work.top, work.right, work.bottom],
-                    width,
-                    height,
-                )
-            } else {
-                (CW_USEDEFAULT, CW_USEDEFAULT)
+            let (width, height, x, y) = match work {
+                Some(work) => {
+                    let (width, height) = fit_size(work, width, height);
+                    let (x, y) = place(work, width, height);
+                    (width, height, x, y)
+                }
+                None => (width, height, CW_USEDEFAULT, CW_USEDEFAULT),
             };
             let window = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -1172,13 +1266,16 @@ mod ui {
             };
             let body = font(14, FW_NORMAL.0 as i32);
             let heading = font(20, FW_SEMIBOLD.0 as i32);
+            let mut client = RECT::default();
+            let _ = GetClientRect(window, &mut client);
+            let bounds = picker_bounds(client.right, client.bottom, dpi);
             let picker = models_picker::create(
                 window,
                 Rect {
-                    left: scale(dpi, MARGIN),
-                    top: scale(dpi, HEADER),
-                    right: scale(dpi, WIDTH - MARGIN),
-                    bottom: scale(dpi, HEIGHT - 20),
+                    left: bounds[0],
+                    top: bounds[1],
+                    right: bounds[2],
+                    bottom: bounds[3],
                 },
                 dpi,
                 Box::new(Events { owner: window }),
@@ -1186,6 +1283,7 @@ mod ui {
             .unwrap_or_default();
             Ok(Ui {
                 window,
+                dpi,
                 picker,
                 embedded: Vec::new(),
                 form: Form::default(),
@@ -1733,23 +1831,31 @@ mod ui {
                     let brush = CreateSolidBrush(BG);
                     FillRect(hdc, &client, brush);
                     let _ = DeleteObject(HGDIOBJ(brush.0));
-                    let dpi = GetDpiForSystem() as i32;
-                    let fonts = UI.with(|cell| {
+                    let header = UI.with(|cell| {
                         cell.try_borrow()
                             .ok()
-                            .and_then(|slot| slot.as_ref().map(|ui| ui._fonts))
+                            .and_then(|slot| slot.as_ref().map(|ui| (ui.dpi, ui._fonts)))
                     });
-                    if let Some([body, heading]) = fonts {
+                    if let Some((dpi, [body, heading])) = header {
                         let margin = scale(dpi, MARGIN);
                         text_line(hdc, heading, INK, margin, scale(dpi, 16), "Models");
-                        text_line(
-                            hdc,
-                            body,
-                            INK_2,
-                            margin,
-                            scale(dpi, 48),
-                            "Pick what plans tasks with several steps. Single commands always use Howl's own rules.",
+                        let lead_lines = crate::models_picker::wrapped_lines(
+                            dpi,
+                            (client.right - 2 * margin).max(0),
+                            LEAD,
                         );
+                        if lead_lines > 1 {
+                            let top = scale(dpi, 48);
+                            let rect = RECT {
+                                left: margin,
+                                top,
+                                right: (client.right - margin).max(margin),
+                                bottom: top + lead_lines * scale(dpi, 18),
+                            };
+                            wrapped_text(hdc, body, INK_2, rect, LEAD);
+                        } else {
+                            text_line(hdc, body, INK_2, margin, scale(dpi, 48), LEAD);
+                        }
                     }
                     let _ = EndPaint(hwnd, &paint);
                 }
@@ -1787,6 +1893,26 @@ mod ui {
         }
     }
 
+    fn wrapped_text(
+        hdc: windows::Win32::Graphics::Gdi::HDC,
+        font: HFONT,
+        color: COLORREF,
+        mut rect: RECT,
+        text: &str,
+    ) {
+        use windows::Win32::Graphics::Gdi::{
+            DRAW_TEXT_FORMAT, DrawTextW, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        };
+        unsafe {
+            let old = SelectObject(hdc, windows::Win32::Graphics::Gdi::HGDIOBJ(font.0));
+            SetTextColor(hdc, color);
+            SetBkMode(hdc, TRANSPARENT);
+            let mut text: Vec<u16> = text.encode_utf16().collect();
+            let _ = DrawTextW(hdc, &mut text, &mut rect, DRAW_TEXT_FORMAT(0x10 | 0x800));
+            SelectObject(hdc, old);
+        }
+    }
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
     }
@@ -1798,6 +1924,37 @@ mod ui {
         let file = ui::render_to_png(&dir).unwrap();
         let size = std::fs::metadata(&file).unwrap().len();
         assert!(size > 1000, "{} is {size} bytes", file.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "renders the Models window at each scale; needs a Windows desktop"]
+    fn models_window_renders_each_scale_to_png() {
+        let dir = std::path::PathBuf::from("target/models-picker-renders");
+        // Each is a common screen at that scaling: a 1366x768 laptop at 100, 125
+        // and 150%, and a 1920x1080 display at 200%. The taskbar takes 48 units.
+        let cases = [
+            ("models-window-100", 96, [0, 0, 1366, 720]),
+            ("models-window-125", 120, [0, 0, 1366, 708]),
+            ("models-window-150", 144, [0, 0, 1366, 696]),
+            ("models-window-200", 192, [0, 0, 1920, 984]),
+        ];
+        let mut shots = Vec::new();
+        for (name, dpi, work) in cases {
+            let (file, outer) = ui::render_scaled(&dir, name, dpi, work).unwrap();
+            let size = std::fs::metadata(&file).unwrap().len();
+            assert!(size > 1000, "{} is {size} bytes", file.display());
+            shots.push((name, work, outer));
+        }
+        for (name, work, outer) in shots {
+            assert!(
+                outer[0] >= work[0]
+                    && outer[1] >= work[1]
+                    && outer[2] <= work[2]
+                    && outer[3] <= work[3],
+                "{name}: window {outer:?} sticks out of the work area {work:?}"
+            );
+        }
     }
     #[cfg(windows)]
     #[test]
@@ -2353,6 +2510,63 @@ mod tests {
             "too big: the caption stays on screen"
         );
         assert_eq!(place([-1920, 0, 0, 1040], 800, 600), (-1360, 220));
+    }
+
+    #[test]
+    fn the_window_fits_the_work_area_at_100_to_200_percent() {
+        // A tool window's caption and frame at each scale, as the render test uses.
+        let frame = |dpi: i32| {
+            let at = |value: i32| (value * dpi + 48) / 96;
+            (at(16), at(40))
+        };
+        let cases = [
+            (96, [0, 0, 1366, 720]),
+            (120, [0, 0, 1366, 708]),
+            (144, [0, 0, 1366, 696]),
+            (192, [0, 0, 1920, 984]),
+        ];
+        for (dpi, work) in cases {
+            let (frame_width, frame_height) = frame(dpi);
+            let desired = (
+                (WIDTH * dpi + 48) / 96 + frame_width,
+                (HEIGHT * dpi + 48) / 96 + frame_height,
+            );
+            let (width, height) = fit_size(work, desired.0, desired.1);
+            assert!(
+                width <= work[2] - work[0] && height <= work[3] - work[1],
+                "{dpi}: {width}x{height} does not fit {work:?}"
+            );
+            assert!(width > 0 && height > 0, "{dpi}");
+            let (x, y) = place(work, width, height);
+            assert!(
+                x >= work[0] && y >= work[1] && x + width <= work[2] && y + height <= work[3],
+                "{dpi}: at ({x},{y}) {width}x{height} leaves {work:?}"
+            );
+            let (client_width, client_height) = (width - frame_width, height - frame_height);
+            let bounds = picker_bounds(client_width, client_height, dpi);
+            assert!(
+                bounds[0] >= 0
+                    && bounds[1] >= 0
+                    && bounds[2] <= client_width
+                    && bounds[3] <= client_height,
+                "{dpi}: picker {bounds:?} leaves the {client_width}x{client_height} client"
+            );
+        }
+        assert_eq!(picker_bounds(760, 520, 96), [24, 80, 736, 500]);
+        assert_eq!(header_height(760, 96), 80);
+        for dpi in [96, 120, 144] {
+            assert_eq!(
+                header_height((760 * dpi + 48) / 96, dpi),
+                (80 * dpi + 48) / 96
+            );
+        }
+        assert!(
+            header_height(1028, 192) > (80 * 192 + 48) / 96,
+            "the lead wraps at 200% on a 1024 px screen"
+        );
+        let wrapped = picker_bounds(1028, 749, 192);
+        assert_eq!(wrapped[1], header_height(1028, 192));
+        assert!(wrapped[2] <= 1028 && wrapped[3] <= 749);
     }
 
     #[test]
