@@ -2134,24 +2134,19 @@ mod tests {
     fn what_is_sent_for_your_model_server_tells_the_truth_for_each_address() {
         let cases = [
             (
-                "https://192.0.2.40/v1",
+                "http://remote.example/v1",
                 false,
                 "Howl only connects to a model server on this PC.",
             ),
             (
-                "http://127.0.0.1:11434/v1",
-                true,
-                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+                "https://remote.example?key=abc",
+                false,
+                "Howl only connects to a model server on this PC.",
             ),
             (
-                "http://localhost:11434/v1",
-                true,
-                "Sent to localhost:11434 on this PC · nothing leaves the PC",
-            ),
-            (
-                "http://[::1]:11434/v1",
-                true,
-                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+                "https://bob:pa/ss@h.example",
+                false,
+                "Howl only connects to a model server on this PC.",
             ),
             (
                 "https://localhost:1@remote.example/v1",
@@ -2168,6 +2163,31 @@ mod tests {
                 false,
                 "Howl only connects to a model server on this PC.",
             ),
+            (
+                "https://api.openai.com/v1",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "http://127.0.0.1:11434/v1",
+                true,
+                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                true,
+                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "https://192.0.2.40/v1",
+                false,
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "http://localhost:11434/v1",
+                true,
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
+            ),
         ];
         for (address, local, where_line) in cases {
             for model in ["", "qwen"] {
@@ -2182,7 +2202,8 @@ mod tests {
                     ..View::default()
                 };
                 let text = what_is_sent(&view, &form);
-                let expected = if local && !model.is_empty() {
+                let full = local && !model.is_empty();
+                let expected = if full {
                     models::privacy_notice(&ModelSettings::Local {
                         url: address.to_owned(),
                         model: model.to_owned(),
@@ -2191,8 +2212,10 @@ mod tests {
                     where_line.to_owned()
                 };
                 assert_eq!(text, expected, "address {address:?}, model {model:?}");
-                for secret in ["localhost:1@", "remote.example"] {
-                    assert!(!text.contains(secret), "{secret:?} in {text}");
+                if !full {
+                    for secret in ["localhost:1@", "remote.example", "key=abc", "bob:pa"] {
+                        assert!(!text.contains(secret), "{secret:?} in {text}");
+                    }
                 }
             }
         }
@@ -2202,9 +2225,35 @@ mod tests {
     fn what_is_sent_for_an_openai_compatible_address_tells_the_truth() {
         let cases = [
             (
-                "https://192.0.2.40/v1",
+                "http://remote.example/v1",
+                false,
+                "Enter an address Howl can use.",
+            ),
+            (
+                "https://remote.example?key=abc",
+                false,
+                "Enter an address Howl can use.",
+            ),
+            (
+                "https://bob:pa/ss@h.example",
                 true,
-                "Sent to 192.0.2.40 with your key · its charges apply",
+                "Sent to bob with your key · its charges apply",
+            ),
+            (
+                "https://localhost:1@remote.example/v1",
+                false,
+                "Enter an address Howl can use.",
+            ),
+            ("", false, "Enter an address Howl can use."),
+            (
+                "127.0.0.1:11434/v1",
+                false,
+                "Enter an address Howl can use.",
+            ),
+            (
+                "https://api.openai.com/v1",
+                true,
+                "Sent to api.openai.com with your key · its charges apply",
             ),
             (
                 "http://127.0.0.1:11434/v1",
@@ -2212,25 +2261,19 @@ mod tests {
                 "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
             ),
             (
-                "http://localhost:11434/v1",
-                true,
-                "Sent to localhost:11434 on this PC · nothing leaves the PC",
-            ),
-            (
                 "http://[::1]:11434/v1",
                 true,
                 "Sent to [::1]:11434 on this PC · nothing leaves the PC",
             ),
             (
-                "https://localhost:1@remote.example/v1",
-                false,
-                "Sent with your key · its charges apply",
+                "https://192.0.2.40/v1",
+                true,
+                "Sent to 192.0.2.40 with your key · its charges apply",
             ),
-            ("", false, "Sent with your key · its charges apply"),
             (
-                "127.0.0.1:11434/v1",
-                false,
-                "Sent with your key · its charges apply",
+                "http://localhost:11434/v1",
+                true,
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
             ),
         ];
         for (address, valid, where_line) in cases {
@@ -2246,7 +2289,8 @@ mod tests {
                     ..View::default()
                 };
                 let text = what_is_sent(&view, &form);
-                let expected = if valid && !model.is_empty() {
+                let full = valid && !model.is_empty();
+                let expected = if full {
                     models::privacy_notice(&ModelSettings::OpenAiCompatible {
                         base_url: address.to_owned(),
                         model: model.to_owned(),
@@ -2255,8 +2299,10 @@ mod tests {
                     where_line.to_owned()
                 };
                 assert_eq!(text, expected, "address {address:?}, model {model:?}");
-                for secret in ["localhost:1@", "remote.example"] {
-                    assert!(!text.contains(secret), "{secret:?} in {text}");
+                if !full {
+                    for secret in ["localhost:1@", "remote.example", "key=abc", "bob:pa"] {
+                        assert!(!text.contains(secret), "{secret:?} in {text}");
+                    }
                 }
             }
         }

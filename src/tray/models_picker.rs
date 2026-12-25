@@ -5,7 +5,7 @@
 //! wins, then the local model, then Off.
 
 use howlpc::{
-    brain::models::{ModelSettings, is_local_server_url},
+    brain::models::{ModelSettings, accepted_server, is_local_server_url},
     llm::{
         LocalSettings, ModelSpec,
         catalog::{CATALOG, KNOWN, RUNTIME_BYTES},
@@ -437,27 +437,20 @@ impl View {
     pub fn where_line(&self) -> String {
         match self.picked {
             Item::Local(_) => "Runs on this PC · nothing leaves the PC".to_owned(),
-            Item::LocalServer => {
-                if is_local_server_url(&self.address) {
-                    format!(
-                        "Sent to {} on this PC · nothing leaves the PC",
-                        display_host(&self.address)
-                    )
-                } else {
-                    "Howl only connects to a model server on this PC.".to_owned()
+            Item::LocalServer => match accepted_server(&self.address) {
+                Some(server) if is_local_server_url(&self.address) => {
+                    format!("Sent to {server} on this PC · nothing leaves the PC")
                 }
-            }
+                _ => "Howl only connects to a model server on this PC.".to_owned(),
+            },
             Item::ChatGpt => "Sent to OpenAI · counts toward your ChatGPT plan".to_owned(),
-            Item::OpenAi => {
-                let host = display_host(&self.address);
-                if is_local_server_url(&self.address) {
-                    format!("Sent to {host} on this PC · nothing leaves the PC")
-                } else if host.is_empty() {
-                    "Sent with your key · its charges apply".to_owned()
-                } else {
-                    format!("Sent to {host} with your key · its charges apply")
+            Item::OpenAi => match accepted_server(&self.address) {
+                Some(server) if is_local_server_url(&self.address) => {
+                    format!("Sent to {server} on this PC · nothing leaves the PC")
                 }
-            }
+                Some(server) => format!("Sent to {server} with your key · its charges apply"),
+                None => "Enter an address Howl can use.".to_owned(),
+            },
             Item::Anthropic => "Sent to Anthropic with your key · its charges apply".to_owned(),
             Item::OpenCode => "Sent to OpenCode with your key · its charges apply".to_owned(),
             Item::Off => {
@@ -587,23 +580,6 @@ impl View {
             return IN_USE.to_owned();
         }
         String::new()
-    }
-}
-
-/// The shown host of `address`, without a user name, password or anything
-/// after an `@`, and empty when the address has no readable authority.
-fn display_host(address: &str) -> &str {
-    let authority = address
-        .trim()
-        .split_once("://")
-        .map_or("", |(_, rest)| rest)
-        .split('/')
-        .next()
-        .unwrap_or("");
-    if authority.contains('@') {
-        ""
-    } else {
-        authority
     }
 }
 
@@ -1918,20 +1894,16 @@ mod tests {
     fn your_model_server_row_only_claims_this_pc_for_an_accepted_local_address() {
         let cases = [
             (
-                "https://192.0.2.40/v1",
+                "http://remote.example/v1",
                 "Howl only connects to a model server on this PC.",
             ),
             (
-                "http://127.0.0.1:11434/v1",
-                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+                "https://remote.example?key=abc",
+                "Howl only connects to a model server on this PC.",
             ),
             (
-                "http://localhost:11434/v1",
-                "Sent to localhost:11434 on this PC · nothing leaves the PC",
-            ),
-            (
-                "http://[::1]:11434/v1",
-                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+                "https://bob:pa/ss@h.example",
+                "Howl only connects to a model server on this PC.",
             ),
             (
                 "https://localhost:1@remote.example/v1",
@@ -1941,6 +1913,26 @@ mod tests {
             (
                 "127.0.0.1:11434/v1",
                 "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "https://api.openai.com/v1",
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "http://127.0.0.1:11434/v1",
+                "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                "Sent to [::1]:11434 on this PC · nothing leaves the PC",
+            ),
+            (
+                "https://192.0.2.40/v1",
+                "Howl only connects to a model server on this PC.",
+            ),
+            (
+                "http://localhost:11434/v1",
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
             ),
         ];
         for (address, expected) in cases {
@@ -1952,7 +1944,16 @@ mod tests {
             let line = view.where_line();
             assert_eq!(line, expected, "address {address:?}");
             assert!(!line.contains('@'), "{address:?}: {line}");
-            for secret in ["localhost:1@", "remote.example", "192.0.2.40"] {
+            for secret in [
+                "localhost:1@",
+                "remote.example",
+                "bob:pa",
+                "ss@h.example",
+                "192.0.2.40",
+                "key=abc",
+                "?key",
+                "api.openai.com",
+            ] {
                 assert!(!line.contains(secret), "{secret:?} in {line}");
             }
         }
@@ -1961,30 +1962,40 @@ mod tests {
     #[test]
     fn openai_row_only_claims_this_pc_for_an_accepted_local_address() {
         let cases = [
+            ("http://remote.example/v1", "Enter an address Howl can use."),
             (
-                "https://192.0.2.40/v1",
-                "Sent to 192.0.2.40 with your key · its charges apply",
+                "https://remote.example?key=abc",
+                "Enter an address Howl can use.",
+            ),
+            (
+                "https://bob:pa/ss@h.example",
+                "Sent to bob with your key · its charges apply",
+            ),
+            (
+                "https://localhost:1@remote.example/v1",
+                "Enter an address Howl can use.",
+            ),
+            ("", "Enter an address Howl can use."),
+            ("127.0.0.1:11434/v1", "Enter an address Howl can use."),
+            (
+                "https://api.openai.com/v1",
+                "Sent to api.openai.com with your key · its charges apply",
             ),
             (
                 "http://127.0.0.1:11434/v1",
                 "Sent to 127.0.0.1:11434 on this PC · nothing leaves the PC",
             ),
             (
-                "http://localhost:11434/v1",
-                "Sent to localhost:11434 on this PC · nothing leaves the PC",
-            ),
-            (
                 "http://[::1]:11434/v1",
                 "Sent to [::1]:11434 on this PC · nothing leaves the PC",
             ),
             (
-                "https://localhost:1@remote.example/v1",
-                "Sent with your key · its charges apply",
+                "https://192.0.2.40/v1",
+                "Sent to 192.0.2.40 with your key · its charges apply",
             ),
-            ("", "Sent with your key · its charges apply"),
             (
-                "127.0.0.1:11434/v1",
-                "Sent with your key · its charges apply",
+                "http://localhost:11434/v1",
+                "Sent to localhost:11434 on this PC · nothing leaves the PC",
             ),
         ];
         for (address, expected) in cases {
@@ -1996,7 +2007,14 @@ mod tests {
             let line = view.where_line();
             assert_eq!(line, expected, "address {address:?}");
             assert!(!line.contains('@'), "{address:?}: {line}");
-            for secret in ["localhost:1@", "remote.example"] {
+            for secret in [
+                "localhost:1@",
+                "remote.example",
+                "bob:pa",
+                "ss@h.example",
+                "key=abc",
+                "?key",
+            ] {
                 assert!(!line.contains(secret), "{secret:?} in {line}");
             }
         }

@@ -989,6 +989,34 @@ fn settings_validate_addresses_and_keep_local_on_this_pc() {
 }
 
 #[test]
+fn a_loopback_address_padded_past_the_uri_limit_is_refused() {
+    let base = "http://127.0.0.1:11434";
+    let padded = |len: usize| format!("{base}{}", "/".repeat(len - base.len()));
+    let accepted = padded(65_534);
+    assert_eq!(accepted.len(), 65_534);
+    assert!(is_local_server_url(&accepted));
+    assert_eq!(
+        ModelSettings::Local {
+            url: accepted,
+            model: "m".into(),
+        }
+        .validate(),
+        Ok(())
+    );
+    let refused = padded(65_535);
+    assert_eq!(refused.len(), 65_535);
+    assert!(!is_local_server_url(&refused));
+    assert_eq!(
+        ModelSettings::Local {
+            url: refused,
+            model: "m".into(),
+        }
+        .validate(),
+        Err(ModelFailure::InvalidSettings)
+    );
+}
+
+#[test]
 fn a_failed_reply_stops_the_task_with_its_words_and_runs_nothing() {
     let server = FakeServer::new(vec![sse(&[
         chat_chunk("{\"step\":1,\"goal\":\"Saved\"}\n"),
