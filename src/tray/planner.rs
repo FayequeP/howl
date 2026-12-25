@@ -37,12 +37,13 @@ use howlpc::{
         server::{LocalGuard, SharedModel},
     },
     planner::{
-        ActState, Action, Aim, AimEnd, Approval, ApprovalRequest, Approver, Boundaries, Clock,
-        Control, Evidence, Execution, Executor, Image, Impact, Inbox, Limits, Model, ModelError,
-        Observer, Op, Outcome, Point, Pointer, Prompt, Record, ReplyParser, Snapshot as Table,
-        StepId, StepState, Stuck, Task,
+        ActId, ActState, Action, Aim, AimEnd, Approval, ApprovalRequest, Approver, Boundaries,
+        Clock, Control, Evidence, Execution, Executor, Image, Impact, Inbox, Limits, Model,
+        ModelError, Observer, Op, Outcome, Point, Pointer, Prompt, Record, ReplyParser,
+        Snapshot as Table, StepId, StepQueue, StepState, Stuck, Task,
         notes::{self, Context, Notes, Recent},
         safety::{self, Slot},
+        suggestion,
     },
     safety::{
         FixedPolicy,
@@ -758,6 +759,8 @@ struct State<'d, 'p> {
     opened_dialog: bool,
     /// The file the last action wrote, as the file itself shows.
     saved: Option<(String, String)>,
+    /// The actions whose evidence proved a file was saved.
+    saved_actions: Vec<ActId>,
     /// Where the last point action was aimed, for the planner's queue.
     aimed: Option<Aim>,
     /// The window and end of every point action this task aimed, as in [`Aim`].
@@ -799,6 +802,11 @@ struct State<'d, 'p> {
     corrected: Cell<bool>,
     /// The program in front at each correction the task took, `None` when unknown.
     corrected_in: Vec<Option<String>>,
+    /// The correction text the task took, kept in memory to judge a suggestion after
+    /// the run and never logged or copied into one.
+    corrections_said: Vec<String>,
+    /// The click outlined when a correction interrupted it.
+    corrected_click: Cell<Option<ActId>>,
     seeing: Seeing,
 }
 
@@ -1969,6 +1977,7 @@ impl State<'_, '_> {
             drive,
             corrections,
             corrected,
+            corrected_click,
             last,
             typed,
             words,
@@ -1983,6 +1992,7 @@ impl State<'_, '_> {
             progress,
             corrections,
             corrected,
+            corrected_click,
             approved,
             action,
             table: table.clone(),
@@ -2157,6 +2167,8 @@ struct TaskOperator<'a, 'p> {
     corrections: &'a CorrectionLine,
     /// Set when this outline is given up for a correction (see [`State::corrected`]).
     corrected: &'a Cell<bool>,
+    /// Set to the click act when this outline is given up for a correction.
+    corrected_click: &'a Cell<Option<ActId>>,
     approved: Option<Impact>,
     /// The act being run, judged again if its control changed while outlined.
     action: &'a Action,
@@ -2268,6 +2280,9 @@ impl Operator for TaskOperator<'_, '_> {
         // As in [`State::show_at`]: a correction given while it was outlined wins.
         if shown == Proceed::Act && self.corrections.waiting() {
             self.corrected.set(true);
+            if matches!(self.action.op, Op::Click { .. }) {
+                self.corrected_click.set(Some(self.action.id));
+            }
             return Proceed::Stop;
         }
         shown
@@ -2487,13 +2502,14 @@ impl Observer for Bridge<'_, '_, '_> {
         Some((id, held))
     }
 
-    fn evidence(&mut self, _action: &Action, _before: &Table) -> Evidence {
+    fn evidence(&mut self, action: &Action, _before: &Table) -> Evidence {
         // Only the change the action should cause counts: an event from the acted
         // control, a dialog it opened, or a window it opened. Anything else on the
         // screen, such as a clock, is no proof.
         let mut state = self.0.borrow_mut();
         let seen = state.seen.take();
         if let Some((path, named)) = state.saved.take() {
+            state.saved_actions.push(action.id);
             return Evidence::Saved { path, named };
         }
         match seen {
@@ -2583,6 +2599,7 @@ impl Inbox for LoggedInbox<'_, '_, '_, '_> {
         let mut state = self.state.borrow_mut();
         let program = state.program();
         state.corrected_in.push(program);
+        state.corrections_said.push(text.clone());
         // Whatever it drops is never typed, so nothing else would hide it.
         for text in std::mem::take(&mut state.planned) {
             state.typed.keep(&text);
@@ -3637,6 +3654,8 @@ pub fn run(
     clock: &dyn Clock,
     timeout: Duration,
 ) -> Ended {
+    // A task starting drops any suggestion the previous task left for the Notes window.
+    crate::notes_window::task_started();
     // While this task runs, the tray hands it what the user types or says. A task
     // opened by [`Tasks::plan`] already opened the line, before the model loaded: it is
     // not cleared here, or a correction given during the load would be lost.
@@ -3657,6 +3676,7 @@ pub fn run(
         seen: None,
         opened_dialog: false,
         saved: None,
+        saved_actions: Vec::new(),
         aimed: None,
         pointed: std::mem::take(&mut planned.pointed),
         launched: None,
@@ -3668,6 +3688,8 @@ pub fn run(
         planned: planned_text(&planned.task),
         noted: planned.noted.clone(),
         corrected_in: std::mem::take(&mut planned.corrected_in),
+        corrections_said: Vec::new(),
+        corrected_click: Cell::default(),
         seeing: Seeing::default(),
         switched: None,
         opens_window: None,
@@ -3691,6 +3713,10 @@ pub fn run(
         clock,
     });
     let mut state = state.into_inner();
+    let queue = task.queue().clone();
+    let said_corrections = std::mem::take(&mut state.corrections_said);
+    let corrected_click = state.corrected_click.replace(None);
+    let saved_actions = std::mem::take(&mut state.saved_actions);
     // What the steps meant to type is as private in a name as what they typed.
     let meant = planned_text(task);
     let mut private = state.typed.clone();
@@ -3802,7 +3828,92 @@ pub fn run(
                 .iter()
                 .all(|at| at.as_deref().map(process_stem).as_ref() == Some(app))
         });
+    if let Some(app) = ended.teaches.as_deref() {
+        let clean = |name: &str| {
+            let name = name.trim();
+            (mask(name) == name && !name.contains(activity_log::HIDDEN_TEXT))
+                .then(|| name.to_owned())
+        };
+        if let Some(sentence) =
+            suggested_preference(&said_corrections, corrected_click, &queue, &saved_actions, &clean)
+        {
+            crate::notes_window::offer_suggestion(app, &sentence);
+        }
+    }
     ended
+}
+
+/// The suggestion a corrected, proven save leaves for the Notes window, or `None`
+/// when anything about it is uncertain. The click the correction gave up and the
+/// button it named must be the only ones in the chain that saved a file.
+fn suggested_preference(
+    corrections: &[String],
+    corrected_click: Option<ActId>,
+    queue: &StepQueue,
+    saved_actions: &[ActId],
+    clean: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let [correction] = corrections else {
+        return None;
+    };
+    let corrected_click = corrected_click?;
+    let dropped: Vec<_> = queue
+        .acts()
+        .iter()
+        .filter(|act| {
+            matches!(act.action.op, Op::Click { .. }) && act.state == ActState::Dropped
+        })
+        .collect();
+    let [dropped] = dropped.as_slice() else {
+        return None;
+    };
+    if dropped.action.id != corrected_click {
+        return None;
+    }
+    let sent: Vec<_> = queue.sent().collect();
+    if sent.iter().any(|act| act.action.id == dropped.action.id) {
+        return None;
+    }
+    let rejected_raw = dropped.action.name.as_deref()?;
+    let rejected = clean(rejected_raw)?;
+    let already_sent = sent.iter().any(|act| {
+        act.action.id < dropped.action.id
+            && matches!(act.action.op, Op::Click { .. })
+            && act
+                .action
+                .name
+                .as_deref()
+                .is_some_and(|name| howlpc::commands::same_name(name, rejected_raw))
+    });
+    if already_sent {
+        return None;
+    }
+    let mut chosen = Vec::new();
+    for act in queue.acts() {
+        if act.action.id <= dropped.action.id
+            || !matches!(act.action.op, Op::Click { .. })
+            || !matches!(act.state, ActState::Verified(_))
+        {
+            continue;
+        }
+        let linked = saved_actions
+            .iter()
+            .any(|&saved| act.action.id == saved || act.led_to == Some(saved));
+        if !linked {
+            continue;
+        }
+        let Some(name) = act.action.name.as_deref() else {
+            continue;
+        };
+        if !suggestion::names_prefer(correction, name.trim(), &rejected) {
+            continue;
+        }
+        chosen.push(clean(name)?);
+    }
+    let [prefer] = chosen.as_slice() else {
+        return None;
+    };
+    suggestion::sentence(prefer, &rejected)
 }
 
 /// The text of every typing action `task` planned, whether or not it was typed.
@@ -23302,6 +23413,7 @@ mod tray {
             status: &dyn Fn(&str),
             corrections: &CorrectionLine,
         ) -> (Option<TargetWindow>, StepResult, bool) {
+            crate::notes_window::task_started();
             self.note = None;
             self.reply = None;
             self.pill = None;
@@ -23563,6 +23675,7 @@ mod tray {
             status: &dyn Fn(&str),
             corrections: &CorrectionLine,
         ) -> (Option<TargetWindow>, StepResult, bool) {
+            crate::notes_window::task_started();
             self.note = None;
             let people = People {
                 presenter,

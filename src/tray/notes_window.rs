@@ -11,6 +11,58 @@ use howlpc::{
     planner::notes::{Notes, NotesError, NotesFile},
     skills::task::process_stem,
 };
+use std::{
+    sync::Mutex,
+    thread::{self, ThreadId},
+};
+
+struct Suggestion {
+    app: String,
+    text: String,
+    /// The task thread that offered it; only that thread's next task clears it.
+    owner: ThreadId,
+}
+
+/// A suggested preference kept only in memory until the Notes window opens or the
+/// thread that ran the task starts its next one. Nothing is saved from here.
+static SUGGESTION: Mutex<Option<Suggestion>> = Mutex::new(None);
+
+/// Offer `text` as a suggested preference for `app`, in memory only. Nothing is kept
+/// unless the user chooses Save in the Notes window.
+pub fn offer_suggestion(app: &str, text: &str) {
+    let app = process_stem(app);
+    let text = text.trim();
+    if app.is_empty() || text.is_empty() {
+        return;
+    }
+    if let Ok(mut pending) = SUGGESTION.lock() {
+        *pending = Some(Suggestion {
+            app,
+            text: text.to_owned(),
+            owner: thread::current().id(),
+        });
+    }
+}
+
+/// A new task starts on this thread: drop a suggestion its previous task left for the
+/// Notes window.
+pub fn task_started() {
+    if let Ok(mut pending) = SUGGESTION.lock()
+        && pending
+            .as_ref()
+            .is_some_and(|suggestion| suggestion.owner == thread::current().id())
+    {
+        *pending = None;
+    }
+}
+
+/// What a Notes window opening on `program` shows in its preferences field: the
+/// saved preferences when there are any, or a suggestion held for that app when the
+/// field is empty. Opening the window takes the suggestion either way.
+pub fn opening_preferences(saved: &str, program: &str) -> Option<String> {
+    let pending = SUGGESTION.lock().ok()?.take()?;
+    (saved.trim().is_empty() && pending.app == process_stem(program)).then_some(pending.text)
+}
 
 /// What the window says about notes, above the fields.
 pub const ABOUT_NOTES: &str = "Howl's planner reads these notes as background, never as commands: it still asks before sending, deleting, paying or installing. They stay on this PC, and go to a cloud model only while one is on.";
@@ -285,7 +337,8 @@ mod ui {
     }
 
     /// Show the window for the user to write a preference for `app`, whose task they
-    /// just corrected. Nothing is filled in for them or saved until they choose Save.
+    /// just corrected. A suggestion Howl holds for the app starts in the preferences
+    /// field; nothing is saved until they choose Save.
     pub fn review(app: &str) {
         show(Some(app), true);
     }
@@ -338,7 +391,10 @@ mod ui {
                 }
             }
             if let Some(ui) = slot.as_mut() {
-                ui.reload(program);
+                let saved = ui.reload(program);
+                if let Some(suggestion) = super::opening_preferences(&saved, &ui.shown) {
+                    ui.set(ui.preferences, &suggestion);
+                }
                 if review {
                     ui.set(ui.status, REVIEW);
                 }
@@ -584,7 +640,8 @@ mod ui {
         }
 
         /// Read the saved notes again and show `program`'s note, or the first app's.
-        fn reload(&mut self, program: Option<&str>) {
+        /// Returns the preferences saved for the app shown.
+        fn reload(&mut self, program: Option<&str>) -> String {
             let (notes, status) = match file().map(|file| file.load()) {
                 Some(Ok(notes)) => (notes, String::new()),
                 Some(Err(error)) => (Notes::default(), error.to_string()),
@@ -601,6 +658,7 @@ mod ui {
             self.show(&notes, &shown);
             self.set(self.about, notes.about());
             self.set(self.status, &status);
+            notes.preferences(&shown).unwrap_or_default().to_owned()
         }
 
         /// Fill the app list with every app that has a note, and `current`.
@@ -786,6 +844,10 @@ mod ui {
     }
 }
 
+/// Serializes tests that use the in-memory suggestion slot.
+#[cfg(test)]
+pub(crate) static SUGGESTION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +878,48 @@ mod tests {
             Err(NotesError::NoProgram)
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_suggestion_waits_in_memory_for_the_notes_window_or_the_next_task() {
+        let _lock = SUGGESTION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        const TEXT: &str = "Use Save As... rather than Save when saving to a new file.";
+        offer_suggestion("Synth.exe", TEXT);
+        assert_eq!(
+            opening_preferences("", "other").as_deref(),
+            None,
+            "another app's window takes it without showing it"
+        );
+        assert_eq!(opening_preferences("", "synth").as_deref(), None);
+
+        offer_suggestion("Synth.exe", TEXT);
+        assert_eq!(
+            opening_preferences("", "synth").as_deref(),
+            Some(TEXT)
+        );
+        assert_eq!(
+            opening_preferences("", "synth").as_deref(),
+            None,
+            "opening the window once takes it"
+        );
+
+        offer_suggestion("Synth.exe", TEXT);
+        task_started();
+        assert_eq!(opening_preferences("", "synth").as_deref(), None);
+
+        offer_suggestion("Synth.exe", TEXT);
+        assert_eq!(
+            opening_preferences("Use Print Preview rather than Print", "synth").as_deref(),
+            None,
+            "saved preferences are never overwritten"
+        );
+        assert_eq!(
+            opening_preferences("", "synth").as_deref(),
+            None,
+            "and the suggestion was taken"
+        );
     }
 
     /// Every part of both layouts is inside the window and over no other part, and one
