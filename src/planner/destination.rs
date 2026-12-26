@@ -102,6 +102,10 @@ const OPENS: &[&str] = &["no", "sorry", "wait", "actually", "ok", "yes", "please
 const CLOSES: &[&str] = &["instead", "please", "now"];
 /// Words that begin a trailing time clause, as in "call me when done".
 const DATES: &[&str] = &["before", "after", "until", "while", "when"];
+/// Words that make a trailing clause a condition or a delay, as in "close it if it worked".
+const CONDITIONS: &[&str] = &["if", "unless", "first", "once", "later"];
+/// Words that cancel or delay an order, besides [`TAKES_BACK`] and [`REFUSES`].
+const WITHHOLDS: &[&str] = &["cancel", "stop", "hold", "delay", "nevermind", "nothing"];
 /// What a correction may say between those and its path, besides "save it to".
 const CORRECTIONS: &[&str] = &[
     "to",
@@ -854,12 +858,41 @@ fn plain_order(line: &str, path: &Found) -> bool {
     }
 }
 
+/// Whether a clause before the save order withholds, waits, or delays it.
+fn withholds(clause: &Clause) -> bool {
+    let lead = clause.said.iter().find(|part| {
+        !part.is(FILLERS)
+            && !part.is(&["please", "you", "just", "kindly"])
+            && !part.is(MODALS)
+            && **part != Said::Pause
+    });
+    let text = lead
+        .is_some_and(|part| part.is(TEXTS) || part.is(WRITES) || part.is(&["say", "note", "jot"]));
+    let refuses = clause.said.iter().any(|part| part.is(REFUSES))
+        && !clause.said.iter().any(|part| part.is(&["forget"]));
+    clause.governed
+        || !text
+            && (refuses
+                || clause
+                    .said
+                    .iter()
+                    .any(|part| part.is(TAKES_BACK) || part.is(WITHHOLDS)))
+}
+
 /// Whether the first request `line` orders a save to its one path, and does nothing else
 /// with it. Only the exact whole-message forms a correction may take, or a listed order to
 /// save, count; any other request with a path only mentions it.
 fn ordered_first(line: &str, paths: &[Found]) -> bool {
     if paths.len() != 1 {
         return false;
+    }
+    for clause in clauses(&marked(line, paths)) {
+        if withholds(&clause) {
+            return false;
+        }
+        if clause.said.iter().any(|part| !numbers(part).is_empty()) {
+            break;
+        }
     }
     if exact(line, paths).is_some() || save_order(line, paths) {
         return true;
@@ -883,8 +916,10 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
         marked = marked.replace(wish, "");
     }
     let mut ordered = false;
-    let mut companion = false;
     for clause in clauses(&marked) {
+        if clause.said.first().is_some_and(|part| part.is(DATES)) {
+            return false;
+        }
         let found: Vec<usize> = clause
             .said
             .iter()
@@ -894,26 +929,31 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
             .collect();
         if found.is_empty() {
             if ordered && !clause.said.is_empty() {
+                if clause.asks
+                    || clause.governed
+                    || clause.said.iter().any(|part| part.is(CONDITIONS))
+                {
+                    return false;
+                }
                 let commands = mood(&clause.said, clause.asks) == Some(Mood::Order)
                     || clause.said.split_first().is_some_and(|(first, rest)| {
                         first.is(REFUSES) && mood(rest, clause.asks) == Some(Mood::Order)
                     });
-                let time = companion && clause.said.first().is_some_and(|part| part.is(DATES));
-                let follows = !clause.governed
-                    && !clause.asks
-                    && (commands || clause.said.iter().all(|part| part.is(CLOSES)) || time);
+                let follows = commands || clause.said.iter().all(|part| part.is(CLOSES));
                 if !follows {
                     return false;
                 }
-                companion = true;
             }
             continue;
         }
-        if found.len() != 1 || !clause_orders(&clause.said, found[0]) {
+        if clause.asks
+            || clause.governed
+            || found.len() != 1
+            || !clause_orders(&clause.said, found[0])
+        {
             return false;
         }
         ordered = true;
-        companion = false;
     }
     ordered
 }
@@ -1212,10 +1252,6 @@ mod tests {
                 r"save it to C:\w\new notes and type Buy milk",
                 r"C:\w\new notes",
             ),
-            (
-                r"save this to C:\w\june.txt and call me when done",
-                r"C:\w\june.txt",
-            ),
             (r"save the open document as C:\w\june.txt", r"C:\w\june.txt"),
             (r"save the open file to C:\w\june.txt", r"C:\w\june.txt"),
             (r"set the file name to C:\w\june.txt", r"C:\w\june.txt"),
@@ -1319,6 +1355,16 @@ mod tests {
             r"write The old one is saved in C:\w\may.txt",
         ] {
             assert_eq!(asked(&[june, said]), "?", "{said}");
+        }
+        for said in [
+            r"save this to C:\w\june.txt, but check with me first",
+            r"save this to C:\w\june.txt and close it if it worked",
+            r"save this to C:\w\june.txt please confirm first",
+            r"wait until I finish and save it to C:\w\june.txt",
+            r"when I say so save it to C:\w\june.txt",
+            r"save this to C:\w\june.txt and call me when done",
+        ] {
+            assert_eq!(asked(&[said]), "?", "{said}");
         }
         for said in [
             r"save it to C:\w\june.txt and to C:\w\july.txt",

@@ -1019,3 +1019,119 @@ fn save_to_or_save_as_a_path_saves_without_a_question() {
         );
     }
 }
+
+/// The question is refused in all three File name box states: empty after the model types
+/// the path (so `empty_name` is what remains if typing was allowed), already holding the
+/// path, and already holding another name.
+fn refuses_in_every_box_state(request: &str, target: &str, empty_name: &str) {
+    let empty = run(request, &[], &[Type(NAME, target), Save]);
+    assert_eq!(
+        (empty.left(), empty.asked()),
+        (left("", empty_name, 0), 1),
+        "empty box: {request}"
+    );
+    let holding_path = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+        screen.save_name(NAME).holding(NAME, target)
+    });
+    assert_eq!(
+        (holding_path.left(), holding_path.asked()),
+        (left("", target, 0), 1),
+        "holding path: {request}"
+    );
+    let holding_other = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+        screen.save_name(NAME).holding(NAME, JULY)
+    });
+    assert_eq!(
+        (holding_other.left(), holding_other.asked()),
+        (left("", JULY, 0), 1),
+        "holding other: {request}"
+    );
+}
+
+#[test]
+fn a_condition_withdrawal_or_request_to_confirm_asks_in_every_box_state() {
+    for request in [
+        r"save this to C:\w\june.txt, but check with me first",
+        r"save this to C:\w\june.txt and close it if it worked",
+        r"save this to C:\w\june.txt please confirm first",
+        r"wait until I finish and save it to C:\w\june.txt",
+        r"when I say so save it to C:\w\june.txt",
+        r"save this to C:\w\june.txt and close it when I say go",
+        r"save this to C:\w\june.txt and show me first",
+        r"save this to C:\w\june.txt and check with me later",
+        r"save this to C:\w\june.txt and close it once I confirm",
+        r"save this to C:\w\june.txt and call me when done",
+        r"save this to C:\w\june.txt and call me when it's done",
+        r"save this to C:\w\june.txt?",
+        r"Cancel that. Save this to C:\w\june.txt",
+        r"Scratch that. Save this to C:\w\june.txt",
+        r"Never mind. Save this to C:\w\june.txt",
+        r"Nevermind. Save this to C:\w\june.txt",
+        r"Don't save yet. Save this to C:\w\june.txt",
+        r"Not yet. Save this to C:\w\june.txt",
+        r"Wait. Save this to C:\w\june.txt",
+        r"Wait for me and save this to C:\w\june.txt",
+        r"Hold off and save this to C:\w\june.txt",
+        r"Stop. Save this to C:\w\june.txt",
+        r"Delay that and save this to C:\w\june.txt",
+        r"Do nothing. Save this to C:\w\june.txt",
+    ] {
+        refuses_in_every_box_state(request, JUNE, "");
+    }
+}
+
+/// An accepted save order binds its path in every box state.
+fn binds_in_every_box_state(request: &str, target: &str) {
+    let empty = run(request, &[], &[Type(NAME, target), Save]);
+    assert_eq!(
+        (empty.left(), empty.asked()),
+        (left("", target, 1), 0),
+        "empty box: {request}"
+    );
+    let holding_path = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+        screen.save_name(NAME).holding(NAME, target)
+    });
+    assert_eq!(
+        (holding_path.left(), holding_path.asked()),
+        (left("", target, 1), 0),
+        "holding path: {request}"
+    );
+    let holding_other = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+        screen.save_name(NAME).holding(NAME, JULY)
+    });
+    assert_eq!(
+        holding_other.left(),
+        left("", JULY, 0),
+        "holding another name: {request}"
+    );
+    assert!(
+        holding_other.asked() <= 1,
+        "holding another name: {request}"
+    );
+}
+
+#[test]
+fn ordinary_save_orders_stay_as_on_main_in_every_box_state() {
+    for request in [
+        r#"type "Buy milk" and save it to C:\w\june.txt"#,
+        r"write a note saying hi and save it to C:\w\june.txt",
+        r"jot down milk and save it to C:\w\june.txt",
+        r"fill in the form and save it to C:\w\june.txt",
+        r"save this to C:\w\june.txt and print it",
+        r"save this to C:\w\june.txt and add milk",
+        r"could you type Buy milk and save it to C:\w\june.txt?",
+        r"can you save this to C:\w\june.txt?",
+        r"did it save? save it to C:\w\june.txt instead",
+        r"save this to C:\w\june.txt and close it",
+        r"save this to C:\w\june.txt and then close Notepad",
+        r"save it to C:\w\june.txt but don't close it",
+        r"open Notepad and save this to C:\w\june.txt",
+        r"Open Notepad. Save it to C:\w\june.txt.",
+        r"don't forget to save this to C:\w\june.txt",
+        r"make sure this is saved to C:\w\june.txt",
+        r"write Buy milk. Save it to C:\w\june.txt",
+        r"save this to C:\w\june.txt and type Buy milk",
+    ] {
+        binds_in_every_box_state(request, JUNE);
+    }
+}
