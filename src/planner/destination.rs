@@ -497,6 +497,7 @@ fn mood(said: &[Said], asks: bool) -> Option<Mood> {
         .iter()
         .skip_while(|part| part.is(FILLERS) || part.is(TAKES_BACK) || **part == Said::Pause);
     let first = words.next()?;
+    let second = words.clone().next();
     let next = |list: &[&str]| words.clone().next().is_some_and(|part| part.is(list));
     let suggests = first.is(&["what", "how"]) && next(&["about"])
         || first.is(&["why"]) && next(&["not", "don't", "dont"]);
@@ -506,7 +507,16 @@ fn mood(said: &[Said], asks: bool) -> Option<Mood> {
             false => Mood::Open,
         });
     }
-    if first.is(ASKS) && !suggests {
+    if first.is(ASKS)
+        && !suggests
+        && (!first.is(&["when"])
+            || second.is_none_or(|second| {
+                second.is(&[
+                    "did", "does", "do", "is", "are", "was", "were", "has", "have", "had", "can",
+                    "could", "would", "will",
+                ])
+            }))
+    {
         return Some(Mood::Status);
     }
     let orders = [
@@ -957,6 +967,7 @@ fn delayed(said: &[Said]) -> bool {
         words.as_slice(),
         ["give", "me" | "us", "a", "minute" | "moment" | "second", ..]
             | ["hang", "on", ..]
+            | ["wait", ..]
             | ["a", "minute" | "moment" | "second", ..]
             | ["in", "a", "minute" | "moment" | "second", ..]
     )
@@ -1053,8 +1064,7 @@ fn acts(said: &[Said]) -> bool {
     let action = OTHERS.contains(&first)
         || PUTS.contains(&first)
         || TEXTS.contains(&first)
-        || SAVES.contains(&first)
-        || ["stop", "cancel"].contains(&first);
+        || SAVES.contains(&first);
     let after = &rest[1..];
     let words = words(after);
     let complete = !words.is_empty()
@@ -1088,7 +1098,7 @@ fn aside(clause: &Clause, status: bool) -> bool {
     {
         return true;
     }
-    if dictates(said) {
+    if dictates(said) && mood(said, clause.asks) == Some(Mood::Order) {
         return true;
     }
     if clause.governed || conditioned(said) || blocks(said) {
@@ -1139,6 +1149,9 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
     }
     for clause in clauses(&marked) {
         if clause.said.iter().any(|part| !numbers(part).is_empty()) {
+            if delayed(&clause.said) {
+                return false;
+            }
             break;
         }
         if !clears(&clause) {
@@ -1250,7 +1263,17 @@ fn marked(line: &str, paths: &[Found]) -> String {
     }
     marked.push_str(&line[from..]);
     // After a colon comes what its clause is about: "type: save to C:\a.txt".
-    let mut marked = marked.to_lowercase().replace('’', "'");
+    let lowered = marked.to_lowercase();
+    let mut marked = String::with_capacity(lowered.len());
+    let mut before = None;
+    let mut chars = lowered.chars().peekable();
+    while let Some(c) = chars.next() {
+        let apostrophe = c == '’'
+            && before.is_some_and(char::is_alphanumeric)
+            && chars.peek().copied().is_some_and(char::is_alphanumeric);
+        marked.push(if apostrophe { '\'' } else { c });
+        before = Some(c);
+    }
     marked = marked.replace(": ", " ");
     for wish in [
         "i want to ",
