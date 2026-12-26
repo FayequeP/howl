@@ -1049,7 +1049,7 @@ fn refuses_in_every_box_state(request: &str, target: &str, empty_name: &str) {
 }
 
 #[test]
-fn a_condition_or_request_to_confirm_after_the_path_asks_in_every_box_state() {
+fn a_condition_withdrawal_or_request_to_confirm_asks_in_every_box_state() {
     for request in [
         r"save this to C:\w\june.txt, but check with me first",
         r"save this to C:\w\june.txt and close it if it worked",
@@ -1063,6 +1063,18 @@ fn a_condition_or_request_to_confirm_after_the_path_asks_in_every_box_state() {
         r"save this to C:\w\june.txt and call me when done",
         r"save this to C:\w\june.txt and call me when it's done",
         r"save this to C:\w\june.txt?",
+        r"Cancel that. Save this to C:\w\june.txt",
+        r"Scratch that. Save this to C:\w\june.txt",
+        r"Never mind. Save this to C:\w\june.txt",
+        r"Nevermind. Save this to C:\w\june.txt",
+        r"Don't save yet. Save this to C:\w\june.txt",
+        r"Not yet. Save this to C:\w\june.txt",
+        r"Wait. Save this to C:\w\june.txt",
+        r"Wait for me and save this to C:\w\june.txt",
+        r"Hold off and save this to C:\w\june.txt",
+        r"Stop. Save this to C:\w\june.txt",
+        r"Delay that and save this to C:\w\june.txt",
+        r"Do nothing. Save this to C:\w\june.txt",
     ] {
         refuses_in_every_box_state(request, JUNE, "");
     }

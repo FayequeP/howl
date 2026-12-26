@@ -104,6 +104,8 @@ const CLOSES: &[&str] = &["instead", "please", "now"];
 const DATES: &[&str] = &["before", "after", "until", "while", "when"];
 /// Words that make a trailing clause a condition or a delay, as in "close it if it worked".
 const CONDITIONS: &[&str] = &["if", "unless", "first", "once", "later"];
+/// Words that cancel or delay an order, besides [`TAKES_BACK`] and [`REFUSES`].
+const WITHHOLDS: &[&str] = &["cancel", "stop", "hold", "delay", "nevermind", "nothing"];
 /// What a correction may say between those and its path, besides "save it to".
 const CORRECTIONS: &[&str] = &[
     "to",
@@ -856,12 +858,41 @@ fn plain_order(line: &str, path: &Found) -> bool {
     }
 }
 
+/// Whether a clause before the save order withholds, waits, or delays it.
+fn withholds(clause: &Clause) -> bool {
+    let lead = clause.said.iter().find(|part| {
+        !part.is(FILLERS)
+            && !part.is(&["please", "you", "just", "kindly"])
+            && !part.is(MODALS)
+            && **part != Said::Pause
+    });
+    let text = lead
+        .is_some_and(|part| part.is(TEXTS) || part.is(WRITES) || part.is(&["say", "note", "jot"]));
+    let refuses = clause.said.iter().any(|part| part.is(REFUSES))
+        && !clause.said.iter().any(|part| part.is(&["forget"]));
+    clause.governed
+        || !text
+            && (refuses
+                || clause
+                    .said
+                    .iter()
+                    .any(|part| part.is(TAKES_BACK) || part.is(WITHHOLDS)))
+}
+
 /// Whether the first request `line` orders a save to its one path, and does nothing else
 /// with it. Only the exact whole-message forms a correction may take, or a listed order to
 /// save, count; any other request with a path only mentions it.
 fn ordered_first(line: &str, paths: &[Found]) -> bool {
     if paths.len() != 1 {
         return false;
+    }
+    for clause in clauses(&marked(line, paths)) {
+        if withholds(&clause) {
+            return false;
+        }
+        if clause.said.iter().any(|part| !numbers(part).is_empty()) {
+            break;
+        }
     }
     if exact(line, paths).is_some() || save_order(line, paths) {
         return true;
