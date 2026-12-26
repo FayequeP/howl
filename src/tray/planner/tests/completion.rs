@@ -1660,6 +1660,30 @@ fn a_corrected_click_that_saved_the_requested_file_suggests_a_preference_for_tha
 }
 
 #[test]
+fn a_requested_path_in_another_case_suggests_the_same_preference() {
+    let _slot = Suggesting::new();
+    let request = r"save this to C:\Plans\Budget.txt";
+    let path = r"C:\Plans\Budget.txt";
+    let mut planned = task(request);
+    let acts = vec![
+        FILE.into(),
+        SAVE.into(),
+        SAVE_AS.into(),
+        name(path),
+        SAVE.into(),
+    ];
+    let ran = observe(
+        &mut planned,
+        Editor::default(),
+        acts,
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [path]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered().as_deref(), Some(SENTENCE));
+}
+
+#[test]
 fn an_ignored_suggestion_leaves_the_notes_file_and_every_record_unchanged() {
     let _slot = Suggesting::new();
     let dir = notes_dir("zipl601-ignored");
