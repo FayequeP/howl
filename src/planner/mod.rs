@@ -24,6 +24,7 @@ mod repeat;
 pub mod reply;
 pub mod runner;
 pub mod safety;
+pub mod suggestion;
 
 pub use action::{ActId, Action, ControlId, Op, Point, Pointer, StepId};
 pub use boundary::{

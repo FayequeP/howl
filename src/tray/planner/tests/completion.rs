@@ -11,6 +11,11 @@ const BOLD: &str = r#""do":"click","name":"Bold""#;
 
 const BUDGET: &str = r"C:\plans\budget.txt";
 const RECIPE: &str = r"C:\plans\recipe.txt";
+const SAVE_REQUEST: &str = r"save this to C:\plans\budget.txt";
+const SAVE_CORRECTION: &str = "no, use Save As";
+const SENTENCE: &str = "Use Save As... rather than Save when saving to a new file.";
+const LONG_SAVE_AS: &str =
+    "Save a Copy As With Every Single Extra Word Added To Cut This Label Off";
 
 fn name(text: &str) -> String {
     format!(
@@ -31,6 +36,10 @@ fn tags(text: &str) -> String {
         r#""do":"type","name":"Tags:","text":{}"#,
         serde_json::json!(text)
     )
+}
+
+fn click(label: &str) -> String {
+    format!(r#""do":"click","name":{}"#, serde_json::json!(label))
 }
 
 /// File, Save As, the name and Save.
@@ -89,6 +98,14 @@ struct Editor {
     renames_on_save: Option<&'static str>,
     /// A bare name is saved in another folder after the first file is written.
     moves: bool,
+    /// Save in the menu opens the Save As dialog too.
+    save_opens_dialog: bool,
+    /// Save As also writes a sibling with -1 before .txt.
+    writes_extra_file: bool,
+    /// The menu's Save As entry has a label too long for a suggestion.
+    long_save_as: bool,
+    /// Saving ticks this, as pressing Stop while the click is being carried out.
+    stop_when_saved: Option<Rc<Cell<bool>>>,
     version: u64,
     responded: Option<UiEvent>,
     opened: Option<&'static str>,
@@ -114,8 +131,18 @@ impl Editor {
             (Role::Other, "Save As..."),
             (Role::Other, "Exit"),
         ];
+        const MENU_LONG: [(Role, &str); 7] = [
+            NOTE[0],
+            NOTE[1],
+            NOTE[2],
+            NOTE[3],
+            (Role::Other, "Save"),
+            (Role::Other, LONG_SAVE_AS),
+            (Role::Other, "Exit"),
+        ];
         match self.at {
             At::Note => &NOTE,
+            At::Menu if self.long_save_as => &MENU_LONG,
             At::Menu => &MENU,
             At::SaveAs => &[
                 (Role::Edit, "File name:"),
@@ -202,8 +229,9 @@ impl Scope for Editor {
         self.responded = Some(expected);
         match (self.at, name) {
             (At::Note, "File") => self.at = At::Menu,
+            (At::Menu, "Save") if self.save_opens_dialog => self.open(At::SaveAs, "Save As"),
             (At::Menu, "Save") => self.at = At::Note,
-            (At::Menu, "Save As...") => self.open(At::SaveAs, "Save As"),
+            (At::Menu, "Save As..." | LONG_SAVE_AS) => self.open(At::SaveAs, "Save As"),
             (At::SaveAs, "Cancel") => self.at = At::Note,
             (At::SaveAs, "Save") if self.disk == Disk::Exists => {
                 self.open(At::Question, "Confirm Save As");
@@ -222,7 +250,14 @@ impl Scope for Editor {
                 };
                 if self.disk == Disk::Writes {
                     self.written.push(path.clone());
+                    if self.writes_extra_file {
+                        let sibling = path.strip_suffix(".txt").unwrap_or(&path);
+                        self.written.push(format!("{sibling}-1.txt"));
+                    }
                     self.saved = Some((path.into(), self.held.clone()));
+                }
+                if let Some(stop) = &self.stop_when_saved {
+                    stop.set(true);
                 }
             }
             (At::Question, "No") => self.at = At::SaveAs,
@@ -344,6 +379,7 @@ impl Desk for Editor {
 /// says done.
 struct Planner {
     acts: VecDeque<String>,
+    asks: VecDeque<String>,
     prompts: Vec<String>,
     say: Box<dyn Fn(&str) -> String>,
 }
@@ -367,12 +403,13 @@ impl Model for Planner {
             .rsplit_once("Next ids: step ")
             .and_then(|(_, ids)| ids.trim().split_once(", act "))
             .expect("the prompt gives the next ids");
-        let reply = match self.acts.pop_front() {
-            Some(what) => format!("{cancelled}{{\"act\":{act},\"step\":{step},{what}}}\n"),
-            None => {
-                let done = (self.say)(&prompt.user);
-                format!("{cancelled}{}\n", serde_json::json!({"done": done}))
-            }
+        let reply = if let Some(what) = self.acts.pop_front() {
+            format!("{cancelled}{{\"act\":{act},\"step\":{step},{what}}}\n")
+        } else if let Some(question) = self.asks.pop_front() {
+            format!("{cancelled}{}\n", serde_json::json!({"ask": question}))
+        } else {
+            let done = (self.say)(&prompt.user);
+            format!("{cancelled}{}\n", serde_json::json!({"done": done}))
         };
         Box::new(std::iter::once(Ok(reply)))
     }
@@ -383,6 +420,9 @@ struct Ran {
     editor: Editor,
     prompts: Vec<String>,
     questions: Vec<Question>,
+    previews: Vec<String>,
+    logged: Vec<Entry>,
+    remembered: Option<String>,
 }
 
 impl Ran {
@@ -456,6 +496,65 @@ impl Presenter for LinePresenter<'_> {
     }
 }
 
+/// How [`observe`] runs a planned task: the user's corrections and answers, whether they
+/// press Stop while an action is carried out, and the model's closing line.
+struct RunOptions {
+    corrections: Vec<(usize, String)>,
+    asks: VecDeque<String>,
+    yes: bool,
+    stop: Rc<Cell<bool>>,
+    say: Box<dyn Fn(&str) -> String>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            corrections: Vec::new(),
+            asks: VecDeque::new(),
+            yes: false,
+            stop: Rc::new(Cell::new(false)),
+            say: Box::new(|_| "All finished.".to_owned()),
+        }
+    }
+}
+
+impl RunOptions {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn correcting(corrections: &[(usize, &str)]) -> Self {
+        Self {
+            corrections: corrections
+                .iter()
+                .map(|(at, text)| (*at, (*text).to_owned()))
+                .collect(),
+            yes: true,
+            ..Self::default()
+        }
+    }
+
+    fn asking(mut self, question: &str) -> Self {
+        self.asks.push_back(question.to_owned());
+        self
+    }
+
+    fn answer(mut self, yes: bool) -> Self {
+        self.yes = yes;
+        self
+    }
+
+    fn stopping(mut self, stop: Rc<Cell<bool>>) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    fn saying(mut self, say: impl Fn(&str) -> String + 'static) -> Self {
+        self.say = Box::new(say);
+        self
+    }
+}
+
 /// Runs `planned` on `editor`. The user says `correction` at outline number `.0`, and `yes`
 /// answers every question.
 fn play(
@@ -465,12 +564,15 @@ fn play(
     correction: Option<(usize, &str)>,
     yes: bool,
 ) -> Ran {
-    let corrections = correction
-        .map(|(at, text)| vec![(at, text.to_owned())])
-        .unwrap_or_default();
-    play_with(planned, editor, acts, &corrections, yes, |_| {
-        "All finished.".to_owned()
-    })
+    let mut planned = planned;
+    let options = RunOptions {
+        corrections: correction
+            .map(|(at, text)| vec![(at, text.to_owned())])
+            .unwrap_or_default(),
+        yes,
+        ..RunOptions::default()
+    };
+    observe(&mut planned, editor, acts, options)
 }
 
 /// As [`play`], with the model saying `say` when it has no action left, for the prompt it got.
@@ -481,22 +583,45 @@ fn play_saying(
     yes: bool,
     say: impl Fn(&str) -> String + 'static,
 ) -> Ran {
-    play_with(planned, editor, acts, &[], yes, say)
+    let mut planned = planned;
+    let options = RunOptions::new().answer(yes).saying(say);
+    observe(&mut planned, editor, acts, options)
 }
 
 fn play_with(
-    mut planned: PlanTask,
-    mut editor: Editor,
+    planned: PlanTask,
+    editor: Editor,
     acts: Vec<String>,
     corrections: &[(usize, String)],
     yes: bool,
     say: impl Fn(&str) -> String + 'static,
 ) -> Ran {
+    let mut planned = planned;
+    let mut options = RunOptions::new().answer(yes).saying(say);
+    options.corrections = corrections.to_vec();
+    observe(&mut planned, editor, acts, options)
+}
+
+/// Runs one whole task through the tray planner's `run`.
+fn observe(
+    planned: &mut PlanTask,
+    mut editor: Editor,
+    acts: Vec<String>,
+    options: RunOptions,
+) -> Ran {
+    let RunOptions {
+        corrections,
+        asks,
+        yes,
+        stop,
+        say,
+    } = options;
     let line = CorrectionLine::default();
     let mut planner = Planner {
         acts: acts.into(),
+        asks,
         prompts: Vec::new(),
-        say: Box::new(say),
+        say,
     };
     let corrections = corrections
         .iter()
@@ -505,7 +630,7 @@ fn play_with(
     let (mut previews, mut questions) = (Vec::new(), Vec::new());
     let (logged, shown) = (RefCell::default(), Cell::new(0));
     let ended = run(
-        &mut planned,
+        planned,
         &mut planner,
         &mut editor,
         People {
@@ -523,7 +648,7 @@ fn play_with(
                 })
             },
             log: &|entry| logged.borrow_mut().push(entry),
-            stopped: &|| false,
+            stopped: &|| stop.get(),
             model_on: &|| true,
         },
         &mut line.clone(),
@@ -531,11 +656,15 @@ fn play_with(
         &SystemClock::default(),
         Duration::from_millis(50),
     );
+    let remembered = remembered(planned, &ended.result);
     Ran {
         ended,
         editor,
         prompts: planner.prompts,
         questions,
+        previews,
+        logged: logged.into_inner(),
+        remembered,
     }
 }
 
@@ -1412,5 +1541,546 @@ fn a_proven_done_states_howls_own_fact_and_drops_the_model_sentence() {
         unconfirmed.message().contains(&said),
         "{}",
         unconfirmed.message()
+    );
+}
+
+/// Serializes tests that leave a suggestion in the in-memory slot, and clears whatever an
+/// earlier test left before and after.
+struct Suggesting {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Suggesting {
+    fn new() -> Self {
+        let lock = crate::notes_window::SUGGESTION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::notes_window::task_started();
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for Suggesting {
+    fn drop(&mut self) {
+        crate::notes_window::task_started();
+    }
+}
+
+fn offered() -> Option<String> {
+    crate::notes_window::opening_preferences("", "Editor.exe")
+}
+
+fn main_acts() -> Vec<String> {
+    vec![
+        FILE.into(),
+        SAVE.into(),
+        SAVE_AS.into(),
+        name(BUDGET),
+        SAVE.into(),
+    ]
+}
+
+fn main_observe(editor: Editor, options: RunOptions) -> Ran {
+    let mut planned = task(SAVE_REQUEST);
+    observe(&mut planned, editor, main_acts(), options)
+}
+
+fn corrected_run(editor: Editor, correction: &str) -> Ran {
+    main_observe(editor, RunOptions::correcting(&[(2, correction)]))
+}
+
+fn assert_unspoken(ran: &Ran, sentence: &str) {
+    let mut texts = vec![
+        ("result line", ran.message().to_owned()),
+        ("ending", ran.ended.ending.clone()),
+        ("request", ran.ended.request.clone()),
+    ];
+    for (name, text) in [
+        ("pill", &ran.ended.pill),
+        ("answer", &ran.ended.answer),
+        ("note", &ran.ended.note),
+        ("remembered", &ran.remembered),
+    ] {
+        if let Some(text) = text {
+            texts.push((name, text.clone()));
+        }
+    }
+    for (name, text) in texts {
+        assert!(
+            !text.contains(sentence),
+            "{name} holds the sentence: {text}"
+        );
+    }
+    for (what, texts) in [("preview", &ran.previews), ("prompt", &ran.prompts)] {
+        for text in texts {
+            assert!(
+                !text.contains(sentence),
+                "{what} holds the sentence: {text}"
+            );
+        }
+    }
+    for entry in &ran.logged {
+        let line = entry.line();
+        assert!(!line.contains(sentence), "activity log holds it: {line}");
+    }
+    for act in &ran.editor.acts {
+        assert!(!act.contains(sentence), "editor received it: {act}");
+    }
+}
+
+#[test]
+fn a_corrected_click_that_saved_the_requested_file_suggests_a_preference_for_that_apps_notes() {
+    let _slot = Suggesting::new();
+    let ran = corrected_run(Editor::default(), SAVE_CORRECTION);
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert!(ran.not_confirmed(), "{}", ran.message());
+    assert!(ran.ended.carried_out);
+    assert_eq!(ran.ended.teaches.as_deref(), Some("editor"));
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered().as_deref(), Some(SENTENCE));
+    assert_eq!(offered(), None, "opening the window once takes it");
+
+    let ran = corrected_run(Editor::default(), SAVE_CORRECTION);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(
+        crate::notes_window::opening_preferences("", "Other.exe"),
+        None,
+        "another app's window takes it without showing it"
+    );
+    assert_eq!(offered(), None);
+
+    let ran = corrected_run(Editor::default(), SAVE_CORRECTION);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(
+        crate::notes_window::opening_preferences("Use Ctrl+S", "Editor.exe"),
+        None,
+        "saved preferences are never overwritten"
+    );
+    assert_eq!(offered(), None, "and the suggestion was taken");
+}
+
+#[test]
+fn a_requested_path_in_another_case_suggests_the_same_preference() {
+    let _slot = Suggesting::new();
+    let request = r"save this to C:\Plans\Budget.txt";
+    let path = r"C:\Plans\Budget.txt";
+    let mut planned = task(request);
+    let acts = vec![
+        FILE.into(),
+        SAVE.into(),
+        SAVE_AS.into(),
+        name(path),
+        SAVE.into(),
+    ];
+    let ran = observe(
+        &mut planned,
+        Editor::default(),
+        acts,
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [path]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered().as_deref(), Some(SENTENCE));
+}
+
+#[test]
+fn an_ignored_suggestion_leaves_the_notes_file_and_every_record_unchanged() {
+    let _slot = Suggesting::new();
+    let dir = notes_dir("zipl601-ignored");
+    let path = dir.join("notes.json");
+    let file = NotesFile::at(&path);
+    let mut notes = Notes::default();
+    notes.set_app("other", "Keep the ledger tidy").unwrap();
+    file.save(&notes).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let ran = corrected_run(Editor::default(), SAVE_CORRECTION);
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(
+        !String::from_utf8(before.clone())
+            .unwrap()
+            .contains(SENTENCE)
+    );
+    assert_eq!(offered().as_deref(), Some(SENTENCE));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "opening the window does not save it either"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_next_task_clears_a_suggestion_no_window_took() {
+    let _slot = Suggesting::new();
+    let ran = corrected_run(Editor::default(), SAVE_CORRECTION);
+    assert_eq!(ran.editor.written, [BUDGET]);
+    let second = asked("close it", vec![CLOSE.into()]);
+    assert_eq!(second.ended.teaches, None);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn no_correction_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let ran = asked(SAVE_REQUEST, save_as(BUDGET));
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn a_correction_that_only_changes_the_file_name_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let correction = format!("no, save it to {BUDGET} instead");
+    let ran = corrected_run(Editor::default(), &correction);
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn a_click_already_sent_before_the_correction_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let acts = vec![
+        FILE.into(),
+        SAVE.into(),
+        SAVE.into(),
+        CANCEL.into(),
+        FILE.into(),
+        SAVE_AS.into(),
+        name(BUDGET),
+        SAVE.into(),
+    ];
+    let mut planned = task(SAVE_REQUEST);
+    let ran = observe(
+        &mut planned,
+        Editor {
+            save_opens_dialog: true,
+            ..Editor::default()
+        },
+        acts,
+        RunOptions::correcting(&[(3, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn two_corrections_suggest_nothing() {
+    let _slot = Suggesting::new();
+    let acts = vec![
+        FILE.into(),
+        SAVE.into(),
+        SAVE_AS.into(),
+        name(BUDGET),
+        name(BUDGET),
+        SAVE.into(),
+    ];
+    let mut planned = task(SAVE_REQUEST);
+    let ran = observe(
+        &mut planned,
+        Editor::default(),
+        acts,
+        RunOptions::correcting(&[(2, SAVE_CORRECTION), (4, "actually, use Save As")]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn an_answer_to_a_question_is_not_a_correction_and_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let mut planned = task(SAVE_REQUEST);
+    let first = observe(
+        &mut planned,
+        Editor::default(),
+        Vec::new(),
+        RunOptions::new().asking("Which file?").answer(true),
+    );
+    assert!(first.ended.asked);
+    assert!(first.editor.written.is_empty());
+    planned.instruct(SAVE_CORRECTION);
+    let second = observe(
+        &mut planned,
+        first.editor,
+        save_as(BUDGET),
+        RunOptions::new().answer(true),
+    );
+    assert_eq!(second.editor.written, [BUDGET]);
+    assert_unspoken(&second, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn a_correction_that_limits_itself_to_this_time_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let ran = corrected_run(Editor::default(), "no, use Save As this time");
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn a_correction_that_keeps_the_original_too_suggests_nothing() {
+    let _slot = Suggesting::new();
+    for correction in [
+        "no, keep the original too",
+        "no, use Save As, keep the original too",
+    ] {
+        let ran = corrected_run(Editor::default(), correction);
+        assert_eq!(ran.editor.written, [BUDGET]);
+        assert_unspoken(&ran, SENTENCE);
+        assert_eq!(offered(), None, "{correction}");
+    }
+}
+
+#[test]
+fn stopping_after_the_corrected_save_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let stop = Rc::new(Cell::new(false));
+    let editor = Editor {
+        stop_when_saved: Some(stop.clone()),
+        ..Editor::default()
+    };
+    let ran = main_observe(
+        editor,
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]).stopping(stop.clone()),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert!(stop.get(), "Stop was pressed while the save ran");
+    assert!(
+        matches!(ran.ended.result.outcome, StepOutcome::Stopped),
+        "{}",
+        ran.message()
+    );
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn a_failed_save_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let ran = main_observe(
+        Editor {
+            disk: Disk::Unchanged,
+            ..Editor::default()
+        },
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert!(ran.editor.written.is_empty());
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn saving_a_different_file_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let ran = main_observe(
+        Editor {
+            renames_on_save: Some(RECIPE),
+            ..Editor::default()
+        },
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [RECIPE]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn a_prefilled_file_name_not_typed_by_howl_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let acts = vec![FILE.into(), SAVE.into(), SAVE_AS.into(), SAVE.into()];
+    let mut planned = task(SAVE_REQUEST);
+    let ran = observe(
+        &mut planned,
+        Editor {
+            held: BUDGET.into(),
+            ..Editor::default()
+        },
+        acts,
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn typing_another_name_before_the_requested_one_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let acts = vec![
+        FILE.into(),
+        SAVE.into(),
+        SAVE_AS.into(),
+        name(RECIPE),
+        name(BUDGET),
+        SAVE.into(),
+    ];
+    let mut planned = task(SAVE_REQUEST);
+    let ran = observe(
+        &mut planned,
+        Editor::default(),
+        acts,
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn a_request_asking_for_more_than_the_save_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let request = r"save this to C:\plans\budget.txt and email Sam";
+    let mut planned = task(request);
+    let ran = observe(
+        &mut planned,
+        Editor::default(),
+        main_acts(),
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn asking_a_question_after_the_corrected_save_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let ran = main_observe(
+        Editor::default(),
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]).asking("Should I also email it?"),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert!(ran.ended.asked);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn a_bare_name_request_typed_into_the_save_dialog_suggests_a_preference() {
+    let _slot = Suggesting::new();
+    let acts = vec![
+        FILE.into(),
+        SAVE.into(),
+        SAVE_AS.into(),
+        name("budget.txt"),
+        SAVE.into(),
+    ];
+    let mut planned = task("save this as budget.txt");
+    let ran = observe(
+        &mut planned,
+        Editor::default(),
+        acts,
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered().as_deref(), Some(SENTENCE));
+}
+
+#[test]
+fn a_masked_button_name_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let mut planned = task(SAVE_REQUEST);
+    let mut notes = Notes::default();
+    notes.set_app("editor", "The Save menu is old").unwrap();
+    planned.set_context(Context {
+        notes,
+        recent: Vec::new(),
+    });
+    let ran = observe(
+        &mut planned,
+        Editor::default(),
+        main_acts(),
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn a_masked_replacement_button_name_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let mut planned = task(SAVE_REQUEST);
+    let mut notes = Notes::default();
+    notes.set_app("editor", "The Save As menu is old").unwrap();
+    planned.set_context(Context {
+        notes,
+        recent: Vec::new(),
+    });
+    let ran = observe(
+        &mut planned,
+        Editor::default(),
+        main_acts(),
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn a_button_name_too_long_for_the_field_suggests_nothing() {
+    let _slot = Suggesting::new();
+    let acts = vec![
+        FILE.into(),
+        SAVE.into(),
+        click(LONG_SAVE_AS),
+        name(BUDGET),
+        SAVE.into(),
+    ];
+    let correction = format!("no, use {LONG_SAVE_AS}");
+    let mut planned = task(SAVE_REQUEST);
+    let ran = observe(
+        &mut planned,
+        Editor {
+            long_save_as: true,
+            ..Editor::default()
+        },
+        acts,
+        RunOptions::correcting(&[(2, &correction)]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_unspoken(&ran, SENTENCE);
+    assert_eq!(offered(), None);
+}
+
+#[test]
+fn the_zip484_wrong_credit_fixtures_still_receive_a_suggestion() {
+    let _slot = Suggesting::new();
+    let ran = main_observe(
+        Editor {
+            save_opens_dialog: true,
+            ..Editor::default()
+        },
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET]);
+    assert_eq!(
+        offered().as_deref(),
+        Some(SENTENCE),
+        "fx-asks: plain Save was dropped, so its opening the dialog is unseen"
+    );
+
+    let ran = main_observe(
+        Editor {
+            writes_extra_file: true,
+            ..Editor::default()
+        },
+        RunOptions::correcting(&[(2, SAVE_CORRECTION)]),
+    );
+    assert_eq!(ran.editor.written, [BUDGET, r"C:\plans\budget-1.txt"]);
+    assert_eq!(
+        offered().as_deref(),
+        Some(SENTENCE),
+        "fx-extra: the extra file is unseen"
     );
 }
