@@ -3,7 +3,12 @@
 //! from the app's screen and a fixed phrase: never the request, a correction, a path,
 //! a file name, a note or typed text.
 
-use super::notes::PREFERENCE_CHARS;
+use super::{
+    action::{ActId, Op},
+    closing::Order,
+    notes::PREFERENCE_CHARS,
+    queue::StepQueue,
+};
 use crate::commands::same_name;
 
 /// The most characters one button name may have in a suggested preference.
@@ -73,6 +78,28 @@ pub fn sentence(prefer: &str, instead: &str) -> Option<String> {
     (text.chars().count() <= PREFERENCE_CHARS).then_some(text)
 }
 
+/// The file `request` asks to save to, when it asks for that and nothing else.
+pub fn requested_file(request: &str, program: Option<&str>) -> Option<String> {
+    Order::exact(request, program)?.save.flatten()
+}
+
+/// Whether the saved file at `path`, named `named` in the box, is `wanted` and Howl
+/// typed that name into the box and nothing else.
+pub fn saved_file(act: ActId, path: &str, named: &str, wanted: &str, queue: &StepQueue) -> bool {
+    let path = path.to_lowercase();
+    let mut typed = queue
+        .sent()
+        .filter_map(|sent| match &sent.action.op {
+            Op::Type { text, .. } if sent.led_to == Some(act) => Some(text),
+            _ => None,
+        })
+        .peekable();
+    named.to_lowercase() == wanted
+        && (path == wanted || path.rsplit(['\\', '/']).next() == Some(wanted))
+        && typed.peek().is_some()
+        && typed.all(|text| text.to_lowercase() == wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,10 +108,7 @@ mod tests {
 
     #[test]
     fn a_sentence_names_only_the_two_buttons_and_a_fixed_phrase() {
-        assert_eq!(
-            sentence("Save As...", "Save").as_deref(),
-            Some(TEXT)
-        );
+        assert_eq!(sentence("Save As...", "Save").as_deref(), Some(TEXT));
         assert_eq!(sentence("Save", "Save").as_deref(), None);
         assert_eq!(sentence(" SAVE ", "save").as_deref(), None);
         assert_eq!(sentence("", "Save").as_deref(), None);

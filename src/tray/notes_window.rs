@@ -895,10 +895,7 @@ mod tests {
         assert_eq!(opening_preferences("", "synth").as_deref(), None);
 
         offer_suggestion("Synth.exe", TEXT);
-        assert_eq!(
-            opening_preferences("", "synth").as_deref(),
-            Some(TEXT)
-        );
+        assert_eq!(opening_preferences("", "synth").as_deref(), Some(TEXT));
         assert_eq!(
             opening_preferences("", "synth").as_deref(),
             None,

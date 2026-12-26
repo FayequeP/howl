@@ -741,6 +741,13 @@ struct Read {
 /// How often the window is read again while the result of an action is not known.
 const LOOK_AGAIN: Duration = Duration::from_millis(250);
 
+/// A file an action proved it saved, with the action and the name the box showed.
+struct SavedFile {
+    act: ActId,
+    path: String,
+    named: String,
+}
+
 struct State<'d, 'p> {
     desk: &'d mut dyn Desk,
     people: People<'p>,
@@ -759,8 +766,8 @@ struct State<'d, 'p> {
     opened_dialog: bool,
     /// The file the last action wrote, as the file itself shows.
     saved: Option<(String, String)>,
-    /// The actions whose evidence proved a file was saved.
-    saved_actions: Vec<ActId>,
+    /// The files actions proved they saved.
+    saved_files: Vec<SavedFile>,
     /// Where the last point action was aimed, for the planner's queue.
     aimed: Option<Aim>,
     /// The window and end of every point action this task aimed, as in [`Aim`].
@@ -2509,7 +2516,11 @@ impl Observer for Bridge<'_, '_, '_> {
         let mut state = self.0.borrow_mut();
         let seen = state.seen.take();
         if let Some((path, named)) = state.saved.take() {
-            state.saved_actions.push(action.id);
+            state.saved_files.push(SavedFile {
+                act: action.id,
+                path: path.clone(),
+                named: named.clone(),
+            });
             return Evidence::Saved { path, named };
         }
         match seen {
@@ -3676,7 +3687,7 @@ pub fn run(
         seen: None,
         opened_dialog: false,
         saved: None,
-        saved_actions: Vec::new(),
+        saved_files: Vec::new(),
         aimed: None,
         pointed: std::mem::take(&mut planned.pointed),
         launched: None,
@@ -3716,7 +3727,7 @@ pub fn run(
     let queue = task.queue().clone();
     let said_corrections = std::mem::take(&mut state.corrections_said);
     let corrected_click = state.corrected_click.replace(None);
-    let saved_actions = std::mem::take(&mut state.saved_actions);
+    let saved_files = std::mem::take(&mut state.saved_files);
     // What the steps meant to type is as private in a name as what they typed.
     let meant = planned_text(task);
     let mut private = state.typed.clone();
@@ -3740,6 +3751,7 @@ pub fn run(
     }
     let stopped = (state.people.stopped)();
     let program = state.program();
+    let requested_file = suggestion::requested_file(&planned.request, program.as_deref());
     planned.ids = state.ids;
     let last = state.last;
     let words = state.words;
@@ -3828,15 +3840,24 @@ pub fn run(
                 .iter()
                 .all(|at| at.as_deref().map(process_stem).as_ref() == Some(app))
         });
-    if let Some(app) = ended.teaches.as_deref() {
+    let completed = !stopped
+        && !ended.asked
+        && ended.carried_out
+        && matches!(ended.result.outcome, StepOutcome::Completed(_));
+    if completed && let Some(app) = ended.teaches.as_deref() {
         let clean = |name: &str| {
             let name = name.trim();
             (mask(name) == name && !name.contains(activity_log::HIDDEN_TEXT))
                 .then(|| name.to_owned())
         };
-        if let Some(sentence) =
-            suggested_preference(&said_corrections, corrected_click, &queue, &saved_actions, &clean)
-        {
+        if let Some(sentence) = suggested_preference(
+            &said_corrections,
+            corrected_click,
+            &queue,
+            &saved_files,
+            requested_file.as_deref(),
+            &clean,
+        ) {
             crate::notes_window::offer_suggestion(app, &sentence);
         }
     }
@@ -3844,25 +3865,33 @@ pub fn run(
 }
 
 /// The suggestion a corrected, proven save leaves for the Notes window, or `None`
-/// when anything about it is uncertain. The click the correction gave up and the
-/// button it named must be the only ones in the chain that saved a file.
+/// when anything about it is uncertain. Every file the run proved saved must be the
+/// requested one, with Howl typing its name into the box, and the correction must
+/// name one verified click after it that saved that file.
 fn suggested_preference(
     corrections: &[String],
     corrected_click: Option<ActId>,
     queue: &StepQueue,
-    saved_actions: &[ActId],
+    saved_files: &[SavedFile],
+    requested: Option<&str>,
     clean: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
     let [correction] = corrections else {
         return None;
     };
+    let requested = requested?;
+    if saved_files.is_empty()
+        || saved_files.iter().any(|saved| {
+            !suggestion::saved_file(saved.act, &saved.path, &saved.named, requested, queue)
+        })
+    {
+        return None;
+    }
     let corrected_click = corrected_click?;
     let dropped: Vec<_> = queue
         .acts()
         .iter()
-        .filter(|act| {
-            matches!(act.action.op, Op::Click { .. }) && act.state == ActState::Dropped
-        })
+        .filter(|act| matches!(act.action.op, Op::Click { .. }) && act.state == ActState::Dropped)
         .collect();
     let [dropped] = dropped.as_slice() else {
         return None;
@@ -3896,9 +3925,9 @@ fn suggested_preference(
         {
             continue;
         }
-        let linked = saved_actions
+        let linked = saved_files
             .iter()
-            .any(|&saved| act.action.id == saved || act.led_to == Some(saved));
+            .any(|saved| act.action.id == saved.act || act.led_to == Some(saved.act));
         if !linked {
             continue;
         }
