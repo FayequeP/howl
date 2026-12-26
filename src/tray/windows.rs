@@ -4969,7 +4969,7 @@ $form.Height = 160
 $edit = New-Object Windows.Forms.TextBox
 $edit.AccessibleName = 'Customer name'
 $edit.Dock = 'Top'
-$edit.Add_TextChanged({ Set-Content -LiteralPath $env:HOWL_FIXTURE_OUT -Value $edit.Text -NoNewline })
+$edit.Add_TextChanged({ [System.IO.File]::WriteAllText($env:HOWL_FIXTURE_OUT, $edit.Text) })
 $form.Controls.Add($edit)
 [Windows.Forms.Application]::Run($form)
 "#;
