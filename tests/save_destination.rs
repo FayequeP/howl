@@ -1111,6 +1111,8 @@ fn a_condition_withdrawal_or_request_to_confirm_asks_in_every_box_state() {
         r"save this to C:\w\june.txt but say it back to me first",
         r"save this to C:\w\june.txt and draft it if I approve",
         r"save this to C:\w\june.txt and say yes if I approve",
+        r"save this to C:\w\june.txt but don't be doing it yet",
+        r"save this to C:\w\june.txt but don't be hasty",
         r"Wait save this to C:\w\june.txt",
         r"Wait please save this to C:\w\june.txt",
         r"When I say so please save this to C:\w\june.txt?",

@@ -1043,9 +1043,7 @@ fn harmless(said: &[Said]) -> bool {
     let rest = &words[1..];
     match first {
         "no" | "nope" => !rest.is_empty(),
-        "not" | "never" | "don't" | "dont" => {
-            rest.len() > 1 && (rest[0] == "be" || OTHERS.contains(&rest[0]))
-        }
+        "not" | "never" | "don't" | "dont" => rest.len() > 1 && OTHERS.contains(&rest[0]),
         "let's" | "lets" if rest.first() == Some(&"not") => {
             let after = &rest[1..];
             after.len() > 1 && (after[0] == "be" || OTHERS.contains(&after[0]))
