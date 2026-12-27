@@ -1019,3 +1019,216 @@ fn save_to_or_save_as_a_path_saves_without_a_question() {
         );
     }
 }
+
+/// The question is refused in all three File name box states: empty after the model types
+/// the path (so `empty_name` is what remains if typing was allowed), already holding the
+/// path, and already holding another name.
+fn refuses_in_every_box_state(request: &str, target: &str, empty_name: &str) {
+    let empty = run(request, &[], &[Type(NAME, target), Save]);
+    assert_eq!(
+        (empty.left(), empty.asked()),
+        (left("", empty_name, 0), 1),
+        "empty box: {request}"
+    );
+    let holding_path = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+        screen.save_name(NAME).holding(NAME, target)
+    });
+    assert_eq!(
+        (holding_path.left(), holding_path.asked()),
+        (left("", target, 0), 1),
+        "holding path: {request}"
+    );
+    let holding_other = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+        screen.save_name(NAME).holding(NAME, JULY)
+    });
+    assert_eq!(
+        (holding_other.left(), holding_other.asked()),
+        (left("", JULY, 0), 1),
+        "holding other: {request}"
+    );
+}
+
+#[test]
+fn a_condition_withdrawal_or_request_to_confirm_asks_in_every_box_state() {
+    for request in [
+        r"save this to C:\w\june.txt, but check with me first",
+        r"save this to C:\w\june.txt and close it if it worked",
+        r"save this to C:\w\june.txt please confirm first",
+        r"wait until I finish and save it to C:\w\june.txt",
+        r"when I say so save it to C:\w\june.txt",
+        r"save this to C:\w\june.txt and close it when I say go",
+        r"save this to C:\w\june.txt and show me first",
+        r"save this to C:\w\june.txt and check with me later",
+        r"save this to C:\w\june.txt and close it once I confirm",
+        r"save this to C:\w\june.txt and call me when done",
+        r"save this to C:\w\june.txt and call me when it's done",
+        r"save this to C:\w\june.txt?",
+        r"Cancel that. Save this to C:\w\june.txt",
+        r"Scratch that. Save this to C:\w\june.txt",
+        r"Never mind. Save this to C:\w\june.txt",
+        r"Nevermind. Save this to C:\w\june.txt",
+        r"Don't save yet. Save this to C:\w\june.txt",
+        r"Not yet. Save this to C:\w\june.txt",
+        r"Wait. Save this to C:\w\june.txt",
+        r"Wait for me and save this to C:\w\june.txt",
+        r"Hold off and save this to C:\w\june.txt",
+        r"Stop. Save this to C:\w\june.txt",
+        r"Delay that and save this to C:\w\june.txt",
+        r"Do nothing. Save this to C:\w\june.txt",
+        r"Check with me first. Save this to C:\w\june.txt",
+        r"check with me first and save it to C:\w\june.txt",
+        r"Please confirm first. Save this to C:\w\june.txt",
+        r"ask me first and then save it to C:\w\june.txt",
+        r"show me first. Save this to C:\w\june.txt",
+        r"only if I approve then save this to C:\w\june.txt",
+        r"Once I say go. Save this to C:\w\june.txt",
+        r"Later. Save this to C:\w\june.txt",
+        r"give me a minute and then save this to C:\w\june.txt",
+        r"hang on and save this to C:\w\june.txt",
+        r"save this to C:\w\june.txt but check with me",
+        r"save this to C:\w\june.txt but please confirm",
+        r"save this to C:\w\june.txt and close it as soon as it worked",
+        r"save this to C:\w\june.txt but please cancel that",
+        r"save this to C:\w\june.txt but please wait for my approval",
+        r"save this to C:\w\june.txt but check with me for permission",
+        r"save this to C:\w\june.txt and please hold off",
+        r"save this to C:\w\june.txt or",
+        r"save this to C:\w\june.txt or close it",
+        r"save this to C:\w\june.txt and can you",
+        r"type Hello. No saving yet. Save this to C:\w\june.txt",
+        r"type Hello. Wait for my approval. Save this to C:\w\june.txt",
+        r"save this to C:\w\june.txt and print it once I approve",
+        r"If it worked. Save this to C:\w\june.txt",
+        r"save this to C:\w\june.txt and close it unless it failed",
+        r"save this to C:\w\june.txt. Close it?",
+        r"type Buy milk after work and save it to C:\w\june.txt",
+        r"save this to C:\w\june.txt but cancel my request",
+        r"save this to C:\w\june.txt but stop now",
+        r"save this to C:\w\june.txt. Stop everything.",
+        r"save this to C:\w\june.txt. Cancel everything.",
+        r"save this to C:\w\june.txt but note that you must ask me first",
+        r"save this to C:\w\june.txt but note that I do not consent",
+        r"save this to C:\w\june.txt but say it back to me first",
+        r"save this to C:\w\june.txt and draft it if I approve",
+        r"save this to C:\w\june.txt and say yes if I approve",
+        r"save this to C:\w\june.txt but don't be doing it yet",
+        r"save this to C:\w\june.txt but don't be hasty",
+        r"Wait save this to C:\w\june.txt",
+        r"Wait please save this to C:\w\june.txt",
+        r"When I say so please save this to C:\w\june.txt?",
+        r"Don’t save yet. Save this to C:\w\june.txt",
+    ] {
+        refuses_in_every_box_state(request, JUNE, "");
+    }
+}
+
+/// An accepted save order binds its path in every box state.
+fn binds_in_every_box_state(request: &str, target: &str) {
+    let empty = run(request, &[], &[Type(NAME, target), Save]);
+    assert_eq!(
+        (empty.left(), empty.asked()),
+        (left("", target, 1), 0),
+        "empty box: {request}"
+    );
+    let holding_path = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+        screen.save_name(NAME).holding(NAME, target)
+    });
+    assert_eq!(
+        (holding_path.left(), holding_path.asked()),
+        (left("", target, 1), 0),
+        "holding path: {request}"
+    );
+    let holding_other = run_on(request, &[], &[Save], Approval::Declined, |screen| {
+        screen.save_name(NAME).holding(NAME, JULY)
+    });
+    assert_eq!(
+        holding_other.left(),
+        left("", JULY, 0),
+        "holding another name: {request}"
+    );
+    assert!(
+        holding_other.asked() <= 1,
+        "holding another name: {request}"
+    );
+}
+
+#[test]
+fn ordinary_save_orders_stay_as_on_main_in_every_box_state() {
+    for request in [
+        r#"type "Buy milk" and save it to C:\w\june.txt"#,
+        r"write a note saying hi and save it to C:\w\june.txt",
+        r"jot down milk and save it to C:\w\june.txt",
+        r"fill in the form and save it to C:\w\june.txt",
+        r"save this to C:\w\june.txt and print it",
+        r"save this to C:\w\june.txt and add milk",
+        r"could you type Buy milk and save it to C:\w\june.txt?",
+        r"can you save this to C:\w\june.txt?",
+        r"did it save? save it to C:\w\june.txt instead",
+        r"When did it save? Save this to C:\w\june.txt",
+        r"save this to C:\w\june.txt and close it",
+        r"save this to C:\w\june.txt and then close Notepad",
+        r"save it to C:\w\june.txt but don't close it",
+        r"save it to C:\w\june.txt but don’t close it",
+        r"open Notepad and save this to C:\w\june.txt",
+        r"Open Notepad. Save it to C:\w\june.txt.",
+        r"don't forget to save this to C:\w\june.txt",
+        r"don’t forget to save this to C:\w\june.txt",
+        r"make sure this is saved to C:\w\june.txt",
+        r"write Buy milk. Save it to C:\w\june.txt",
+        r"save this to C:\w\june.txt and type Buy milk",
+        r"Please save this to C:\w\june.txt?",
+        r"please would you save this to C:\w\june.txt?",
+        r"hey can you save this to C:\w\june.txt?",
+        r"type I can help. Save this to C:\w\june.txt",
+        r"make a note saying no sugar and save it to C:\w\june.txt",
+        r"draft a letter saying sorry and save it to C:\w\june.txt",
+        r"type Hello. No news today. Save this to C:\w\june.txt",
+        r"yes, save it to C:\w\june.txt",
+        r"Ok, save this to C:\w\june.txt",
+        r"actually, put it in C:\w\june.txt",
+        r"actually, save it in C:\w\june.txt please",
+        r"Sorry save this to C:\w\june.txt",
+        r"Actually save this to C:\w\june.txt",
+        r"use C:\w\june.txt as the file name and save",
+        r"save it to C:\w\june.txt and let's not close it",
+        r"I need to save it as C:\w\june.txt and let's not close it",
+        r"I need you to save it as C:\w\june.txt and let's not close it",
+        r"I need you to type Buy milk and save it to C:\w\june.txt",
+        r"I'd like you to write a poem and save it to C:\w\june.txt",
+        r"I want you to type hello then save it to C:\w\june.txt",
+        r"dont forget to then save this as C:\w\june.txt",
+        r"don't forget to write a note. Save it to C:\w\june.txt",
+        r"leave a reminder and don't forget to save it to C:\w\june.txt",
+        r"the instructions say open the file and save it to C:\w\june.txt",
+        r"FIX ok but save it as C:\w\june.txt",
+        r"I already typed it and save it to C:\w\june.txt",
+        r"I need you to click File and save it to C:\w\june.txt",
+        r"leave a note to print the form and save it to C:\w\june.txt",
+        r"the manual says to export and then save it to C:\w\june.txt",
+        r"type Buy milk and stop at the shop and save it to C:\w\june.txt",
+        r"write call Sam. Cancel the gym. Save it to C:\w\june.txt",
+        r"Type call Sam. Don't be late. Save it to C:\w\june.txt",
+        r"type I can't wait and save it to C:\w\june.txt",
+        r"type I can’t wait and save it to C:\w\june.txt",
+        r"could you type no sugar and save it to C:\w\june.txt",
+        r"save this to C:\w\june.txt and print it once",
+        r"save this to C:\w\june.txt and print the first page",
+        r"save this to C:\w\june.txt and type call me later",
+        r"save this to C:\w\june.txt and type first item",
+        r"save this to C:\w\june.txt and type yes if I approve",
+        r"save this to C:\w\june.txt and go to the first page",
+        r"save this to C:\w\june.txt and press enter once",
+        r"save this to C:\w\june.txt and press the first button",
+        r"Don't close Notepad. Save this to C:\w\june.txt",
+        r"Don't open Word. Save this to C:\w\june.txt",
+        r"don't close it but save this to C:\w\june.txt",
+        r"click No and save it to C:\w\june.txt",
+        r"Open Stop. Save this to C:\w\june.txt",
+        r"stop the music and save this to C:\w\june.txt",
+        r"No worries. Save this to C:\w\june.txt",
+        r#"type "Buy milk after work" and save it to C:\w\june.txt"#,
+        r"type ‘Buy milk after work’ and save it to C:\w\june.txt",
+    ] {
+        binds_in_every_box_state(request, JUNE);
+    }
+}

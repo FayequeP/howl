@@ -102,6 +102,10 @@ const OPENS: &[&str] = &["no", "sorry", "wait", "actually", "ok", "yes", "please
 const CLOSES: &[&str] = &["instead", "please", "now"];
 /// Words that begin a trailing time clause, as in "call me when done".
 const DATES: &[&str] = &["before", "after", "until", "while", "when"];
+/// Words that make a clause a condition or a delay, as in "close it if it worked".
+const CONDITIONS: &[&str] = &["if", "unless", "soon", "later"];
+/// Words that cancel or delay an order, besides [`TAKES_BACK`] and [`REFUSES`].
+const WITHHOLDS: &[&str] = &["cancel", "stop", "hold", "delay", "nevermind", "nothing"];
 /// What a correction may say between those and its path, besides "save it to".
 const CORRECTIONS: &[&str] = &[
     "to",
@@ -493,6 +497,7 @@ fn mood(said: &[Said], asks: bool) -> Option<Mood> {
         .iter()
         .skip_while(|part| part.is(FILLERS) || part.is(TAKES_BACK) || **part == Said::Pause);
     let first = words.next()?;
+    let second = words.clone().next();
     let next = |list: &[&str]| words.clone().next().is_some_and(|part| part.is(list));
     let suggests = first.is(&["what", "how"]) && next(&["about"])
         || first.is(&["why"]) && next(&["not", "don't", "dont"]);
@@ -502,7 +507,16 @@ fn mood(said: &[Said], asks: bool) -> Option<Mood> {
             false => Mood::Open,
         });
     }
-    if first.is(ASKS) && !suggests {
+    if first.is(ASKS)
+        && !suggests
+        && (!first.is(&["when"])
+            || second.is_none_or(|second| {
+                second.is(&[
+                    "did", "does", "do", "is", "are", "was", "were", "has", "have", "had", "can",
+                    "could", "would", "will",
+                ])
+            }))
+    {
         return Some(Mood::Status);
     }
     let orders = [
@@ -854,22 +868,271 @@ fn plain_order(line: &str, path: &Found) -> bool {
     }
 }
 
+/// `said` from its first word that is not a filler, a modal, or a courtesy.
+fn lead(said: &[Said]) -> &[Said] {
+    let skip = |part: &Said| {
+        part.is(FILLERS)
+            || part.is(MODALS)
+            || part.is(&["please", "you", "just", "kindly"])
+            || *part == Said::Pause
+    };
+    let at = said
+        .iter()
+        .position(|part| !skip(part))
+        .unwrap_or(said.len());
+    &said[at..]
+}
+
+/// The words `said` holds, without pauses, quoted text, or ends.
+fn words(said: &[Said]) -> Vec<&str> {
+    said.iter()
+        .filter_map(|part| match part {
+            Said::Word(word) => Some(word.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the path clause `said` asks as a polite request, which still orders a save.
+fn polite(said: &[Said]) -> bool {
+    let words = words(said);
+    words.contains(&"please")
+        || words
+            .windows(2)
+            .any(|pair| MODALS.contains(&pair[0]) && pair[1] == "you")
+}
+
+/// Whether `said` only gives text to type or write, whatever the text holds.
+fn dictates(said: &[Said]) -> bool {
+    let rest = lead(said);
+    let Some(Said::Word(verb)) = rest.first() else {
+        return false;
+    };
+    let verb = verb.as_str();
+    let content = &rest[1..];
+    let holds = content
+        .iter()
+        .any(|part| matches!(part, Said::Word(_) | Said::Quoted(_)));
+    if holds
+        && (TEXTS.contains(&verb)
+            || WRITES.contains(&verb)
+            || matches!(verb, "say" | "says" | "saying" | "jot" | "note" | "draft"))
+    {
+        return true;
+    }
+    if matches!(verb, "make" | "create") {
+        let words = words(content);
+        let note = words.iter().position(|word| TEXT_PLACES.contains(word));
+        return note.is_some_and(|at| words.len() > at + 1);
+    }
+    false
+}
+
+/// Whether `said` adds a condition or a timing that is not an ordinal first or a count once.
+fn conditioned(said: &[Said]) -> bool {
+    let words = words(said);
+    if words
+        .iter()
+        .any(|word| CONDITIONS.contains(word) || DATES.contains(word))
+    {
+        return true;
+    }
+    for (at, word) in words.iter().enumerate() {
+        if *word == "first" {
+            let ordinal = at > 0
+                && at + 1 < words.len()
+                && [
+                    "the", "a", "an", "my", "your", "this", "that", "these", "those", "its",
+                ]
+                .contains(&words[at - 1]);
+            if !ordinal {
+                return true;
+            }
+        }
+        if *word == "once"
+            && !words[at + 1..].iter().all(|next| {
+                CLOSES.contains(next) || FILLERS.contains(next) || matches!(*next, "more" | "again")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `said` asks for a delay before the save.
+fn delayed(said: &[Said]) -> bool {
+    let words = words(lead(said));
+    matches!(
+        words.as_slice(),
+        ["give", "me" | "us", "a", "minute" | "moment" | "second", ..]
+            | ["hang", "on", ..]
+            | ["wait", ..]
+            | ["a", "minute" | "moment" | "second", ..]
+            | ["in", "a", "minute" | "moment" | "second", ..]
+    )
+}
+
+/// Whether `said` asks for confirmation or approval before the save.
+fn awaits(said: &[Said]) -> bool {
+    let words = words(lead(said));
+    let Some(&first) = words.first() else {
+        return false;
+    };
+    if matches!(first, "confirm" | "approve") {
+        return true;
+    }
+    matches!(first, "check" | "ask" | "show" | "let")
+        && words[1..].iter().any(|word| matches!(*word, "me" | "us"))
+}
+
+/// Whether `said` withdraws or refuses the save, rather than only saying what not to do.
+fn blocks(said: &[Said]) -> bool {
+    let mut words = words(lead(said));
+    if words.first() == Some(&"do") {
+        if words.get(1) == Some(&"nothing") {
+            return true;
+        }
+        if words.get(1) == Some(&"not") {
+            words.remove(0);
+        }
+    }
+    let Some(&first) = words.first() else {
+        return false;
+    };
+    let saving = words.iter().any(|word| SAVES.contains(word));
+    if matches!(first, "let's" | "lets") && words.get(1) == Some(&"not") {
+        return saving
+            || words[2..].iter().any(|word| {
+                TAKES_BACK.contains(word) || WITHHOLDS.contains(word) || REFUSES.contains(word)
+            });
+    }
+    if REFUSES.contains(&first) {
+        if matches!(first, "don't" | "dont") && words.get(1) == Some(&"forget") {
+            return false;
+        }
+        let after = &words[1..];
+        let acts = after.first().is_some_and(|word| OTHERS.contains(word)) && after.len() > 1;
+        let be = after.first() == Some(&"be") && after.len() > 1;
+        return after.is_empty() || saving || !(acts || be);
+    }
+    if ["no", "nope"].contains(&first) {
+        return words.len() < 2
+            || saving
+            || words[1..].iter().any(|word| {
+                TAKES_BACK.contains(word) || WITHHOLDS.contains(word) || REFUSES.contains(word)
+            });
+    }
+    if ["cancel", "stop"].contains(&first) {
+        return words.len() < 2
+            || ["that", "this", "it", "them", "these", "those"].contains(&words[1])
+            || saving;
+    }
+    TAKES_BACK.contains(&first) || WITHHOLDS.contains(&first)
+}
+
+/// Whether `said` only says what not to do elsewhere, as "Don't close Notepad" does.
+fn harmless(said: &[Said]) -> bool {
+    let mut words = words(lead(said));
+    if words.first() == Some(&"do") && words.get(1) == Some(&"not") {
+        words.remove(0);
+    }
+    let Some(&first) = words.first() else {
+        return false;
+    };
+    let rest = &words[1..];
+    match first {
+        "no" | "nope" => !rest.is_empty(),
+        "not" | "never" | "don't" | "dont" => rest.len() > 1 && OTHERS.contains(&rest[0]),
+        "let's" | "lets" if rest.first() == Some(&"not") => {
+            let after = &rest[1..];
+            after.len() > 1 && (after[0] == "be" || OTHERS.contains(&after[0]))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `said` orders a complete action besides saving, without asking for me.
+fn acts(said: &[Said]) -> bool {
+    let rest = lead(said);
+    let Some(Said::Word(first)) = rest.first() else {
+        return false;
+    };
+    let first = first.as_str();
+    let action = OTHERS.contains(&first)
+        || PUTS.contains(&first)
+        || TEXTS.contains(&first)
+        || SAVES.contains(&first);
+    let after = &rest[1..];
+    let words = words(after);
+    let complete = !words.is_empty()
+        || first == "save"
+        || after.iter().any(|part| matches!(part, Said::Quoted(_)));
+    action && complete && !words.iter().any(|word| ["me", "us"].contains(word))
+}
+
+/// Whether a clause beside the save order only changes something else or asks a status
+/// question, without conditioning, refusing, or rivaling the save.
+fn aside(clause: &Clause, status: bool) -> bool {
+    let said = &clause.said;
+    if clause.or {
+        return false;
+    }
+    if !said
+        .iter()
+        .any(|part| matches!(part, Said::Word(_) | Said::Quoted(_)))
+    {
+        return true;
+    }
+    if status && clause.asks && mood(said, clause.asks) == Some(Mood::Status) {
+        return true;
+    }
+    if clause.asks {
+        return false;
+    }
+    if said
+        .iter()
+        .all(|part| part.is(CLOSES) || *part == Said::Pause)
+    {
+        return true;
+    }
+    if dictates(said) && mood(said, clause.asks) == Some(Mood::Order) {
+        return true;
+    }
+    if clause.governed || conditioned(said) || blocks(said) {
+        return false;
+    }
+    harmless(said) || acts(said)
+}
+
+/// Whether a clause before the save order holds none of its conditions, withdrawals, or
+/// requests to wait or confirm.
+fn clears(clause: &Clause) -> bool {
+    let said = &clause.said;
+    if clause.or {
+        return false;
+    }
+    if !said
+        .iter()
+        .any(|part| matches!(part, Said::Word(_) | Said::Quoted(_)))
+    {
+        return true;
+    }
+    if clause.asks {
+        return mood(said, true) == Some(Mood::Status);
+    }
+    if dictates(said) {
+        return true;
+    }
+    !(clause.governed || conditioned(said) || blocks(said) || delayed(said) || awaits(said))
+}
+
 /// Whether the first request `line` orders a save to its one path, and does nothing else
 /// with it. Only the exact whole-message forms a correction may take, or a listed order to
 /// save, count; any other request with a path only mentions it.
 fn ordered_first(line: &str, paths: &[Found]) -> bool {
     if paths.len() != 1 {
         return false;
-    }
-    if exact(line, paths).is_some() || save_order(line, paths) {
-        return true;
-    }
-    let prefix = &line[..paths[0].at];
-    if prefix.contains([',', ';', ':', '—', '–']) {
-        return false;
-    }
-    if plain_order(line, &paths[0]) {
-        return true;
     }
     let mut marked = marked(line, paths);
     for wish in [
@@ -882,8 +1145,28 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
     ] {
         marked = marked.replace(wish, "");
     }
+    for clause in clauses(&marked) {
+        if clause.said.iter().any(|part| !numbers(part).is_empty()) {
+            if delayed(&clause.said) {
+                return false;
+            }
+            break;
+        }
+        if !clears(&clause) {
+            return false;
+        }
+    }
+    if exact(line, paths).is_some() || save_order(line, paths) {
+        return true;
+    }
+    let prefix = &line[..paths[0].at];
+    if prefix.contains([',', ';', ':', '—', '–']) {
+        return false;
+    }
+    if plain_order(line, &paths[0]) {
+        return true;
+    }
     let mut ordered = false;
-    let mut companion = false;
     for clause in clauses(&marked) {
         let found: Vec<usize> = clause
             .said
@@ -893,27 +1176,20 @@ fn ordered_first(line: &str, paths: &[Found]) -> bool {
             .map(|(at, _)| at)
             .collect();
         if found.is_empty() {
-            if ordered && !clause.said.is_empty() {
-                let commands = mood(&clause.said, clause.asks) == Some(Mood::Order)
-                    || clause.said.split_first().is_some_and(|(first, rest)| {
-                        first.is(REFUSES) && mood(rest, clause.asks) == Some(Mood::Order)
-                    });
-                let time = companion && clause.said.first().is_some_and(|part| part.is(DATES));
-                let follows = !clause.governed
-                    && !clause.asks
-                    && (commands || clause.said.iter().all(|part| part.is(CLOSES)) || time);
-                if !follows {
-                    return false;
-                }
-                companion = true;
+            if ordered && !aside(&clause, false) {
+                return false;
             }
             continue;
         }
-        if found.len() != 1 || !clause_orders(&clause.said, found[0]) {
+        if (clause.asks && !polite(&clause.said))
+            || clause.governed
+            || clause.or
+            || found.len() != 1
+            || !clause_orders(&clause.said, found[0])
+        {
             return false;
         }
         ordered = true;
-        companion = false;
     }
     ordered
 }
@@ -985,7 +1261,17 @@ fn marked(line: &str, paths: &[Found]) -> String {
     }
     marked.push_str(&line[from..]);
     // After a colon comes what its clause is about: "type: save to C:\a.txt".
-    let mut marked = marked.to_lowercase().replace("i’d", "i'd");
+    let lowered = marked.to_lowercase();
+    let mut marked = String::with_capacity(lowered.len());
+    let mut before = None;
+    let mut chars = lowered.chars().peekable();
+    while let Some(c) = chars.next() {
+        let apostrophe = c == '’'
+            && before.is_some_and(char::is_alphanumeric)
+            && chars.peek().copied().is_some_and(char::is_alphanumeric);
+        marked.push(if apostrophe { '\'' } else { c });
+        before = Some(c);
+    }
     marked = marked.replace(": ", " ");
     for wish in [
         "i want to ",
@@ -1212,10 +1498,6 @@ mod tests {
                 r"save it to C:\w\new notes and type Buy milk",
                 r"C:\w\new notes",
             ),
-            (
-                r"save this to C:\w\june.txt and call me when done",
-                r"C:\w\june.txt",
-            ),
             (r"save the open document as C:\w\june.txt", r"C:\w\june.txt"),
             (r"save the open file to C:\w\june.txt", r"C:\w\june.txt"),
             (r"set the file name to C:\w\june.txt", r"C:\w\june.txt"),
@@ -1319,6 +1601,16 @@ mod tests {
             r"write The old one is saved in C:\w\may.txt",
         ] {
             assert_eq!(asked(&[june, said]), "?", "{said}");
+        }
+        for said in [
+            r"save this to C:\w\june.txt, but check with me first",
+            r"save this to C:\w\june.txt and close it if it worked",
+            r"save this to C:\w\june.txt please confirm first",
+            r"wait until I finish and save it to C:\w\june.txt",
+            r"when I say so save it to C:\w\june.txt",
+            r"save this to C:\w\june.txt and call me when done",
+        ] {
+            assert_eq!(asked(&[said]), "?", "{said}");
         }
         for said in [
             r"save it to C:\w\june.txt and to C:\w\july.txt",
